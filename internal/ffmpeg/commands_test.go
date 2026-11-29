@@ -247,11 +247,13 @@ func TestBuildBatchConvertCmd_SameContainerCopyKeepsEveryStream(t *testing.T) {
 }
 
 // Cross-container copy must neither silently drop streams nor die at the
-// muxer: muxable audio copies, DTS becomes AAC, the text subtitle converts
-// to mov_text, and the bitmap subtitle is dropped explicitly (no muxable
-// form exists).
+// muxer — and it must classify streams exactly like the interactive path,
+// via NormalizeCodecForContainer: muxable video/audio copies, DTS becomes
+// AAC, the text subtitle converts to mov_text, and the bitmap subtitle is
+// dropped explicitly (no muxable form exists).
 func TestBuildBatchConvertCmd_MP4CopyNormalizesStreams(t *testing.T) {
 	info := BatchStreamInfo{
+		VideoCodecs:    []string{"h264"},
 		AudioCodecs:    []string{"aac", "dts"},
 		SubtitleCodecs: []string{"subrip", "hdmv_pgs_subtitle"},
 	}
@@ -262,8 +264,8 @@ func TestBuildBatchConvertCmd_MP4CopyNormalizesStreams(t *testing.T) {
 		if !strings.Contains(joined, "-map 0:V?") || !strings.Contains(joined, "-map 0:a?") {
 			t.Fatalf("%s: video and audio must be mapped explicitly: %s", format, joined)
 		}
-		if got := flagValue(cmd.Args, "-c:v"); got != "copy" {
-			t.Fatalf("%s: video must be stream-copied, got -c:v %q", format, got)
+		if got := flagValue(cmd.Args, "-c:v:0"); got != "copy" {
+			t.Fatalf("%s: muxable video must be stream-copied, got -c:v:0 %q", format, got)
 		}
 		if !strings.Contains(joined, "-map 0:s:0") {
 			t.Fatalf("%s: the text subtitle must be mapped: %s", format, joined)
@@ -277,19 +279,69 @@ func TestBuildBatchConvertCmd_MP4CopyNormalizesStreams(t *testing.T) {
 		if got := flagValue(cmd.Args, "-c:a:1"); got != "aac" {
 			t.Fatalf("%s: DTS must become an aac re-encode, got -c:a:1 %q", format, got)
 		}
-		if got := flagValue(cmd.Args, "-c:s"); got != "mov_text" {
-			t.Fatalf("%s: text subtitles must convert to mov_text, got -c:s %q", format, got)
+		if got := flagValue(cmd.Args, "-c:s:0"); got != "mov_text" {
+			t.Fatalf("%s: text subtitles must convert to mov_text, got -c:s:0 %q", format, got)
 		}
+	}
+}
+
+// Legacy codecs the MP4 muxer cannot hold must be normalized per stream —
+// exactly as the interactive Modify Tracks path does: Theora video
+// re-encodes to H.264, Vorbis audio (muxed under a non-standard "mp4a"
+// tag) to AAC, the bitmap xsub subtitle is dropped and the text subtitle
+// is renumbered into its place.
+func TestBuildBatchConvertCmd_MP4CopyNormalizesLegacyStreams(t *testing.T) {
+	info := BatchStreamInfo{
+		VideoCodecs:    []string{"theora"},
+		AudioCodecs:    []string{"vorbis"},
+		SubtitleCodecs: []string{"xsub", "subrip"},
+	}
+	cmd := BuildBatchConvertCmd("in.mkv", "out.mp4", "mp4", QualitySame, true, info)
+	joined := strings.Join(cmd.Args, " ")
+	if got := flagValue(cmd.Args, "-c:v:0"); got != "libx264" {
+		t.Fatalf("theora must become an h264 re-encode, got -c:v:0 %q", got)
+	}
+	if got := flagValue(cmd.Args, "-c:a:0"); got != "aac" {
+		t.Fatalf("vorbis must become an aac re-encode, got -c:a:0 %q", got)
+	}
+	if got := flagValue(cmd.Args, "-b:a:0"); got != "192k" {
+		t.Fatalf("converted audio must carry the bitrate, got -b:a:0 %q", got)
+	}
+	if strings.Contains(joined, "0:s:0") {
+		t.Fatalf("the bitmap xsub must be dropped, not mapped: %s", joined)
+	}
+	if !strings.Contains(joined, "-map 0:s:1") {
+		t.Fatalf("the text subtitle must be mapped in the source's position: %s", joined)
+	}
+	if got := flagValue(cmd.Args, "-c:s:0"); got != "mov_text" {
+		t.Fatalf("the mapped text subtitle must convert to mov_text, got -c:s:0 %q", got)
+	}
+}
+
+// A .mov output runs the QuickTime muxer (MODE_MOV), which rejects FLAC
+// outright — a kept FLAC track must become AAC, never a copy.
+func TestBuildBatchConvertCmd_MovCopyReencodesFlacAudio(t *testing.T) {
+	info := BatchStreamInfo{AudioCodecs: []string{"flac"}}
+	cmd := BuildBatchConvertCmd("in.mkv", "out.mov", "mov", QualitySame, true, info)
+	if got := flagValue(cmd.Args, "-c:a:0"); got != "aac" {
+		t.Fatalf("flac must become aac for mov, got -c:a:0 %q", got)
+	}
+	if got := flagValue(cmd.Args, "-b:a:0"); got != "192k" {
+		t.Fatalf("converted audio must carry the bitrate, got -b:a:0 %q", got)
 	}
 }
 
 func TestBuildBatchConvertCmd_MP4CopyWithoutCodecInfoReencodesAudio(t *testing.T) {
 	// No probe info means codecs cannot be classified as muxable; the safe
 	// fallback is an AAC re-encode rather than a command that dies at the
-	// muxer. Subtitles are not mapped (text vs bitmap is undecidable).
+	// muxer, while video keeps today's plain copy. Subtitles are not
+	// mapped (text vs bitmap is undecidable).
 	cmd := BuildBatchConvertCmd("in.mkv", "out.mp4", "mp4", QualitySame, true, BatchStreamInfo{})
 	if got := flagValue(cmd.Args, "-c:a"); got != "aac" {
 		t.Fatalf("unknown audio must fall back to aac, got -c:a %q", got)
+	}
+	if got := flagValue(cmd.Args, "-c:v"); got != "copy" {
+		t.Fatalf("unknown video must fall back to a plain copy, got -c:v %q", got)
 	}
 	if strings.Contains(strings.Join(cmd.Args, " "), "0:s:") {
 		t.Fatalf("subtitles must not be mapped without codec info: %s", strings.Join(cmd.Args, " "))
@@ -418,6 +470,9 @@ func TestBuildBatchConvertCmd_WebmUsesVP9AndOpus(t *testing.T) {
 	}
 	if got := flagValue(cmd.Args, "-b:v"); got != "0" {
 		t.Fatalf("expected -b:v 0 (quality mode) for VP9, got %q", got)
+	}
+	if got := flagValue(cmd.Args, "-row-mt"); got != "1" {
+		t.Fatalf("expected -row-mt 1 (VP9 multi-threading), got %q", got)
 	}
 	for _, a := range cmd.Args {
 		if a == "aac" || a == "libx264" {

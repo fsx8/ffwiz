@@ -446,6 +446,69 @@ func TestInteractiveConvert_AV1ChoiceGetsRateControl(t *testing.T) {
 	}
 }
 
+// The VP9 choice must enable row-based multi-threading: without it a VP9
+// encode leaves most cores idle.
+func TestInteractiveConvert_VP9ChoiceGetsRowMt(t *testing.T) {
+	tracks := []Track{{Index: 0, Type: TrackVideo, Codec: "h264"}}
+	cmd := BuildInteractiveConvertCmd("in.mkv", "out.webm", tracks,
+		map[int]TrackActionInfo{0: {Action: ActionConvert, Codec: "libvpx-vp9 (VP9)"}})
+	if cmd == nil {
+		t.Fatal("expected cmd")
+	}
+	if got := flagValue(cmd.Args, "-row-mt:v:0"); got != "1" {
+		t.Fatalf("-row-mt:v:0 = %q, want 1 (VP9 multi-threading)", got)
+	}
+}
+
+// A kept Vorbis source cannot copy into MP4 (ffmpeg muxes it under a
+// non-standard "mp4a" tag most players cannot decode), so "keep" must
+// become an AAC re-encode — the same treatment the batch copy preset gets
+// from the shared normalization table.
+func TestInteractiveConvert_KeptVorbisIntoMp4BecomesAac(t *testing.T) {
+	tracks := []Track{
+		{Index: 0, Type: TrackVideo, Codec: "h264"},
+		{Index: 1, Type: TrackAudio, Codec: "vorbis"},
+	}
+	cmd := BuildInteractiveConvertCmd("in.mkv", "out.mp4", tracks, nil)
+	if cmd == nil {
+		t.Fatal("expected cmd")
+	}
+	if got := flagValue(cmd.Args, "-c:a:0"); got != "aac" {
+		t.Fatalf("vorbis must become aac for mp4, got -c:a:0 %q", got)
+	}
+	if got := flagValue(cmd.Args, "-b:a:0"); got != "192k" {
+		t.Fatalf("converted audio must carry the bitrate, got -b:a:0 %q", got)
+	}
+}
+
+// The QuickTime muxer (MODE_MOV) rejects FLAC entirely — "flac only
+// supported in MP4" — so a FLAC keep and even an explicit FLAC choice must
+// both become AAC for a .mov output.
+func TestInteractiveConvert_FlacIntoMovBecomesAac(t *testing.T) {
+	cases := []struct {
+		name    string
+		actions map[int]TrackActionInfo
+	}{
+		{"kept flac", nil},
+		{"chosen flac", map[int]TrackActionInfo{1: {Action: ActionConvert, Codec: "flac (FLAC)"}}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tracks := []Track{
+				{Index: 0, Type: TrackVideo, Codec: "h264"},
+				{Index: 1, Type: TrackAudio, Codec: "flac"},
+			}
+			cmd := BuildInteractiveConvertCmd("in.mkv", "out.mov", tracks, c.actions)
+			if cmd == nil {
+				t.Fatal("expected cmd")
+			}
+			if got := flagValue(cmd.Args, "-c:a:0"); got != "aac" {
+				t.Fatalf("flac must become aac for mov, got -c:a:0 %q", got)
+			}
+		})
+	}
+}
+
 // HEVC landing in the MP4 family is tagged hvc1 so Apple devices recognize
 // it; copies of HEVC sources and x265 conversions both qualify.
 func TestInteractiveConvert_HevcCopyIntoMP4GetsHvc1Tag(t *testing.T) {

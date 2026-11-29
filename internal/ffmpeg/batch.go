@@ -26,8 +26,10 @@ func BatchOutputName(inputPath, format string) string {
 // container instead of silently dropping streams (a plain -c copy keeps
 // only the "best" of each type) or building a command that dies at the
 // muxer (codecs the container cannot hold). Codec lists follow stream
-// order; empty lists mean no probe info is available.
+// order; empty lists mean no probe info is available and the copy preset
+// falls back to its conservative defaults.
 type BatchStreamInfo struct {
+	VideoCodecs    []string
 	AudioCodecs    []string
 	SubtitleCodecs []string
 }
@@ -48,10 +50,12 @@ func BuildBatchConvertCmd(inputPath, outputPath, format string, quality BatchVid
 		}
 		switch quality {
 		case QualitySame:
-			args = appendCopyArgs(args, format, hasAudio, streams)
+			args = appendCopyArgs(args, outputPath, format, hasAudio, streams)
 		case QualityHigh, QualityMedium, QualityLow:
 			if format == "webm" {
-				args = append(args, "-c:v", "libvpx-vp9", "-crf", webmCRF(quality), "-b:v", "0")
+				// -row-mt enables VP9's row-based multi-threading, which
+				// cuts encode times measurably at equal quality.
+				args = append(args, "-c:v", "libvpx-vp9", "-crf", webmCRF(quality), "-b:v", "0", "-row-mt", "1")
 				args = appendAudio(args, hasAudio, "libopus", "128k")
 			} else {
 				args = append(args, "-c:v", "libx264", "-crf", h264CRF(quality), "-pix_fmt", "yuv420p")
@@ -87,13 +91,13 @@ func appendAudio(args []string, hasAudio bool, codec, bitrate string) []string {
 // explicit policy: keep everything where anything muxes, normalize or
 // selectively drop where the container is restrictive, and fall back to a
 // re-encode where a copy cannot work at all.
-func appendCopyArgs(args []string, format string, hasAudio bool, streams BatchStreamInfo) []string {
+func appendCopyArgs(args []string, outputPath, format string, hasAudio bool, streams BatchStreamInfo) []string {
 	switch format {
 	case "mkv":
 		// Matroska muxes virtually any codec: copy every stream as-is.
 		return append(args, "-map", "0", "-c", "copy")
 	case "mp4", "mov":
-		return appendMP4FamilyCopyArgs(args, hasAudio, streams)
+		return appendMP4FamilyCopyArgs(args, outputPath, hasAudio, streams)
 	default: // "avi"
 		// AVI cannot carry subtitles and its codec tags reject most
 		// modern streams (e.g. HEVC video, DTS/Opus audio), so a copy
@@ -105,24 +109,40 @@ func appendCopyArgs(args []string, format string, hasAudio bool, streams BatchSt
 }
 
 // appendMP4FamilyCopyArgs adapts a stream copy to the MP4 family (mp4,
-// mov): video always copies, audio codecs the muxer rejects become AAC
-// re-encodes (see mp4FamilyNoAudioCopy), text subtitles convert to
-// mov_text, and bitmap subtitles are dropped (IsBitmapSubtitleCodec).
+// mov). Every stream is classified by NormalizeCodecForContainer — the
+// same table the interactive Modify Tracks path uses — so batch and
+// interactive can never diverge: muxable video (H.264/HEVC/VP9) copies,
+// legacy video (Theora/FLV1/VP6/VP8) re-encodes to H.264, muxable audio
+// copies while Vorbis/FLAC/DTS/... become AAC, text subtitles convert to
+// mov_text, and bitmap subtitles are dropped (empty normalization result).
 // Kept streams are enumerated explicitly rather than by negative mapping,
 // which older ffmpeg (4.x) does not support.
-func appendMP4FamilyCopyArgs(args []string, hasAudio bool, streams BatchStreamInfo) []string {
+func appendMP4FamilyCopyArgs(args []string, outputPath string, hasAudio bool, streams BatchStreamInfo) []string {
 	args = append(args,
 		"-map", "0:V?", // V excludes attached cover art, which the muxer rejects
 		"-map", "0:a?",
-		"-c:v", "copy",
 	)
+	switch {
+	case len(streams.VideoCodecs) > 0:
+		for i, codec := range streams.VideoCodecs {
+			// Position i is the i-th mapped output video stream. This
+			// assumes no attached cover art between real streams (0:V
+			// already drops attached pics, which would shift positions).
+			final := NormalizeCodecForContainer(TrackVideo, "copy", codec, outputPath)
+			args = append(args, fmt.Sprintf("-c:v:%d", i), final)
+		}
+	default:
+		// Without codec names the video cannot be classified as muxable;
+		// keep the plain copy instead of risking a needless re-encode.
+		args = append(args, "-c:v", "copy")
+	}
 	switch {
 	case len(streams.AudioCodecs) > 0:
 		for i, codec := range streams.AudioCodecs {
-			if mp4FamilyNoAudioCopy[codec] {
-				args = append(args, fmt.Sprintf("-c:a:%d", i), "aac", fmt.Sprintf("-b:a:%d", i), "192k")
-			} else {
-				args = append(args, fmt.Sprintf("-c:a:%d", i), "copy")
+			final := NormalizeCodecForContainer(TrackAudio, "copy", codec, outputPath)
+			args = append(args, fmt.Sprintf("-c:a:%d", i), final)
+			if final == "aac" {
+				args = append(args, fmt.Sprintf("-b:a:%d", i), "192k")
 			}
 		}
 	case hasAudio:
@@ -130,16 +150,17 @@ func appendMP4FamilyCopyArgs(args []string, hasAudio bool, streams BatchStreamIn
 		// so re-encode instead of risking a dead command.
 		args = append(args, "-c:a", "aac", "-b:a", "192k")
 	}
-	textSubs := 0
+	mappedSubs := 0
 	for i, codec := range streams.SubtitleCodecs {
-		if IsBitmapSubtitleCodec(codec) {
+		final := NormalizeCodecForContainer(TrackSubtitle, "copy", codec, outputPath)
+		if final == "" {
 			continue // no muxable form: drop explicitly instead of failing
 		}
-		args = append(args, "-map", fmt.Sprintf("0:s:%d", i))
-		textSubs++
-	}
-	if textSubs > 0 {
-		args = append(args, "-c:s", "mov_text")
+		args = append(args,
+			"-map", fmt.Sprintf("0:s:%d", i),
+			fmt.Sprintf("-c:s:%d", mappedSubs), final,
+		)
+		mappedSubs++
 	}
 	return args
 }

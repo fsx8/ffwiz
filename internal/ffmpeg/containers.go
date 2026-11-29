@@ -10,20 +10,29 @@ var (
 	webmAudioCodecs = map[string]bool{"vorbis": true, "libvorbis": true, "opus": true, "libopus": true}
 	mp4FamilyVideo  = map[string]bool{"copy": true, "libx264": true, "libx265": true, "libvpx-vp9": true, "libaom-av1": true}
 
-	// mp4FamilyNoAudioCopy lists source codecs that a plain stream copy
-	// cannot mux into the MP4 family (opus has no standard MP4 mapping in
-	// ffmpeg <= 5, DTS/TrueHD/PCM are not supported by the muxer), so
-	// "keep" must quietly become an AAC re-encode instead of failing at
-	// the muxing stage with a cryptic error.
+	// mp4FamilyNoAudioCopy lists audio codecs that cannot reach the MP4
+	// family as-is, so both a kept source and an equivalent explicit
+	// choice must quietly become an AAC re-encode instead of failing at
+	// the muxing stage (or producing a file most players cannot decode):
+	//   - opus has no standard MP4 mapping in ffmpeg <= 5,
+	//   - vorbis is muxed under a non-standard "mp4a" tag that most
+	//     players cannot decode (verified on ffmpeg 6.1/8.0),
+	//   - flac is rejected outright by the ffmpeg <= 5.x muxer ("flac in
+	//     MP4 support is experimental"); newer builds mux it, but player
+	//     support is still poor,
+	//   - DTS/TrueHD/PCM are not supported by the muxer at all.
 	mp4FamilyNoAudioCopy = map[string]bool{
-		"opus": true, "dts": true, "truehd": true,
+		"opus": true, "vorbis": true, "flac": true, "dts": true, "truehd": true,
 		"pcm_s16le": true, "pcm_s24le": true, "pcm_s32le": true, "pcm_f32le": true,
 	}
 
-	// mp4FamilyNoVideoCopy lists legacy video codecs the MP4 muxer rejects
-	// (FLV/Theora/VP6 sources); "keep" becomes an H.264 re-encode.
+	// mp4FamilyNoVideoCopy lists video codecs the MP4 muxer rejects — VP8
+	// has no MP4 codec tag at all (never muxable), FLV/Theora/VP6 are
+	// legacy rejects — so "keep" becomes an H.264 re-encode. VP9 is left
+	// copyable deliberately: it required -strict experimental on ffmpeg
+	// <= 5.x, but modern versions mux it fine.
 	mp4FamilyNoVideoCopy = map[string]bool{
-		"flv1": true, "theora": true, "vp6": true, "vp6a": true, "vp6f": true,
+		"vp8": true, "flv1": true, "theora": true, "vp6": true, "vp6a": true, "vp6f": true,
 	}
 
 	hevcNames = map[string]bool{"hevc": true, "hvc1": true, "hev1": true}
@@ -47,12 +56,28 @@ func isMP4VideoExt(ext string) bool {
 // encoder.
 func IsBitmapSubtitleCodec(codec string) bool {
 	switch codec {
-	case "hdmv_pgs_subtitle", "dvb_sub", "dvd_subtitle":
+	case "hdmv_pgs_subtitle", "dvb_sub", "dvd_subtitle", "xsub":
 		return true
 	}
 	return strings.Contains(codec, "pgs") ||
 		strings.Contains(codec, "dvd_subtitle") ||
 		strings.Contains(codec, "dvb_sub")
+}
+
+// audioFamily folds a resolved audio codec onto the family name the
+// muxability tables key on: "copy" means the source codec is kept, and
+// the lib* encoder names encode their plain family codecs (libvorbis
+// encodes Vorbis, libopus encodes Opus).
+func audioFamily(codec, sourceCodec string) string {
+	switch codec {
+	case "copy":
+		return sourceCodec
+	case "libvorbis":
+		return "vorbis"
+	case "libopus":
+		return "opus"
+	}
+	return codec
 }
 
 // NormalizeCodecForContainer adjusts a resolved codec choice ("copy" when
@@ -84,13 +109,15 @@ func NormalizeCodecForContainer(trackType TrackType, codec, sourceCodec, outputP
 			}
 			return "libx264"
 		case TrackAudio:
-			// Vorbis has no MP4 muxer support; several other common codecs
-			// cannot be stream-copied into MP4 either, so "keep" becomes an
-			// AAC re-encode for them (see mp4FamilyNoAudioCopy).
-			if codec == "libvorbis" || (codec == "copy" && sourceCodec == "vorbis") {
-				return "aac"
-			}
-			if codec == "copy" && mp4FamilyNoAudioCopy[sourceCodec] {
+			// Kept and chosen audio are classified by the same table (see
+			// mp4FamilyNoAudioCopy), so a muxing-incompatible codec becomes
+			// an AAC re-encode no matter whether it was kept or explicitly
+			// picked. This also covers .mov: the QuickTime muxer runs as
+			// MODE_MOV while .mp4/.m4a/.m4v use MODE_MP4, and MODE_MOV
+			// rejects FLAC/Opus/TrueHD outright ("flac only supported in
+			// MP4") — those table members map to AAC for kept and chosen
+			// codecs alike.
+			if mp4FamilyNoAudioCopy[audioFamily(codec, sourceCodec)] {
 				return "aac"
 			}
 			return codec

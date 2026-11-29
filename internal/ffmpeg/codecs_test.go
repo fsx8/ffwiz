@@ -56,6 +56,7 @@ func TestNormalizeCodecForContainer(t *testing.T) {
 		{"webm drops subtitles", TrackSubtitle, "srt", "subrip", "out.webm", ""},
 		{"mp4 drops pgs copy", TrackSubtitle, "copy", "hdmv_pgs_subtitle", "out.mp4", ""},
 		{"mp4 drops pgs text choice", TrackSubtitle, "srt", "hdmv_pgs_subtitle", "out.mp4", ""},
+		{"mp4 drops xsub copy", TrackSubtitle, "copy", "xsub", "out.mp4", ""},
 		{"mp4 drops dvb copy", TrackSubtitle, "copy", "dvb_sub", "out.mov", ""},
 		{"mp4 drops dvd text choice", TrackSubtitle, "mov_text", "dvd_subtitle", "out.m4v", ""},
 		{"mkv keeps pgs copy", TrackSubtitle, "copy", "hdmv_pgs_subtitle", "out.mkv", "copy"},
@@ -65,6 +66,15 @@ func TestNormalizeCodecForContainer(t *testing.T) {
 		{"webm drops pgs", TrackSubtitle, "copy", "hdmv_pgs_subtitle", "out.webm", ""},
 		{"mp4 converts vorbis choice", TrackAudio, "libvorbis", "vorbis", "out.mp4", "aac"},
 		{"mp4 converts vorbis copy", TrackAudio, "copy", "vorbis", "out.mp4", "aac"},
+		{"mp4 re-encodes flac copy", TrackAudio, "copy", "flac", "out.mp4", "aac"},
+		{"mp4 re-encodes flac choice", TrackAudio, "flac", "aac", "out.mp4", "aac"},
+		{"mov re-encodes flac copy", TrackAudio, "copy", "flac", "out.mov", "aac"},
+		{"mov re-encodes flac choice", TrackAudio, "flac", "aac", "out.mov", "aac"},
+		{"mov re-encodes opus choice", TrackAudio, "libopus", "aac", "out.mov", "aac"},
+		{"mov re-encodes truehd choice", TrackAudio, "truehd", "aac", "out.mov", "aac"},
+		{"m4a re-encodes opus choice", TrackAudio, "libopus", "aac", "out.m4a", "aac"},
+		{"mp4 re-encodes libopus choice", TrackAudio, "libopus", "aac", "out.mp4", "aac"},
+		{"mkv keeps flac choice", TrackAudio, "flac", "aac", "out.mkv", "flac"},
 		{"mp4 keeps aac copy", TrackAudio, "copy", "aac", "out.mp4", "copy"},
 		{"mp4 re-encodes opus copy (no mux mapping)", TrackAudio, "copy", "opus", "out.mp4", "aac"},
 		{"mp4 re-encodes opus copy into m4a", TrackAudio, "copy", "opus", "out.m4a", "aac"},
@@ -72,6 +82,8 @@ func TestNormalizeCodecForContainer(t *testing.T) {
 		{"mp4 re-encodes truehd copy", TrackAudio, "copy", "truehd", "out.mov", "aac"},
 		{"mp4 re-encodes pcm copy", TrackAudio, "copy", "pcm_s16le", "out.mp4", "aac"},
 		{"mp4 keeps eac3 copy", TrackAudio, "copy", "eac3", "out.mp4", "copy"},
+		{"mp4 re-encodes vp8 copy (no mp4 tag)", TrackVideo, "copy", "vp8", "out.mp4", "libx264"},
+		{"mp4 keeps vp9 copy", TrackVideo, "copy", "vp9", "out.mp4", "copy"},
 		{"mp4 re-encodes flv1 copy", TrackVideo, "copy", "flv1", "out.mp4", "libx264"},
 		{"mp4 re-encodes theora copy", TrackVideo, "copy", "theora", "out.mov", "libx264"},
 		{"mp4 keeps h264 copy", TrackVideo, "copy", "h264", "out.mp4", "copy"},
@@ -81,6 +93,19 @@ func TestNormalizeCodecForContainer(t *testing.T) {
 	for _, c := range cases {
 		if got := NormalizeCodecForContainer(c.trackType, c.codec, c.sourceCodec, c.outputPath); got != c.want {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestIsBitmapSubtitleCodec(t *testing.T) {
+	for _, codec := range []string{"hdmv_pgs_subtitle", "dvb_sub", "dvd_subtitle", "xsub"} {
+		if !IsBitmapSubtitleCodec(codec) {
+			t.Errorf("IsBitmapSubtitleCodec(%q) = false, want true", codec)
+		}
+	}
+	for _, codec := range []string{"subrip", "ass", "mov_text", "srt"} {
+		if IsBitmapSubtitleCodec(codec) {
+			t.Errorf("IsBitmapSubtitleCodec(%q) = true, want false", codec)
 		}
 	}
 }
