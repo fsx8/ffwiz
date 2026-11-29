@@ -120,8 +120,11 @@ func (m *batchWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.list.ResetFilter()
 					return m, nil
 				}
-				// While browsing, Esc walks back up before leaving.
-				if m.dir != m.startDir {
+				// While browsing, Esc walks back up only while the start
+				// directory still lies inside the current subtree; after
+				// straying into a sibling it leaves the screen instead of
+				// climbing towards "/" forever.
+				if m.dir != m.startDir && insideStartDir(m.dir, m.startDir) {
 					m.dir = filepath.Dir(m.dir)
 					m.refreshDirs()
 					return m, nil
@@ -241,6 +244,7 @@ type batchStatusMsg struct {
 	ok        int
 	fail      int
 	skipped   int
+	warned    int // HDR/10-bit sources this run re-encoded to 8-bit SDR
 	last      string
 	tail      []string // tail of ffmpeg stderr across the run, for the summary
 	err       error
@@ -257,16 +261,24 @@ type batchProgMsg struct {
 }
 
 // isOwnBatchOutput reports whether name looks like a file this tool's batch
-// conversion produced for the target format (foo.mp4 -> foo_batch.mp4).
-// Skipping them keeps repeated runs from chaining foo_batch_batch.mp4,
+// conversion produced (foo.ext -> foo_batch.ext). The stem decides,
+// regardless of extension: an earlier foo_batch.mkv must not be swept up
+// and re-encoded into foo_batch_batch.mp4 by a later mp4 run. Skipping
+// them keeps repeated runs from chaining foo_batch_batch.mp4,
 // foo_batch_batch_batch.mp4, …
-func isOwnBatchOutput(name, format string) bool {
-	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
-	if ext != format {
-		return false
-	}
+func isOwnBatchOutput(name string) bool {
 	stem := strings.TrimSuffix(name, filepath.Ext(name))
 	return strings.HasSuffix(strings.ToLower(stem), "_batch")
+}
+
+// insideStartDir reports whether dir is a proper subdirectory of start, i.e.
+// the batch wizard's Esc may still walk up towards its starting point.
+func insideStartDir(dir, start string) bool {
+	rel, err := filepath.Rel(start, dir)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 type batchRunModel struct {
@@ -289,12 +301,15 @@ type batchRunModel struct {
 	ok        int
 	fail      int
 	skipped   int
+	warned    int
 	last      string
 	tail      []string
 	err       string
 	cancelled bool
 
 	progCh     chan batchProgMsg
+	exitCh     chan struct{} // closed by the run-loop goroutine right before it returns
+	probeT     time.Duration // per-file ffprobe timeout; tests shrink it
 	width      int
 	curName    string
 	curStage   string
@@ -321,6 +336,8 @@ func newBatchRun(cfg Config, dir, format string, quality ffx.BatchVideoQuality) 
 		spin:       sp,
 		fileCount:  len(count),
 		progCh:     make(chan batchProgMsg, 64),
+		exitCh:     make(chan struct{}),
+		probeT:     probeTimeout,
 		overwrites: countExistingOutputs(dir, format),
 		style:      lipgloss.NewStyle().Padding(1, 2),
 	}
@@ -335,7 +352,7 @@ func countExistingOutputs(dir, format string) int {
 	}
 	n := 0
 	for _, f := range files {
-		if isOwnBatchOutput(f, format) {
+		if isOwnBatchOutput(f) {
 			continue
 		}
 		out := ffx.BatchOutputName(f, format)
@@ -369,6 +386,19 @@ func pollBatchProgress(ch <-chan batchProgMsg) tea.Cmd {
 	}
 }
 
+// waitForBatchExit waits until the run-loop goroutine has observed the
+// cancellation and returned (it closes exitCh on its way out) before the
+// program quits, so q/ctrl+c during a run never race the ffmpeg child's
+// SIGKILL on process exit. A command returning tea.Quit's message quits.
+func waitForBatchExit(ch <-chan struct{}) tea.Cmd {
+	return func() tea.Msg {
+		if ch != nil {
+			<-ch
+		}
+		return tea.Quit()
+	}
+}
+
 func (m *batchRunModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -390,12 +420,16 @@ func (m *batchRunModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.running && m.cancel != nil {
 				m.cancel()
 				m.cancelling = true
+				// Quit only after the run-loop goroutine finished, so the
+				// ffmpeg child is always gone before the process exits.
+				return m, waitForBatchExit(m.exitCh)
 			}
 			return m, tea.Quit
 		case "ctrl+c":
 			if m.running && m.cancel != nil {
 				m.cancel()
 				m.cancelling = true
+				return m, waitForBatchExit(m.exitCh)
 			}
 			return m, nil
 		case "esc":
@@ -438,6 +472,7 @@ func (m *batchRunModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.ok = msg.ok
 		m.fail = msg.fail
 		m.skipped = msg.skipped
+		m.warned = msg.warned
 		m.last = msg.last
 		m.tail = msg.tail
 		m.cancelled = msg.cancelled
@@ -501,6 +536,11 @@ func (m *batchRunModel) View() string {
 	stats := lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
 		fmt.Sprintf("\nOK: %d  Failed: %d  Skipped: %d", m.ok, m.fail, m.skipped),
 	)
+	hdrNote := ""
+	if !m.running && m.warned > 0 {
+		hdrNote = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(
+			fmt.Sprintf("Note: %d HDR/10-bit file(s) were re-encoded to 8-bit SDR.", m.warned))
+	}
 	last := ""
 	if m.last != "" {
 		last = "\n\nLast: " + m.last
@@ -510,7 +550,7 @@ func (m *batchRunModel) View() string {
 		errLine = "\n\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Error:\n"+m.err)
 	}
 	footer := "\n\nEsc/Enter to go back • q to quit"
-	return m.style.Render(header + body + stats + last + errLine + m.tailView() + footer)
+	return m.style.Render(header + body + stats + hdrNote + last + errLine + m.tailView() + footer)
 }
 
 // preflightView summarizes what the run will do before anything starts, so
@@ -531,7 +571,9 @@ func (m *batchRunModel) preflightView() string {
 	sb.WriteString(lipgloss.NewStyle().Bold(true).Render("Batch conversion") + "\n\n")
 	sb.WriteString("Directory: " + m.dir + "\n")
 	sb.WriteString("Format: " + m.format + "\n")
-	if quality != "" {
+	// Only video targets offer a quality choice; for audio/gif targets the
+	// line would describe a decision that never happens.
+	if quality != "" && isVideoFormat(m.format) {
 		sb.WriteString("Quality: " + quality + "\n")
 	}
 	sb.WriteString(fmt.Sprintf("Media files found: %d\n", m.fileCount))
@@ -586,7 +628,12 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 	dir := m.dir
 	format := m.format
 	quality := m.quality
+	probeT := m.probeT
+	if probeT <= 0 {
+		probeT = probeTimeout
+	}
 	return func() tea.Msg {
+		defer close(m.exitCh) // quitters wait on this before the process exits
 		files, err := media.ListMediaFiles(dir)
 		if err != nil {
 			return batchStatusMsg{err: err}
@@ -598,7 +645,7 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 			}
 		}
 
-		okCount, failCount, skippedCount := 0, 0, 0
+		okCount, failCount, skippedCount, warnedCount := 0, 0, 0, 0
 		last := ""
 		var tail []string
 		addTail := func(line string) {
@@ -621,8 +668,8 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 			}
 			inPath := filepath.Join(dir, f)
 
-			// Never re-convert the tool's own outputs.
-			if isOwnBatchOutput(f, format) {
+			// Never re-convert the tool's own outputs (any extension).
+			if isOwnBatchOutput(f) {
 				skippedCount++
 				last = "skipped " + f + " (previous batch output)"
 				continue
@@ -635,19 +682,29 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 			}
 
 			// A missing prober fails the file like an unreadable one
-			// instead of panicking mid-run.
+			// instead of panicking mid-run. Each probe carries its own
+			// timeout so a hung ffprobe (e.g. a stale network mount)
+			// fails that one file instead of stalling the whole batch.
 			var res *ffprobe.ProbeResult
 			var perr error
 			if cfg.Prober == nil {
 				perr = errors.New("ffprobe unavailable")
 			} else {
-				res, perr = cfg.Prober.Probe(m.ctx, inPath)
+				pctx, pcancel := context.WithTimeout(m.ctx, probeT)
+				res, perr = cfg.Prober.Probe(pctx, inPath)
+				pcancel()
 			}
 			if perr != nil {
 				failCount++
-				last = "probe failed " + f
-				addTail("probe failed: " + f)
-				m.logf("batch: probe failed for %s: %v", inPath, perr)
+				if errors.Is(perr, context.DeadlineExceeded) {
+					last = "probe timed out " + f
+					addTail("probe timed out: " + f)
+					m.logf("batch: probe timed out for %s: %v", inPath, perr)
+				} else {
+					last = "probe failed " + f
+					addTail("probe failed: " + f)
+					m.logf("batch: probe failed for %s: %v", inPath, perr)
+				}
 				continue
 			}
 			hasAudio, hasVideo := res.HasAudio(), res.HasVideo()
@@ -662,6 +719,19 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 				skippedCount++
 				last = "skipped " + f + " (no video)"
 				continue
+			}
+
+			// A re-encode preset crushes HDR/10-bit sources to 8-bit SDR;
+			// count and log each one so the summary can surface the color
+			// loss and it cannot be mistaken for a failure. Stream copies
+			// (QualitySame) keep the source untouched, and audio/gif
+			// targets never carry the video into the output.
+			if isVideoFormat(format) && quality != ffx.QualitySame {
+				if s := res.FirstVideo(); s != nil && ffx.IsHDRVideo(s.PixFmt, s.ColorTransfer) {
+					warnedCount++
+					addTail(fmt.Sprintf("note: %s is HDR/10-bit (%s); re-encoded to 8-bit SDR", f, s.PixFmt))
+					m.logf("batch: %s is HDR/10-bit (%s, %s) and will be re-encoded to 8-bit SDR", f, s.PixFmt, s.ColorTransfer)
+				}
 			}
 
 			outName := ffx.BatchOutputName(inPath, format)
@@ -751,7 +821,7 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 			okCount++
 			last = "converted " + f + " -> " + outName
 		}
-		return batchStatusMsg{ok: okCount, fail: failCount, skipped: skippedCount, last: last, tail: tail, cancelled: cancelled}
+		return batchStatusMsg{ok: okCount, fail: failCount, skipped: skippedCount, warned: warnedCount, last: last, tail: tail, cancelled: cancelled}
 	}
 }
 

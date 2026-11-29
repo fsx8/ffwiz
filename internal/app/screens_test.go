@@ -1074,7 +1074,9 @@ func TestBatchWizard_ListErrClearsOnSuccessfulRefresh(t *testing.T) {
 	}
 	m := newBatchWizard(Config{}, sub)
 
-	m.dir = filepath.Join(root, "does-not-exist")
+	// A listed subdirectory deleted before Esc must leave the error on the
+	// dir step; Esc walks back up inside the start directory and refreshes.
+	m.dir = filepath.Join(sub, "deleted-after-listing")
 	m.refreshDirs()
 	if m.listErr == "" {
 		t.Fatal("a failed directory read must set listErr")
@@ -1317,19 +1319,20 @@ func TestBatchRun_SkipsOwnBatchOutputs(t *testing.T) {
 
 func TestIsOwnBatchOutput(t *testing.T) {
 	cases := []struct {
-		name, format string
-		want         bool
+		name string
+		want bool
 	}{
-		{"video_batch.mp4", "mp4", true},
-		{"VIDEO_BATCH.MP4", "mp4", true},
-		{"video_batch.mkv", "mp4", false},
-		{"video.mp4", "mp4", false},
-		{"batch.mp4", "mp4", false}, // stem "batch" does not end in _batch... it does not start with one
-		{"my_batch_batch.mp4", "mp4", true},
+		{"video_batch.mp4", true},
+		{"VIDEO_BATCH.MP4", true},
+		{"video_batch.mkv", true}, // a stale output from another format must not chain into foo_batch_batch.mp4
+		{"video_batch", true},     // even without an extension the stem decides
+		{"video.mp4", false},
+		{"batch.mp4", false}, // stem "batch" does not end in _batch
+		{"my_batch_batch.mp4", true},
 	}
 	for _, c := range cases {
-		if got := isOwnBatchOutput(c.name, c.format); got != c.want {
-			t.Errorf("isOwnBatchOutput(%q, %q) = %v, want %v", c.name, c.format, got, c.want)
+		if got := isOwnBatchOutput(c.name); got != c.want {
+			t.Errorf("isOwnBatchOutput(%q) = %v, want %v", c.name, got, c.want)
 		}
 	}
 }
