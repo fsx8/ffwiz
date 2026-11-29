@@ -797,13 +797,7 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 
 			// The copy preset adapts per target container, which needs the
 			// source stream layout the probe just delivered.
-			var info ffx.BatchStreamInfo
-			for _, s := range res.StreamsOfType("audio") {
-				info.AudioCodecs = append(info.AudioCodecs, s.CodecName)
-			}
-			for _, s := range res.StreamsOfType("subtitle") {
-				info.SubtitleCodecs = append(info.SubtitleCodecs, s.CodecName)
-			}
+			info := batchStreamInfo(res)
 			cmd := ffx.BuildBatchConvertCmd(inPath, outPath, format, quality, hasAudio, info)
 			_, onProg := newTracker()
 			args := ffx.AddProgressArgs(cmd.Args)
@@ -832,4 +826,22 @@ func isAudioFormat(format string) bool {
 	default:
 		return false
 	}
+}
+
+// batchStreamInfo collects the probe-derived stream layout the copy preset
+// adapts to. Video codecs follow the same order as `-map 0:V?` (playable
+// video streams in stream order — attached cover art is excluded there and
+// must be excluded here so the per-stream `-c:v:<i>` indexes stay aligned).
+func batchStreamInfo(res *ffprobe.ProbeResult) ffx.BatchStreamInfo {
+	var info ffx.BatchStreamInfo
+	for _, s := range res.VideoStreams() {
+		info.VideoCodecs = append(info.VideoCodecs, s.CodecName)
+	}
+	for _, s := range res.StreamsOfType("audio") {
+		info.AudioCodecs = append(info.AudioCodecs, s.CodecName)
+	}
+	for _, s := range res.StreamsOfType("subtitle") {
+		info.SubtitleCodecs = append(info.SubtitleCodecs, s.CodecName)
+	}
+	return info
 }
