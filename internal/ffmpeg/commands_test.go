@@ -142,7 +142,7 @@ func TestBuildJoinCmd_AllInputsHaveAudio(t *testing.T) {
 	cmd := BuildJoinCmd(
 		[]JoinInput{{Path: "a.mp4", HasAudio: true}, {Path: "b.mp4", HasAudio: true}},
 		"out.mp4",
-		JoinTargets{Width: 1920, Height: 1080, SampleRate: "48000", SAR: "1:1"},
+		JoinTargets{Width: 1920, Height: 1080, SampleRate: "48000"},
 	)
 	fc := flagValue(cmd.Args, "-filter_complex")
 	if fc == "" {
@@ -163,6 +163,9 @@ func TestBuildJoinCmd_AllInputsHaveAudio(t *testing.T) {
 	if got := flagValue(cmd.Args, "-c:a"); got != "aac" {
 		t.Fatalf("expected -c:a aac, got %q", got)
 	}
+	if got := flagValue(cmd.Args, "-pix_fmt"); got != "yuv420p" {
+		t.Fatalf("expected -pix_fmt yuv420p (hardware-decodable output), got %q", got)
+	}
 }
 
 func TestBuildJoinCmd_NoInputHasAudioDropsAudio(t *testing.T) {
@@ -179,6 +182,9 @@ func TestBuildJoinCmd_NoInputHasAudioDropsAudio(t *testing.T) {
 		if a == "-c:a" || a == "-b:a" {
 			t.Fatalf("expected no audio encoder args, got %#v", cmd.Args)
 		}
+	}
+	if got := flagValue(cmd.Args, "-pix_fmt"); got != "yuv420p" {
+		t.Fatalf("expected -pix_fmt yuv420p on the video-only branch too, got %q", got)
 	}
 }
 

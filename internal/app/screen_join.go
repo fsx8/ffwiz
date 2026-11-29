@@ -44,10 +44,12 @@ func (i *joinItem) Description() string {
 func (i *joinItem) FilterValue() string { return i.name }
 
 type joinProbeMsg struct {
-	inputs []ffx.JoinInput
-	target ffx.JoinTargets
-	fps    []string // distinct video frame rates across the inputs
-	err    error
+	inputs   []ffx.JoinInput
+	target   ffx.JoinTargets
+	fps      []string // distinct video frame rates across the inputs
+	transfer string   // first video's color transfer (HDR crush-note input)
+	pixFmt   string   // first video's pixel format (HDR crush-note input)
+	err      error
 }
 
 type joinWizard struct {
@@ -65,9 +67,11 @@ type joinWizard struct {
 	step string // "select" | "output" | "probing" | "confirm"
 	err  string
 
-	inputs []ffx.JoinInput
-	target ffx.JoinTargets
-	fps    []string
+	inputs   []ffx.JoinInput
+	target   ffx.JoinTargets
+	fps      []string
+	transfer string // first input's color transfer (crush-note input)
+	pixFmt   string // first input's pixel format (crush-note input)
 
 	style lipgloss.Style
 
@@ -97,6 +101,8 @@ func newJoinWizard(cfg Config, dir string) *joinWizard {
 
 var joinVideoExtensions = map[string]bool{
 	".mp4": true, ".mkv": true, ".mov": true, ".avi": true, ".webm": true,
+	".m4v": true, ".ts": true, ".m2ts": true, ".mpg": true, ".mpeg": true,
+	".flv": true, ".wmv": true, ".ogv": true,
 }
 
 // refreshFiles rebuilds the list for m.dir: parent entry, subdirectories,
@@ -157,6 +163,8 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.inputs = msg.inputs
 		m.target = msg.target
 		m.fps = msg.fps
+		m.transfer = msg.transfer
+		m.pixFmt = msg.pixFmt
 		m.step = "confirm"
 		return m, nil
 	case tea.KeyMsg:
@@ -207,8 +215,13 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.list.ResetFilter()
 					return m, nil
 				}
-				// While browsing, Esc walks back up before leaving.
-				if m.dir != m.startDir {
+				// While browsing, Esc walks back up before leaving — but only
+				// while the current directory lies strictly inside the start
+				// directory's subtree. At the start directory itself, and
+				// everywhere outside it (parents, siblings, unrelated
+				// subtrees), walking up could climb to "/" and never pop, so
+				// Esc leaves the wizard instead.
+				if m.dir != m.startDir && insideStartDir(m.dir, m.startDir) {
 					m.dir = filepath.Dir(m.dir)
 					m.refreshFiles()
 					return m, nil
@@ -310,6 +323,10 @@ func (m *joinWizard) confirmView() string {
 	if note := m.fpsNote(); note != "" {
 		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(note) + "\n")
 	}
+	// Joining re-encodes in 8-bit SDR; tell HDR / >8-bit sources' owners.
+	if note := crushNoteFor(m.transfer, m.pixFmt); note != "" {
+		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(note) + "\n")
+	}
 
 	cmd := ffx.BuildJoinCmd(m.inputs, m.outputPath(), m.target)
 	sb.WriteString("\n" + lipgloss.NewStyle().Bold(true).Render("Command:") + "\n")
@@ -388,7 +405,9 @@ func (m *joinWizard) probeCmd(selected []string) tea.Cmd {
 		inputs := make([]ffx.JoinInput, 0, len(selected))
 		var target ffx.JoinTargets
 		var fps []string
+		var transfer, pixFmt string
 		haveResolution := false
+		haveColor := false
 		for _, p := range selected {
 			res, err := cfg.Prober.Probe(ctx, p)
 			if err != nil {
@@ -408,12 +427,19 @@ func (m *joinWizard) probeCmd(selected []string) tea.Cmd {
 					fps = append(fps, s.RFrameRate)
 				}
 				if !haveResolution {
-					target.Width, target.Height = s.Width, s.Height
+					// Rotation only matters for the TARGET choice:
+					// ffmpeg's decoder autorotation already delivers
+					// display-oriented frames to the filtergraph, so the
+					// target must follow the display dimensions (swapped
+					// for ±90°/270° sources), SAR-adjusted.
+					w, h := s.DisplayDims()
+					target.Width, target.Height = displayWidth(w, s.SampleAspectRatio), h
 					haveResolution = true
-					if s.SampleAspectRatio != "" {
-						target.SAR = s.SampleAspectRatio
-					}
 				}
+			}
+			if v := res.FirstVideo(); v != nil && !haveColor {
+				transfer, pixFmt = v.ColorTransfer, v.PixFmt
+				haveColor = true
 			}
 			in.DurationSec, _ = res.Duration()
 			inputs = append(inputs, in)
@@ -428,8 +454,42 @@ func (m *joinWizard) probeCmd(selected []string) tea.Cmd {
 		if anyHasAudio(inputs) && target.SampleRate == "" {
 			return joinProbeMsg{err: errors.New("could not determine target audio sample rate")}
 		}
-		return joinProbeMsg{inputs: inputs, target: target, fps: fps}
+		return joinProbeMsg{inputs: inputs, target: target, fps: fps, transfer: transfer, pixFmt: pixFmt}
 	}
+}
+
+// displayWidth applies a stream's sample aspect ratio to a pixel width:
+// a valid positive SAR (e.g. "64:45") widens the frame to its display
+// size, while absent, unset ("0:1") or unparseable SARs mean square
+// pixels and pass the width through unchanged.
+func displayWidth(w int, sar string) int {
+	numS, denS, hasDen := strings.Cut(strings.TrimSpace(sar), ":")
+	num, errN := strconv.ParseFloat(strings.TrimSpace(numS), 64)
+	den := 1.0
+	if hasDen {
+		var errD error
+		den, errD = strconv.ParseFloat(strings.TrimSpace(denS), 64)
+		if errD != nil {
+			return w
+		}
+	}
+	if errN != nil || num <= 0 || den <= 0 {
+		return w
+	}
+	return int(math.Round(float64(w) * num / den))
+}
+
+// insideStartDir reports whether dir lies strictly inside the start
+// directory's subtree. Built on filepath.Rel rather than a string prefix,
+// so a "/" start directory behaves (Rel("/", "/x") = "x", Rel("/", "/")
+// = ".") and prefix-adjacent names ("/videos" vs "/videos-backup") can
+// never match.
+func insideStartDir(dir, startDir string) bool {
+	rel, err := filepath.Rel(startDir, dir)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func anyHasAudio(inputs []ffx.JoinInput) bool {

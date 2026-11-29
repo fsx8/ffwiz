@@ -427,10 +427,7 @@ func joinTargetFromFirst(t *testing.T, path string) ffx.JoinTargets {
 	t.Helper()
 	res := probeFile(t, path)
 	v := firstStream(t, res, "video")
-	target := ffx.JoinTargets{Width: v.Width, Height: v.Height, SAR: v.SampleAspectRatio}
-	if target.SAR == "" || target.SAR == "0:1" {
-		target.SAR = "1:1"
-	}
+	target := ffx.JoinTargets{Width: v.Width, Height: v.Height}
 	if a := streamsOfType(res, "audio"); len(a) > 0 {
 		target.SampleRate = a[0].SampleRate
 	}

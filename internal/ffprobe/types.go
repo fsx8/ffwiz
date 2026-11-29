@@ -1,6 +1,7 @@
 package ffprobe
 
 import (
+	"encoding/json"
 	"math"
 	"strconv"
 	"strings"
@@ -222,6 +223,27 @@ func (s Stream) IsAttachedPic() bool {
 		return v
 	}
 	return false
+}
+
+// UnmarshalJSON accepts both spellings ffprobe uses for a stream's side
+// data list: "side_data_list" is what -show_streams prints on current
+// versions (e.g. an mp4 Display Matrix, which drives rotation-aware
+// joining), while "stream_side_data_list" appears on others. Whichever key
+// is present populates SideData; "stream_side_data_list" wins when both
+// appear.
+func (s *Stream) UnmarshalJSON(data []byte) error {
+	type noMethods Stream // shed the UnmarshalJSON method to avoid recursion
+	aux := struct {
+		*noMethods
+		SideDataCompat []StreamSideData `json:"side_data_list"`
+	}{noMethods: (*noMethods)(s)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if len(s.SideData) == 0 {
+		s.SideData = aux.SideDataCompat
+	}
+	return nil
 }
 
 // RotationDeg returns the counter-clockwise display rotation the stream's

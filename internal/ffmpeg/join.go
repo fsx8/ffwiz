@@ -10,7 +10,6 @@ type JoinTargets struct {
 	Width      int
 	Height     int
 	SampleRate string
-	SAR        string // "1:1"
 }
 
 // JoinInput describes one file selected for a join. HasAudio and
@@ -34,6 +33,12 @@ func EvenDimension(n int) int {
 
 // BuildJoinCmd builds a concat filter command that normalizes every input
 // to the target resolution and audio sample rate.
+//
+// Video handling: each input is first expanded to its display size in
+// square pixels (anamorphic sources cannot distort the picture when mixed
+// with square-pixel ones), then fitted into the target with
+// scale/pad (pillarbox/letterbox), and the output is pinned to yuv420p so
+// hardware players can decode it regardless of the sources' pixel formats.
 //
 // Audio handling:
 //   - all inputs have audio:  all streams are normalized and concatenated
@@ -71,18 +76,19 @@ func BuildJoinCmd(inputs []JoinInput, outputPath string, target JoinTargets) Cmd
 		args = append(args, "-i", in.Path)
 	}
 
-	sar := strings.TrimSpace(target.SAR)
-	if sar == "" {
-		sar = "1:1"
-	}
-	sar = strings.ReplaceAll(sar, ":", "/")
+	// sarSquare expands anamorphic frames to their display size in square
+	// pixels before the fit-scale runs, and re-asserts SAR 1:1. An unset
+	// SAR reads as 0 in filter expressions and must not scale the width to
+	// zero; the single quotes protect the commas inside if()/eq() from the
+	// filtergraph chain splitter.
+	sarSquare := "scale=w='trunc(iw*if(eq(sar,0),1,sar)/2)*2':h=ih,setsar=1"
 
 	var filters []string
 	var concatInputs strings.Builder
 	for i, in := range inputs {
 		filters = append(filters,
-			fmt.Sprintf("[%d:v]scale=w=%d:h=%d:force_original_aspect_ratio=decrease,pad=w=%d:h=%d:x=(ow-iw)/2:y=(oh-ih)/2,setsar=sar=%s,setpts=PTS-STARTPTS[v%d]",
-				i, target.Width, target.Height, target.Width, target.Height, sar, i,
+			fmt.Sprintf("[%d:v]%s,scale=w=%d:h=%d:force_original_aspect_ratio=decrease,pad=w=%d:h=%d:x=(ow-iw)/2:y=(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS[v%d]",
+				i, sarSquare, target.Width, target.Height, target.Width, target.Height, i,
 			),
 		)
 		if audioSegments {
@@ -113,6 +119,7 @@ func BuildJoinCmd(inputs []JoinInput, outputPath string, target JoinTargets) Cmd
 			"-map", "[a]",
 			"-c:v", "libx264",
 			"-crf", "23",
+			"-pix_fmt", "yuv420p",
 			"-c:a", "aac",
 			"-b:a", "192k",
 		)
@@ -126,6 +133,7 @@ func BuildJoinCmd(inputs []JoinInput, outputPath string, target JoinTargets) Cmd
 			"-map", "[v]",
 			"-c:v", "libx264",
 			"-crf", "23",
+			"-pix_fmt", "yuv420p",
 		)
 	}
 
