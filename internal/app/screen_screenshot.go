@@ -228,7 +228,10 @@ func (m *screenshotWizard) run() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	cmd := ffx.BuildScreenshotCmd(m.filePath, m.ts, outPath)
-	return m, push(newExecScreen(m.cfg, "Taking screenshot…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
+	// A single-frame grab has no meaningful output length: pin an
+	// indeterminate progress indicator (and skip the duration probe,
+	// which would also misread the input-side -ss as a trim).
+	return m, push(newExecScreen(m.cfg, "Taking screenshot…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, noProgressTotal))
 }
 
 func (m *screenshotWizard) View() string {

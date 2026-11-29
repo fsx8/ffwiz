@@ -31,14 +31,42 @@ func effectiveVersion() string {
 	return version
 }
 
+// maxLogBytes caps ffmpeg_log.txt before it is rotated aside on the next
+// start.
+const maxLogBytes int64 = 5 << 20 // 5 MiB
+
+// rotateLogIfNeeded renames path to path.old (replacing any previous
+// rotation) once the file has grown beyond maxBytes, so the appended
+// history stays bounded and the next open starts fresh. A missing file is
+// not an error.
+func rotateLogIfNeeded(path string, maxBytes int64) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if fi.Size() <= maxBytes {
+		return nil
+	}
+	return os.Rename(path, path+".old")
+}
+
 // openLogFile appends to ffmpeg_log.txt in the working directory, falling
 // back to a unique file in the system temp dir when the CWD is not writable
 // (read-only mounts, owned directories, …). Appending (instead of
 // truncating) keeps the history of successive runs and avoids clobbering
-// the log of a concurrently running instance. Returns nil if logging is
-// impossible; a missing log must never keep the app from starting.
+// the log of a concurrently running instance; an oversized log is rotated
+// to ffmpeg_log.txt.old first so growth stays bounded. Returns nil if
+// logging is impossible; a missing log must never keep the app from
+// starting.
 func openLogFile() *os.File {
-	f, err := os.OpenFile("ffmpeg_log.txt", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	const path = "ffmpeg_log.txt"
+	// A failed rotation must never keep the app from starting; the file
+	// is then simply appended to as before.
+	_ = rotateLogIfNeeded(path, maxLogBytes)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err == nil {
 		return f
 	}

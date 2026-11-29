@@ -38,10 +38,13 @@ type runner struct{}
 
 func New() Runner { return runner{} }
 
-// childProc applies the common hardening to every spawned process: it is
-// placed in its own process group (platform-specific) and Wait is bounded
-// by a delay once the process exits or the context is cancelled, so a
-// grandchild holding the output pipes open cannot hang the caller forever.
+// waitDelay bounds os/exec's Wait once the process exits or the context
+// is cancelled: exec's managed copying goroutines get this long to reach
+// EOF before their pipe ends are force-closed, so a grandchild inheriting
+// the output pipes cannot hang the caller forever. The machinery only
+// applies to I/O that exec itself copies (Run's buffers, RunStreaming's
+// io.Pipes) — StdoutPipe/StderrPipe hand an *os.File straight to the
+// child and leave exec without copying goroutines to bound.
 const waitDelay = 5 * time.Second
 
 func prepareCmd(c *exec.Cmd) {
@@ -62,16 +65,28 @@ func (runner) Run(ctx context.Context, cmd Cmd) (string, string, error) {
 func (runner) RunStreaming(ctx context.Context, cmd Cmd, onStdout, onStderr func(line string)) (int, error) {
 	c := exec.CommandContext(ctx, cmd.Name, cmd.Args...)
 	prepareCmd(c)
-	stdout, err := c.StdoutPipe()
-	if err != nil {
-		return 0, err
-	}
-	stderr, err := c.StderrPipe()
-	if err != nil {
-		return 0, err
-	}
+
+	// The child's output is routed through io.Pipes rather than
+	// StdoutPipe/StderrPipe. StdoutPipe would pass the pipe write-end to
+	// the child as a raw *os.File, leaving exec without copying
+	// goroutines — then a grandchild inheriting the write-ends after the
+	// process exits keeps the readers from ever seeing EOF, and WaitDelay
+	// (which exists precisely to bound that) never applies because it only
+	// guards exec-managed copying goroutines. With the io.Pipes, exec
+	// copies the child's output itself, Wait returns within waitDelay of
+	// the process exiting (force-closing exec's pipe end, classified as
+	// exec.ErrWaitDelay), and every byte the child produced before exiting
+	// is forwarded to the readers before Wait returns — no tail loss.
+	outR, outW := io.Pipe()
+	errR, errW := io.Pipe()
+	c.Stdout = outW
+	c.Stderr = errW
 
 	if err := c.Start(); err != nil {
+		outR.Close()
+		outW.Close()
+		errR.Close()
+		errW.Close()
 		return 0, err
 	}
 
@@ -79,18 +94,32 @@ func (runner) RunStreaming(ctx context.Context, cmd Cmd, onStdout, onStderr func
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		scanLines(stdout, onStdout)
+		scanLines(outR, onStdout)
 	}()
 	go func() {
 		defer wg.Done()
-		scanLines(stderr, onStderr)
+		scanLines(errR, onStderr)
 	}()
 
-	// Drain both pipes before calling Wait: Wait closes them, and reads
-	// racing with the close can lose the tail of the output (see os/exec
-	// StderrPipe docs). The readers see EOF once the process exits.
+	// Wait runs concurrently with the readers: exec's copying goroutines
+	// serialize the data through the io.Pipes, so Wait closing exec's side
+	// of the kernel pipes cannot race with these reads (unlike
+	// StdoutPipe, where Wait closes the very descriptors the caller
+	// reads). Cancelling the context kills the whole process group
+	// (platform-specific Cancel), so a cancelled run exits here too.
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- c.Wait() }()
+
+	waitErr := <-waitCh
+
+	// Unblock the readers if Wait gave up on them (a grandchild still
+	// holding the write-ends); a no-op once they saw EOF.
+	outR.Close()
+	errR.Close()
 	wg.Wait()
-	waitErr := c.Wait()
+	outW.Close()
+	errW.Close()
+
 	if waitErr != nil {
 		var ee *exec.ExitError
 		if errors.As(waitErr, &ee) {

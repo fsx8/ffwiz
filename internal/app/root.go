@@ -45,11 +45,19 @@ func (m *rootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.String() == "ctrl+c" {
 			// Let the active screen cancel in-flight work (e.g. a running
 			// ffmpeg) before quitting, so no child process is orphaned.
+			// A screen that must wait for its teardown returns its own
+			// quit command (which quits only once safe); only fall back
+			// to an immediate quit when the screen has nothing to add.
+			var cmd tea.Cmd
 			if len(m.stack) > 0 {
-				updated, _ := m.stack[len(m.stack)-1].Update(msg)
+				updated, c := m.stack[len(m.stack)-1].Update(msg)
 				m.stack[len(m.stack)-1] = updated
+				cmd = c
 			}
-			return m, tea.Quit
+			if cmd == nil {
+				cmd = tea.Quit
+			}
+			return m, cmd
 		}
 	case pushMsg:
 		if m.w > 0 && m.h > 0 {
@@ -61,6 +69,13 @@ func (m *rootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case popMsg:
 		if len(m.stack) > 1 {
 			m.stack = m.stack[:len(m.stack)-1]
+			// The revealed screen kept whatever size it had when it was
+			// covered; replay the current window size so it lays out with
+			// the real dimensions.
+			if m.w > 0 && m.h > 0 {
+				updated, _ := m.stack[len(m.stack)-1].Update(tea.WindowSizeMsg{Width: m.w, Height: m.h})
+				m.stack[len(m.stack)-1] = updated
+			}
 		} else {
 			return m, tea.Quit
 		}

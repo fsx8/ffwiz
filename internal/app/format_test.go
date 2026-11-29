@@ -140,6 +140,13 @@ func TestExecTotalDurationHonorsOutputSideSeek(t *testing.T) {
 	if got := execTotalDuration(context.Background(), p, args); got != 0 {
 		t.Fatalf("inverted range: got %v, want 0 (indeterminate)", got)
 	}
+
+	// A -ss BEFORE -i is an input seek (screenshot-style) and must not be
+	// misread as a trim: the total stays the file's full duration.
+	args = []string{"-ss", "00:01:00", "-nostats", "-progress", "pipe:1", "-i", "long.mp4", "-c", "copy", "-y", "out.mp4"}
+	if got := execTotalDuration(context.Background(), p, args); got != 7200*time.Second {
+		t.Fatalf("input-side seek: got %v, want 7200s", got)
+	}
 }
 
 func TestFormatProbeShowsStreamDetails(t *testing.T) {

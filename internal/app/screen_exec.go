@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -49,6 +50,11 @@ type execModel struct {
 	progCh  chan string
 	probeCh chan time.Duration
 	doneCh  chan execDoneMsg
+	// exitCh is closed exactly once after the runner goroutine has
+	// finished (result queued). Quit commands block on it, so quitting
+	// never races the child process's teardown.
+	exitCh   chan struct{}
+	exitOnce sync.Once
 
 	tracker   ffx.ProgressTracker
 	dur       time.Duration
@@ -98,6 +104,8 @@ func (m *execModel) Init() tea.Cmd {
 	m.progCh = make(chan string, 64)
 	m.probeCh = make(chan time.Duration, 1)
 	m.doneCh = make(chan execDoneMsg, 1)
+	m.exitCh = make(chan struct{})
+	m.exitOnce = sync.Once{}
 
 	cmd := ffx.AddProgressArgs(m.cmd.Args)
 	streamCmd := execx.Cmd{Name: m.cmd.Name, Args: cmd}
@@ -113,28 +121,42 @@ func (m *execModel) Init() tea.Cmd {
 		}()
 	}
 
-	go func() {
-		exitCode, err := m.cfg.Runner.RunStreaming(m.ctx, streamCmd,
-			func(line string) {
-				select {
-				case m.progCh <- line:
-				default:
-				}
-			},
-			func(line string) {
-				select {
-				case m.lineCh <- line:
-				default:
-					// Drop if UI can't keep up.
-				}
-				if m.cfg.Logger != nil {
-					m.cfg.Logger.Printf("%s", line)
-				}
-			})
-		m.doneCh <- execDoneMsg{exitCode: exitCode, err: err}
-	}()
+	if m.cfg.Runner == nil {
+		// A nil Runner would panic inside the goroutine below; fail the
+		// run immediately instead.
+		m.finishRun(execDoneMsg{err: errors.New("no runner configured")})
+	} else {
+		go func() {
+			exitCode, err := m.cfg.Runner.RunStreaming(m.ctx, streamCmd,
+				func(line string) {
+					select {
+					case m.progCh <- line:
+					default:
+					}
+				},
+				func(line string) {
+					select {
+					case m.lineCh <- line:
+					default:
+						// Drop if UI can't keep up.
+					}
+					if m.cfg.Logger != nil {
+						m.cfg.Logger.Printf("%s", line)
+					}
+				})
+			m.finishRun(execDoneMsg{exitCode: exitCode, err: err})
+		}()
+	}
 
 	return tea.Batch(m.spin.Tick, pollExec(m))
+}
+
+// finishRun publishes the run's result and signals the runner goroutine's
+// completion. Sole owner of the exitCh close, guarded against double
+// close (Init could in principle run more than once).
+func (m *execModel) finishRun(res execDoneMsg) {
+	m.doneCh <- res
+	m.exitOnce.Do(func() { close(m.exitCh) })
 }
 
 func pollExec(m *execModel) tea.Cmd {
@@ -154,6 +176,30 @@ func pollExec(m *execModel) tea.Cmd {
 	}
 }
 
+// cancelRunning stops the in-flight command, if any.
+func (m *execModel) cancelRunning() {
+	if m.running && m.cancel != nil {
+		m.cancel()
+	}
+}
+
+// quitWhenRunnerDone returns a command that quits only after the runner
+// goroutine finished. Cancelling the context merely signals the child
+// process; quitting immediately would let the program exit while os/exec
+// is still tearing it down, and the SIGKILL would race the process's own
+// exit. Blocking on exitCh makes the ordering structural. Returns nil
+// when there is nothing to wait for (Init never ran).
+func (m *execModel) quitWhenRunnerDone() tea.Cmd {
+	if m.exitCh == nil {
+		return nil
+	}
+	exitCh := m.exitCh
+	return func() tea.Msg {
+		<-exitCh
+		return tea.Quit()
+	}
+}
+
 func (m *execModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -170,15 +216,20 @@ func (m *execModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "q":
-			if m.running && m.cancel != nil {
-				m.cancel()
+			m.cancelRunning()
+			if !m.running {
+				return m, tea.Quit
+			}
+			if cmd := m.quitWhenRunnerDone(); cmd != nil {
+				return m, cmd
 			}
 			return m, tea.Quit
 		case "ctrl+c":
-			if m.running && m.cancel != nil {
-				m.cancel()
-			}
-			return m, nil
+			m.cancelRunning()
+			// Root uses the command we return here, so the same
+			// wait-for-exit guarantee applies on this path; nothing to
+			// wait for means root's own quit fallback applies.
+			return m, m.quitWhenRunnerDone()
 		case "esc":
 			if m.running && m.cancel != nil {
 				m.cancel()
@@ -398,14 +449,24 @@ func applySpeedFactor(args []string, total time.Duration) time.Duration {
 	return total
 }
 
-// timeFlagSeconds parses the value of a time flag such as -ss/-to, taking
-// the last occurrence (ffmpeg's own precedence for output options).
+// timeFlagSeconds parses the value of an output-side time flag such as
+// -ss/-to, taking the last occurrence after the last `-i` (ffmpeg's own
+// precedence for output options). Flags placed before the last `-i` are
+// input seeks — e.g. the screenshot command's `-ss` — and say nothing
+// about the produced range, so they are ignored here.
 func timeFlagSeconds(args []string, flag string) (float64, bool) {
+	lastInput := -1
+	for i, a := range args {
+		if a == "-i" {
+			lastInput = i
+		}
+	}
 	v, found := "", false
 	for i, a := range args {
-		if a == flag && i+1 < len(args) {
-			v, found = args[i+1], true
+		if i <= lastInput || a != flag || i+1 >= len(args) {
+			continue
 		}
+		v, found = args[i+1], true
 	}
 	if !found {
 		return 0, false
