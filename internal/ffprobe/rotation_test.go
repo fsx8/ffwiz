@@ -76,3 +76,20 @@ func TestDisplayDimsSwapsForVerticalRotation(t *testing.T) {
 		t.Fatalf("180° DisplayDims = %dx%d, want 640x360 (no swap)", w, h)
 	}
 }
+
+// Non-finite duration strings must not sneak past the >0 check the way
+// they sneak past float comparisons (NaN <= 0 is false).
+func TestDurationRejectsNonFinite(t *testing.T) {
+	for _, v := range []string{"nan", "NaN", "inf", "Inf", "+Inf", "-Inf"} {
+		res := ProbeResult{Format: Format{Duration: v}}
+		if _, ok := res.Duration(); ok {
+			t.Errorf("Duration(%q) reported ok, want false", v)
+		}
+	}
+	for _, v := range []string{"12.5", "0.000001"} {
+		res := ProbeResult{Format: Format{Duration: v}}
+		if _, ok := res.Duration(); !ok {
+			t.Errorf("Duration(%q) reported !ok, want true", v)
+		}
+	}
+}

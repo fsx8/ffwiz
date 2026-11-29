@@ -145,13 +145,14 @@ func (s Stream) ContentLight() (StreamSideData, bool) {
 }
 
 // Duration returns the container duration in seconds; ok is false when the
-// probe carries no usable duration.
+// probe carries no usable duration. Non-finite values (a defensive guard:
+// strconv.ParseFloat accepts "nan"/"inf" spellings) are rejected too.
 func (r *ProbeResult) Duration() (float64, bool) {
 	if r == nil {
 		return 0, false
 	}
 	d, err := strconv.ParseFloat(strings.TrimSpace(r.Format.Duration), 64)
-	if err != nil || d <= 0 {
+	if err != nil || d <= 0 || math.IsNaN(d) || math.IsInf(d, 0) {
 		return 0, false
 	}
 	return d, true
