@@ -1,10 +1,21 @@
 package ffmpeg
 
 import (
+	"math"
 	"reflect"
 	"strings"
 	"testing"
 )
+
+// hasArg reports whether the exact argument (flag or value) is present.
+func hasArg(args []string, want string) bool {
+	for _, a := range args {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
 
 func TestSpeedOutputName(t *testing.T) {
 	cases := []struct {
@@ -40,6 +51,7 @@ func TestBuildSpeedCmd_TwoTimesWithAudio(t *testing.T) {
 		"-filter_complex", "[0:v]setpts=PTS/2[v];[0:a:0]atempo=2.0[a0]",
 		"-map", "[v]",
 		"-map", "[a0]",
+		"-map_chapters", "-1", // 2x re-times every timestamp: stale marks
 		"-c:v", "libx264",
 		"-crf", "23",
 		"-preset", "medium",
@@ -128,6 +140,31 @@ func TestBuildSpeedCmd_InvalidFactorYieldsZeroCmd(t *testing.T) {
 	}
 }
 
+// NaN and ±Inf parse fine but slip past every range comparison; they would
+// render as setpts=PTS/NaN and must yield a zero Cmd like any other
+// out-of-range factor.
+func TestBuildSpeedCmd_NonFiniteFactorYieldsZeroCmd(t *testing.T) {
+	for _, f := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if cmd := BuildSpeedCmd("in.mp4", f, true, 1, "out.mp4"); len(cmd.Args) != 0 {
+			t.Fatalf("non-finite factor %v must yield a zero Cmd, got %#v", f, cmd.Args)
+		}
+	}
+}
+
+// A speed change re-times every timestamp, so the input chapters would sit
+// at their original, now wrong positions: they are dropped for any factor
+// other than 1, and a pass-through keeps them.
+func TestBuildSpeedCmd_DropsStaleChaptersOnlyWhenRetiming(t *testing.T) {
+	for _, f := range []float64{0.25, 0.5, 1.5, 2, 4} {
+		if got := flagValue(BuildSpeedCmd("in.mp4", f, true, 1, "out.mp4").Args, "-map_chapters"); got != "-1" {
+			t.Fatalf("speed %v must drop the stale chapters, -map_chapters = %q", f, got)
+		}
+	}
+	if got := flagValue(BuildSpeedCmd("in.mp4", 1, true, 1, "out.mp4").Args, "-map_chapters"); got != "" {
+		t.Fatalf("a pass-through speed must keep the chapters, got -map_chapters %q", got)
+	}
+}
+
 // An HDR/10-bit source re-encodes in 10-bit HEVC with the setparams
 // signaling composed into the same filtergraph and the x265 metadata
 // parameters appended; no -pix_fmt is set (the format filter decides).
@@ -137,6 +174,7 @@ func TestBuildSpeedCmd_HDRSourceKeepsTenBit(t *testing.T) {
 		"-filter_complex", "[0:v]setpts=PTS/2," + testHDRSuffix + "[v];[0:a:0]atempo=2.0[a0]",
 		"-map", "[v]",
 		"-map", "[a0]",
+		"-map_chapters", "-1",
 		"-c:v", "libx265",
 		"-crf", "22",
 		"-preset", "medium",
@@ -148,6 +186,24 @@ func TestBuildSpeedCmd_HDRSourceKeepsTenBit(t *testing.T) {
 	cmd := BuildSpeedCmd("in.mkv", 2, true, 1, "out.mkv", testHDRProps)
 	if !reflect.DeepEqual(cmd.Args, want) {
 		t.Fatalf("got  %#v\nwant %#v", cmd.Args, want)
+	}
+}
+
+// The HDR branch encodes HEVC, so MP4-family outputs must carry the
+// Apple-compatible hvc1 tag exactly like the Modify Tracks path; mkv
+// keeps none and the SDR x264 branch never tags.
+func TestBuildSpeedCmd_HDRTagsHEVCForMP4Family(t *testing.T) {
+	for _, out := range []string{"out.mp4", "out.mov", "out.m4v"} {
+		cmd := BuildSpeedCmd("in.mkv", 2, true, 1, out, testHDRProps)
+		if got := flagValue(cmd.Args, "-tag:v"); got != "hvc1" {
+			t.Fatalf("%s output must be tagged hvc1, got -tag:v %q", out, got)
+		}
+	}
+	if cmd := BuildSpeedCmd("in.mkv", 2, true, 1, "out.mkv", testHDRProps); hasArg(cmd.Args, "-tag:v") {
+		t.Fatalf("mkv output must not carry an HEVC tag: %#v", cmd.Args)
+	}
+	if cmd := BuildSpeedCmd("in.mkv", 2, true, 1, "out.mp4"); hasArg(cmd.Args, "-tag:v") {
+		t.Fatalf("the SDR x264 branch must not tag the video: %#v", cmd.Args)
 	}
 }
 
@@ -172,11 +228,14 @@ func TestBuildSpeedCmd_HDRSourceWithoutMetadataOmitsX265Params(t *testing.T) {
 }
 
 func TestBuildReverseCmd_WithAudioReencodesBoth(t *testing.T) {
+	// Durations 0/0 = unknown probe: the legacy chain must be kept
+	// byte-for-byte, with only the chapter strip added.
 	want := []string{
 		"-i", "in.mp4",
 		"-filter_complex", "[0:v]reverse[v];[0:a:0]areverse[a0]",
 		"-map", "[v]",
 		"-map", "[a0]",
+		"-map_chapters", "-1", // reverse scrambles the timeline: stale marks
 		"-c:v", "libx264",
 		"-crf", "23",
 		"-preset", "medium",
@@ -185,14 +244,50 @@ func TestBuildReverseCmd_WithAudioReencodesBoth(t *testing.T) {
 		"-b:a", "192k",
 		"-y", "out.mp4",
 	}
-	cmd := BuildReverseCmd("in.mp4", true, 1, "out.mp4")
+	cmd := BuildReverseCmd("in.mp4", true, 1, 0, 0, "out.mp4")
 	if !reflect.DeepEqual(cmd.Args, want) {
 		t.Fatalf("got  %#v\nwant %#v", cmd.Args, want)
 	}
 }
 
+// A known video duration normalizes every audio chain to exactly that
+// length before the reverse — atrim cuts a longer track (8 s audio, 5 s
+// video), apad pads a shorter one, asetpts re-bases the timestamps. This
+// is what keeps the reversed audio in sync with the video.
+func TestBuildReverseCmd_KnownVideoDurationNormalizesAudio(t *testing.T) {
+	cmd := BuildReverseCmd("in.mp4", true, 1, 5, 8, "out.mp4")
+	wantGraph := "[0:v]reverse[v];[0:a:0]atrim=start=0:end=5,areverse,apad=whole_dur=5,asetpts=PTS-STARTPTS[a0]"
+	if got := flagValue(cmd.Args, "-filter_complex"); got != wantGraph {
+		t.Fatalf("filter_complex = %q, want %q", got, wantGraph)
+	}
+}
+
+// The normalization applies per stream: each audio track gets its own
+// atrim/areverse/apad chain with its own label.
+func TestBuildReverseCmd_NormalizesEveryAudioTrack(t *testing.T) {
+	cmd := BuildReverseCmd("in.mkv", true, 3, 4, 0, "out.mkv")
+	chain := "atrim=start=0:end=4,areverse,apad=whole_dur=4,asetpts=PTS-STARTPTS"
+	wantGraph := "[0:v]reverse[v];" +
+		"[0:a:0]" + chain + "[a0];" +
+		"[0:a:1]" + chain + "[a1];" +
+		"[0:a:2]" + chain + "[a2]"
+	if got := flagValue(cmd.Args, "-filter_complex"); got != wantGraph {
+		t.Fatalf("filter_complex = %q, want %q", got, wantGraph)
+	}
+}
+
+// Only the video duration drives the normalization: a known audio duration
+// with an unknown video duration keeps the legacy chain byte-for-byte.
+func TestBuildReverseCmd_AudioDurationAloneKeepsLegacyChain(t *testing.T) {
+	legacy := BuildReverseCmd("in.mp4", true, 1, 0, 0, "out.mp4")
+	got := BuildReverseCmd("in.mp4", true, 1, 0, 8, "out.mp4")
+	if !reflect.DeepEqual(got.Args, legacy.Args) {
+		t.Fatalf("an audio-only duration must not change the chain:\ngot  %#v\nwant %#v", got.Args, legacy.Args)
+	}
+}
+
 func TestBuildReverseCmd_MultiAudioKeepsEveryTrack(t *testing.T) {
-	cmd := BuildReverseCmd("in.mkv", true, 3, "out.mkv")
+	cmd := BuildReverseCmd("in.mkv", true, 3, 0, 0, "out.mkv")
 	wantGraph := "[0:v]reverse[v];[0:a:0]areverse[a0];[0:a:1]areverse[a1];[0:a:2]areverse[a2]"
 	if got := flagValue(cmd.Args, "-filter_complex"); got != wantGraph {
 		t.Fatalf("filter_complex = %q, want %q", got, wantGraph)
@@ -210,8 +305,8 @@ func TestBuildReverseCmd_MultiAudioKeepsEveryTrack(t *testing.T) {
 }
 
 func TestBuildReverseCmd_UnknownAudioCountFallsBackToSingleTrack(t *testing.T) {
-	single := BuildReverseCmd("in.mp4", true, 1, "out.mp4")
-	fallback := BuildReverseCmd("in.mp4", true, 0, "out.mp4")
+	single := BuildReverseCmd("in.mp4", true, 1, 0, 0, "out.mp4")
+	fallback := BuildReverseCmd("in.mp4", true, 0, 0, 0, "out.mp4")
 	if !reflect.DeepEqual(single.Args, fallback.Args) {
 		t.Fatalf("a failed probe must degrade to the single-track command:\ngot  %#v\nwant %#v",
 			fallback.Args, single.Args)
@@ -219,7 +314,7 @@ func TestBuildReverseCmd_UnknownAudioCountFallsBackToSingleTrack(t *testing.T) {
 }
 
 func TestBuildReverseCmd_WithoutAudioUsesVF(t *testing.T) {
-	cmd := BuildReverseCmd("in.mp4", false, 0, "out.mp4")
+	cmd := BuildReverseCmd("in.mp4", false, 0, 0, 0, "out.mp4")
 	if got := flagValue(cmd.Args, "-vf"); got != "reverse" {
 		t.Fatalf("-vf = %q, want reverse", got)
 	}
@@ -228,6 +323,25 @@ func TestBuildReverseCmd_WithoutAudioUsesVF(t *testing.T) {
 	}
 	if got := flagValue(cmd.Args, "-filter_complex"); got != "" {
 		t.Fatalf("video-only reverse must not use -filter_complex, got %q", got)
+	}
+	if !hasArg(cmd.Args, "-sn") {
+		t.Fatalf("video-only reverse must disable subtitles (they would pass through unreversed): %#v", cmd.Args)
+	}
+	if got := flagValue(cmd.Args, "-map_chapters"); got != "-1" {
+		t.Fatalf("video-only reverse must drop the stale chapters, -map_chapters = %q", got)
+	}
+}
+
+// Reverse re-orders the timeline in both branches, so the input chapters
+// would survive with their original, now wrong timestamps and order.
+func TestBuildReverseCmd_DropsStaleChapters(t *testing.T) {
+	cmd := BuildReverseCmd("in.mp4", true, 1, 0, 0, "out.mp4")
+	if got := flagValue(cmd.Args, "-map_chapters"); got != "-1" {
+		t.Fatalf("reverse with audio must drop the stale chapters, -map_chapters = %q", got)
+	}
+	cmd = BuildReverseCmd("in.mkv", true, 3, 4, 4, "out.mkv")
+	if got := flagValue(cmd.Args, "-map_chapters"); got != "-1" {
+		t.Fatalf("reverse with durations must drop the stale chapters, -map_chapters = %q", got)
 	}
 }
 
@@ -239,6 +353,7 @@ func TestBuildReverseCmd_HDRSourceKeepsTenBit(t *testing.T) {
 		"-filter_complex", "[0:v]reverse," + testHDRSuffix + "[v];[0:a:0]areverse[a0]",
 		"-map", "[v]",
 		"-map", "[a0]",
+		"-map_chapters", "-1",
 		"-c:v", "libx265",
 		"-crf", "22",
 		"-preset", "medium",
@@ -247,15 +362,33 @@ func TestBuildReverseCmd_HDRSourceKeepsTenBit(t *testing.T) {
 		"-b:a", "192k",
 		"-y", "out.mkv",
 	}
-	cmd := BuildReverseCmd("in.mkv", true, 1, "out.mkv", testHDRProps)
+	cmd := BuildReverseCmd("in.mkv", true, 1, 0, 0, "out.mkv", testHDRProps)
 	if !reflect.DeepEqual(cmd.Args, want) {
 		t.Fatalf("got  %#v\nwant %#v", cmd.Args, want)
 	}
 }
 
+// The video-only HDR reverse must tag its HEVC for MP4-family outputs as
+// well, and never for mkv.
+func TestBuildReverseCmd_HDRTagsHEVCForMP4Family(t *testing.T) {
+	for _, out := range []string{"out.mp4", "out.mov", "out.m4v"} {
+		cmd := BuildReverseCmd("in.mkv", true, 1, 0, 0, out, testHDRProps)
+		if got := flagValue(cmd.Args, "-tag:v"); got != "hvc1" {
+			t.Fatalf("%s output must be tagged hvc1, got -tag:v %q", out, got)
+		}
+	}
+	if cmd := BuildReverseCmd("in.mkv", true, 1, 0, 0, "out.mkv", testHDRProps); hasArg(cmd.Args, "-tag:v") {
+		t.Fatalf("mkv output must not carry an HEVC tag: %#v", cmd.Args)
+	}
+	cmd := BuildReverseCmd("in.mkv", false, 0, 0, 0, "out.mov", testHDRProps)
+	if got := flagValue(cmd.Args, "-tag:v"); got != "hvc1" {
+		t.Fatalf("the video-only HDR reverse must tag .mov output hvc1, got %q", got)
+	}
+}
+
 // The video-only HDR reverse uses the -vf form like its SDR counterpart.
 func TestBuildReverseCmd_HDRSourceWithoutAudioUsesVF(t *testing.T) {
-	cmd := BuildReverseCmd("in.mkv", false, 0, "out.mkv", testHDRProps)
+	cmd := BuildReverseCmd("in.mkv", false, 0, 0, 0, "out.mkv", testHDRProps)
 	if got, want := flagValue(cmd.Args, "-vf"), "reverse,"+testHDRSuffix; got != want {
 		t.Fatalf("-vf = %q, want %q", got, want)
 	}
@@ -267,6 +400,12 @@ func TestBuildReverseCmd_HDRSourceWithoutAudioUsesVF(t *testing.T) {
 	}
 	if got := flagValue(cmd.Args, "-filter_complex"); got != "" {
 		t.Fatalf("video-only reverse must not use -filter_complex, got %q", got)
+	}
+	if !hasArg(cmd.Args, "-sn") {
+		t.Fatalf("video-only reverse must disable subtitles (they would pass through unreversed): %#v", cmd.Args)
+	}
+	if got := flagValue(cmd.Args, "-map_chapters"); got != "-1" {
+		t.Fatalf("video-only reverse must drop the stale chapters, -map_chapters = %q", got)
 	}
 }
 

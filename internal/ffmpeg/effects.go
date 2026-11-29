@@ -83,22 +83,38 @@ func audioFilterChains(filter string, n int) string {
 	return strings.Join(parts, ";")
 }
 
+// noStaleChapterArgs drops the input chapters whenever an operation
+// re-times the stream: a speed change shifts every timestamp, so surviving
+// marks would sit at their original, now wrong positions — stale marks
+// mislead more than missing ones. A pass-through (factor == 1) keeps them.
+func noStaleChapterArgs(factor float64) []string {
+	if factor == 1 {
+		return nil
+	}
+	return []string{"-map_chapters", "-1"}
+}
+
 // BuildSpeedCmd changes playback speed by the given factor via setpts for
 // video and a chained atempo filter per audio stream. Factors outside
-// 0.25-4.0 yield a zero Cmd. atempo requires re-encoding, so audio is
-// encoded to AAC at 192k; when hasAudio is false the audio branch is
-// omitted entirely. audioStreams is the probed audio track count and every
-// track is filtered and mapped so multi-track files keep all layers; a
-// count < 1 (probe failed) falls back to the legacy single-track behavior.
-// An optional trailing ColorProps (the probed color format) switches the
-// video branch to 10-bit HEVC with the source's HDR signaling laid in via
-// setparams; omitting it keeps the historical 8-bit x264 command.
+// 0.25-4.0 yield a zero Cmd — NaN and ±Inf are rejected explicitly,
+// because every range comparison on NaN is false and they would otherwise
+// slip through and render as setpts=PTS/NaN. atempo requires re-encoding,
+// so audio is encoded to AAC at 192k; when hasAudio is false the audio
+// branch is omitted entirely. audioStreams is the probed audio track count
+// and every track is filtered and mapped so multi-track files keep all
+// layers; a count < 1 (probe failed) falls back to the legacy single-track
+// behavior. A factor other than 1 re-times every timestamp, so the input
+// chapters are dropped (-map_chapters -1). An optional trailing ColorProps
+// (the probed color format) switches the video branch to 10-bit HEVC with
+// the source's HDR signaling laid in via setparams and the MP4-family
+// hvc1 tag appended; omitting it keeps the historical 8-bit x264 command.
 func BuildSpeedCmd(inputPath string, factor float64, hasAudio bool, audioStreams int, outputPath string, color ...ColorProps) Cmd {
-	if factor < 0.25 || factor > 4.0 {
+	if factor < 0.25 || factor > 4.0 || math.IsNaN(factor) || math.IsInf(factor, 0) {
 		return Cmd{}
 	}
 	n := audioStreamCount(hasAudio, audioStreams)
 	factorStr := strconv.FormatFloat(factor, 'f', -1, 64)
+	chapters := noStaleChapterArgs(factor)
 	if c := hdrProps(color); c.HDR() {
 		graph := fmt.Sprintf("[0:v]setpts=PTS/%s,%s[v]", factorStr, c.FilterSuffix())
 		if hasAudio {
@@ -108,7 +124,9 @@ func BuildSpeedCmd(inputPath string, factor float64, hasAudio bool, audioStreams
 		if hasAudio {
 			args = appendAudioMaps(args, n)
 		}
+		args = append(args, chapters...)
 		args = append(args, x265HDRArgs(c, "22", "medium")...)
+		args = append(args, hvc1TagArgs(outputPath)...)
 		if hasAudio {
 			args = append(args, "-c:a", "aac", "-b:a", "192k")
 		}
@@ -122,6 +140,7 @@ func BuildSpeedCmd(inputPath string, factor float64, hasAudio bool, audioStreams
 	if hasAudio {
 		args = appendAudioMaps(args, n)
 	}
+	args = append(args, chapters...)
 	args = append(args,
 		"-c:v", "libx264",
 		"-crf", "23",
@@ -134,28 +153,65 @@ func BuildSpeedCmd(inputPath string, factor float64, hasAudio bool, audioStreams
 	return Cmd{Args: append(args, "-y", outputPath)}
 }
 
+// reverseAudioChains renders one reverse chain per audio stream, labelled
+// a0..aN-1. When the video duration V is known (> 0), each chain first
+// normalizes its track to exactly V long before reversing — atrim cuts a
+// longer track down, apad pads a shorter one up, asetpts re-bases the
+// timestamps, and all three are no-ops on an already matching track. This
+// is what keeps the reversed audio in sync with the video when the source
+// streams differ in length. Without a known video duration the bare
+// areverse is kept unchanged.
+func reverseAudioChains(n int, videoDurSec float64) string {
+	filter := "areverse"
+	if videoDurSec > 0 {
+		v := strconv.FormatFloat(videoDurSec, 'f', -1, 64)
+		filter = "atrim=start=0:end=" + v + ",areverse,apad=whole_dur=" + v + ",asetpts=PTS-STARTPTS"
+	}
+	return audioFilterChains(filter, n)
+}
+
 // BuildReverseCmd plays the video backwards, together with its audio when
 // one exists. Both filters buffer the whole stream, so a full re-encode is
 // required; audio is encoded to AAC at 192k when present. Every probed
 // audio track (audioStreams) is reversed and mapped; a count < 1 falls
-// back to the legacy single-track behavior. An optional trailing
-// ColorProps (the probed color format) switches the video branch to
-// 10-bit HEVC with the source's HDR signaling laid in via setparams;
-// omitting it keeps the historical 8-bit x264 command.
-func BuildReverseCmd(inputPath string, hasAudio bool, audioStreams int, outputPath string, color ...ColorProps) Cmd {
+// back to the legacy single-track behavior.
+//
+// videoDurSec and audioDurSec are the probed stream durations (0 =
+// unknown). Reversing the streams independently silently desyncs them
+// whenever their lengths differ: the shorter stream simply ends, but the
+// longer one keeps playing with its content landing at the wrong offset.
+// When the video duration V is known, every audio chain is therefore
+// normalized to exactly V before reversing (see reverseAudioChains); with
+// V unknown the historical un-normalized chain is kept. audioDurSec does
+// not alter the chain — pinning the audio to V is correct whether the
+// source track was longer or shorter, so only V branches.
+//
+// Reverse also re-times and re-orders the timeline, so the input chapters
+// are dropped (-map_chapters -1): surviving marks would carry their
+// original, now wrong timestamps. The video-only branch disables
+// subtitles too (-sn): with no explicit maps ffmpeg would copy them
+// through unreversed (mistimed), while the audio branch's explicit maps
+// already drop them — this way both branches consistently drop subtitles.
+//
+// An optional trailing ColorProps (the probed color format) switches the
+// video branch to 10-bit HEVC with the source's HDR signaling laid in via
+// setparams and the MP4-family hvc1 tag appended; omitting it keeps the
+// historical 8-bit x264 command.
+func BuildReverseCmd(inputPath string, hasAudio bool, audioStreams int, videoDurSec, audioDurSec float64, outputPath string, color ...ColorProps) Cmd {
 	c := hdrProps(color)
 	vf := "reverse"
 	if c.HDR() {
 		vf += "," + c.FilterSuffix()
 	}
 	if !hasAudio {
+		base := []string{"-i", inputPath, "-vf", vf, "-sn", "-map_chapters", "-1"}
 		if c.HDR() {
 			return Cmd{
-				Args: appendHDRReencodeArgs([]string{"-i", inputPath, "-vf", vf}, c, outputPath),
+				Args: appendHDRReencodeArgs(append(base, hvc1TagArgs(outputPath)...), c, outputPath),
 			}
 		}
 		return Cmd{
-			Args: appendReencodeArgs([]string{"-i", inputPath, "-vf", vf}, outputPath),
+			Args: appendReencodeArgs(base, outputPath),
 		}
 	}
 	n := audioStreamCount(hasAudio, audioStreams)
@@ -163,14 +219,18 @@ func BuildReverseCmd(inputPath string, hasAudio bool, audioStreams int, outputPa
 	if c.HDR() {
 		graph = "[0:v]reverse," + c.FilterSuffix() + "[v];"
 	}
-	graph += audioFilterChains("areverse", n)
+	graph += reverseAudioChains(n, videoDurSec)
 	args := append([]string{
 		"-i", inputPath,
 		"-filter_complex", graph,
 		"-map", "[v]",
 	}, appendAudioMaps(nil, n)...)
+	// Chapters keep their original timestamps through the reverse; stale
+	// marks are worse than none.
+	args = append(args, "-map_chapters", "-1")
 	if c.HDR() {
 		args = append(args, x265HDRArgs(c, "22", "medium")...)
+		args = append(args, hvc1TagArgs(outputPath)...)
 	} else {
 		args = append(args,
 			"-c:v", "libx264",

@@ -118,6 +118,23 @@ func TestEffectsWizard_CustomFactorValidation(t *testing.T) {
 		t.Fatal("expected an error for a non-numeric factor")
 	}
 
+	// "nan"/"inf" parse as floats and slip past the range comparison —
+	// they must be rejected like any other invalid factor.
+	m.factorInput.SetValue("nan")
+	m.Update(keyMsg("enter"))
+	if m.err == "" {
+		t.Fatal("expected an error for a NaN factor")
+	}
+	if m.step != "custom" {
+		t.Fatalf("must stay on the custom step for NaN, got %q", m.step)
+	}
+
+	m.factorInput.SetValue("inf")
+	m.Update(keyMsg("enter"))
+	if m.err == "" {
+		t.Fatal("expected an error for an infinite factor")
+	}
+
 	m.factorInput.SetValue("1.25")
 	_, cmd = m.Update(keyMsg("enter"))
 	if m.step != "probing" {
@@ -256,14 +273,72 @@ func TestEffectsWizard_ReverseHappyPathPushesExec(t *testing.T) {
 	_, cmd = m.Update(keyMsg("enter"))
 
 	em := execOfPush(t, cmd)
-	if got, want := flagValue(em.cmd.Args, "-filter_complex"), "[0:v]reverse[v];[0:a:0]areverse[a0]"; got != want {
-		t.Fatalf("filter_complex = %q, want %q", got, want)
+	// The probe carried the 10 s container duration, so the audio chain
+	// is normalized to exactly that length before the reverse.
+	wantGraph := "[0:v]reverse[v];[0:a:0]atrim=start=0:end=10,areverse,apad=whole_dur=10,asetpts=PTS-STARTPTS[a0]"
+	if got := flagValue(em.cmd.Args, "-filter_complex"); got != wantGraph {
+		t.Fatalf("filter_complex = %q, want %q", got, wantGraph)
 	}
 	if em.title != "Reversing video…" {
 		t.Fatalf("exec title = %q, want %q", em.title, "Reversing video…")
 	}
 	if got, want := em.cmd.Args[len(em.cmd.Args)-1], filepath.Join(dir, "clip_reversed.mp4"); got != want {
 		t.Fatalf("output path = %q, want %q", got, want)
+	}
+}
+
+// The probe must carry the video duration so the reverse generator can
+// normalize the audio to it: the video stream's own duration wins over the
+// container duration, which can cover a longer audio track.
+func TestEffectsWizard_ProbeCarriesVideoDuration(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "clip.mkv")
+	res := videoWithAudio("10")
+	res.Streams[0].Duration = "7" // stream duration beats the container's 10
+	cfg := Config{Prober: &fakeProber{results: map[string]*ffprobe.ProbeResult{in: res}}}
+	m := newEffectsWizard(cfg, in)
+
+	m.Update(keyMsg("down"))
+	_, cmd := m.Update(keyMsg("enter")) // Reverse -> probing
+	probe := effectsProbeOf(t, cmd)
+	if probe.err != nil {
+		t.Fatalf("probe failed: %v", probe.err)
+	}
+	if probe.videoDurSec != 7 {
+		t.Fatalf("probe video duration = %v, want 7 (stream duration wins)", probe.videoDurSec)
+	}
+
+	m.Update(probe) // -> output
+	_, cmd = m.Update(keyMsg("enter"))
+	em := execOfPush(t, cmd)
+	wantGraph := "[0:v]reverse[v];[0:a:0]atrim=start=0:end=7,areverse,apad=whole_dur=7,asetpts=PTS-STARTPTS[a0]"
+	if got := flagValue(em.cmd.Args, "-filter_complex"); got != wantGraph {
+		t.Fatalf("the probed duration must reach the generated cmd: %q, want %q", got, wantGraph)
+	}
+}
+
+// Without any usable duration the reverse keeps the legacy audio chain.
+func TestEffectsWizard_UnknownDurationKeepsLegacyReverseChain(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "clip.mp4")
+	cfg := Config{Prober: &fakeProber{results: map[string]*ffprobe.ProbeResult{
+		in: videoWithAudio(""), // no container or stream duration
+	}}}
+	m := newEffectsWizard(cfg, in)
+
+	m.Update(keyMsg("down"))
+	_, cmd := m.Update(keyMsg("enter")) // Reverse -> probing
+	probe := effectsProbeOf(t, cmd)
+	if probe.videoDurSec != 0 {
+		t.Fatalf("probe video duration = %v, want 0 (unknown)", probe.videoDurSec)
+	}
+	m.Update(probe) // -> output
+	_, cmd = m.Update(keyMsg("enter"))
+
+	em := execOfPush(t, cmd)
+	wantGraph := "[0:v]reverse[v];[0:a:0]areverse[a0]"
+	if got := flagValue(em.cmd.Args, "-filter_complex"); got != wantGraph {
+		t.Fatalf("filter_complex = %q, want the legacy chain %q", got, wantGraph)
 	}
 }
 

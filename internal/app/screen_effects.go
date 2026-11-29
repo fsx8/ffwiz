@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"math"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 type effectsAudioMsg struct {
 	hasAudio     bool
 	audioStreams int            // probed audio track count; every track must survive
+	videoDurSec  float64        // probed video duration in seconds; 0 = unknown, drives the reverse audio sync
 	note         string         // HDR/10-bit note for the re-encoding ops; empty when N/A
 	props        ffx.ColorProps // generator input for the HDR-preserving branch
 	err          error
@@ -40,6 +42,7 @@ type effectsWizard struct {
 	factor       float64
 	hasAudio     bool
 	audioStreams int
+	videoDur     float64 // probed video duration in seconds; 0 = unknown
 	hdrNote      string
 	props        ffx.ColorProps // color props for the HDR-preserving generators
 	fromCustom   bool
@@ -256,7 +259,10 @@ func (m *effectsWizard) selectFactor() (tea.Model, tea.Cmd) {
 
 func (m *effectsWizard) applyCustom() (tea.Model, tea.Cmd) {
 	f, err := strconv.ParseFloat(strings.TrimSpace(m.factorInput.Value()), 64)
-	if err != nil || f < 0.25 || f > 4.0 {
+	// NaN and ±Inf parse successfully but slip past every range
+	// comparison, so they must be rejected explicitly — otherwise the
+	// generator would be asked for setpts=PTS/NaN.
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0.25 || f > 4.0 {
 		m.err = "speed factor must be a number between 0.25 and 4.0"
 		return m, nil
 	}
@@ -276,8 +282,10 @@ func (m *effectsWizard) beginSpeed(f float64) (tea.Model, tea.Cmd) {
 // probeCmd runs a single ffprobe off the UI thread to learn whether the
 // file has audio (speed/reverse re-encode audio only when present), how
 // many audio tracks it carries (every one of them must survive the
-// filter_complex), and the source color format (both ops re-encode; the
-// HDR-preserving branch and its note come from the same probe).
+// filter_complex), the source color format (both ops re-encode; the
+// HDR-preserving branch and its note come from the same probe), and the
+// video duration (reverse normalizes the audio to it so the reversed
+// streams stay in sync).
 func (m *effectsWizard) probeCmd() tea.Cmd {
 	prober := m.cfg.Prober
 	path := m.filePath
@@ -294,13 +302,25 @@ func (m *effectsWizard) probeCmd() tea.Cmd {
 		}
 		note := ""
 		props := ffx.ColorProps{}
+		videoDur := 0.0
 		if s := res.FirstVideo(); s != nil {
 			note = hdrPreserveNoteFor(*s)
 			props = colorProps(*s)
+			// The video stream's own duration wins: the container
+			// duration can cover a longer audio track.
+			if d, ok := parseProbeSeconds(s.Duration); ok {
+				videoDur = d.Seconds()
+			}
+		}
+		if videoDur == 0 {
+			if d, ok := parseProbeSeconds(res.Format.Duration); ok {
+				videoDur = d.Seconds()
+			}
 		}
 		return effectsAudioMsg{
 			hasAudio:     res.HasAudio(),
 			audioStreams: len(res.StreamsOfType("audio")),
+			videoDurSec:  videoDur,
 			note:         note,
 			props:        props,
 		}
@@ -323,6 +343,7 @@ func (m *effectsWizard) applyProbe(msg effectsAudioMsg) (tea.Model, tea.Cmd) {
 	}
 	m.hasAudio = msg.hasAudio
 	m.audioStreams = msg.audioStreams
+	m.videoDur = msg.videoDurSec
 	m.hdrNote = msg.note
 	m.props = msg.props
 	return m.beginOutput()
@@ -360,7 +381,10 @@ func (m *effectsWizard) run() (tea.Model, tea.Cmd) {
 		cmd = ffx.BuildSpeedCmd(m.filePath, m.factor, m.hasAudio, m.audioStreams, outPath, m.props)
 		title = "Changing speed…"
 	case "reverse":
-		cmd = ffx.BuildReverseCmd(m.filePath, m.hasAudio, m.audioStreams, outPath, m.props)
+		// Only the video duration is passed; the generator pins every
+		// audio chain to it, which is correct for longer and shorter
+		// source audio alike.
+		cmd = ffx.BuildReverseCmd(m.filePath, m.hasAudio, m.audioStreams, m.videoDur, 0, outPath, m.props)
 		title = "Reversing video…"
 	default:
 		cmd = ffx.BuildMuteCmd(m.filePath, outPath)
