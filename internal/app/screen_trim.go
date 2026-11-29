@@ -224,7 +224,19 @@ func (m *trimWizard) startTrim(msg trimKeyframesMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	cmd := ffx.BuildTrimCmd(m.filePath, ffx.FormatTimeSpec(snapped), ffx.FormatTimeSpec(p.endSec), p.outPath)
-	return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
+	// The trim is launched, so the wizard's work is done: leave the
+	// snapping step and clear the consumed pending cut. Staying in
+	// "snapping" meant returning from a finished trim landed on a
+	// perpetual "Finding keyframes…" spinner with dead keys until Esc,
+	// and a stale probe result could have found live pending values.
+	m.step = "form"
+	m.pending = trimPending{}
+	m.probeCancel = nil // the probe closure already deferred its own cancel
+	// Pin the progress-bar total to the actual cut length: the exec
+	// screen's flag heuristic cannot know that output-side -ss/-to bound
+	// the output duration, and the snapped start is what will really run.
+	expected := time.Duration((p.endSec - snapped) * float64(time.Second))
+	return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
 }
 
 func (m *trimWizard) View() string {

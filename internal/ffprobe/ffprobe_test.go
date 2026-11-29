@@ -77,7 +77,7 @@ func TestProber_KeyframesBuildsNokeyArgs(t *testing.T) {
 		"-v", "quiet",
 		"-skip_frame", "nokey",
 		"-select_streams", "v:0",
-		"-show_entries", "frame=pts_time",
+		"-show_entries", "frame=pts_time:format=start_time",
 		"-of", "json",
 		"clip.mp4",
 	}
