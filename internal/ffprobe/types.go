@@ -112,6 +112,12 @@ type StreamSideData struct {
 	// Content light level metadata: cd/m² integers.
 	MaxContent SideRational `json:"max_content"`
 	MaxAverage SideRational `json:"max_average"`
+
+	// Display Matrix side data: the counter-clockwise rotation in degrees
+	// the container declares for this stream (0 when absent). ffprobe
+	// spells the side data type "DisplayMatrix" on newer versions and
+	// "Display Matrix" on older ones; both are matched by RotationDeg.
+	Rotation float64 `json:"rotation"`
 }
 
 // MasteringDisplay returns the stream's "Mastering display metadata" side
@@ -215,4 +221,41 @@ func (s Stream) IsAttachedPic() bool {
 		return v
 	}
 	return false
+}
+
+// RotationDeg returns the counter-clockwise display rotation the stream's
+// Display Matrix side data declares, normalized to 0/90/180/270; 0 when the
+// stream carries no (parsable) rotation. ffmpeg applies this rotation
+// automatically before filters run, so a ±90°/270° source delivers
+// height×width frames to filtergraphs even though ffprobe still reports the
+// coded dimensions below.
+func (s Stream) RotationDeg() int {
+	for _, sd := range s.SideData {
+		if sd.SideDataType != "DisplayMatrix" && sd.SideDataType != "Display Matrix" {
+			continue
+		}
+		r := ((int(math.Round(sd.Rotation)) % 360) + 360) % 360
+		if r != 90 && r != 180 && r != 270 {
+			r = 0
+		}
+		return r
+	}
+	return 0
+}
+
+// IsVerticallyRotated reports whether automatic rotation turns the frame on
+// its side (±90°/270°), i.e. displayed width and height are swapped.
+func (s Stream) IsVerticallyRotated() bool {
+	r := s.RotationDeg()
+	return r == 90 || r == 270
+}
+
+// DisplayDims returns the frame size as displayed after automatic rotation:
+// width and height are swapped for ±90°/270° sources, coded dimensions pass
+// through otherwise.
+func (s Stream) DisplayDims() (int, int) {
+	if s.IsVerticallyRotated() {
+		return s.Height, s.Width
+	}
+	return s.Width, s.Height
 }

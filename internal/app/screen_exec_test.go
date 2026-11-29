@@ -128,3 +128,34 @@ func TestExecScreen_EscWhileRunningCancels(t *testing.T) {
 		t.Fatal("esc while running must cancel the exec context")
 	}
 }
+
+// A caller-supplied total must pin the progress bar without probing, and
+// noProgressTotal must force the indeterminate indicator (no probe either).
+func TestExecScreen_ExpectedTotal(t *testing.T) {
+	cfg := Config{Runner: fakeRunner{}}
+	m := newExecScreen(cfg, "t", execx.Cmd{Name: "ffmpeg"}, 90*time.Second)
+	m.Init()
+	if m.probing {
+		t.Fatal("a pinned total must not probe")
+	}
+	if m.dur != 90*time.Second {
+		t.Fatalf("dur = %v, want the pinned 90s", m.dur)
+	}
+
+	ind := newExecScreen(cfg, "t", execx.Cmd{Name: "ffmpeg"}, noProgressTotal)
+	ind.Init()
+	if ind.probing {
+		t.Fatal("noProgressTotal must not probe")
+	}
+	if ind.dur != 0 {
+		t.Fatalf("dur = %v, want 0 (indeterminate)", ind.dur)
+	}
+
+	auto := newExecScreen(Config{Runner: fakeRunner{}, Prober: &fakeProber{results: map[string]*ffprobe.ProbeResult{
+		"in.mp4": videoWithAudio("30"),
+	}}}, "t", execx.Cmd{Name: "ffmpeg", Args: []string{"-i", "in.mp4", "-y", "o.mp4"}})
+	auto.Init()
+	if !auto.probing {
+		t.Fatal("the default must keep probing for the total")
+	}
+}

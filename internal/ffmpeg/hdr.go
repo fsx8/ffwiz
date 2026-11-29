@@ -1,6 +1,7 @@
 package ffmpeg
 
 import (
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -123,6 +124,21 @@ func x265HDRArgs(c ColorProps, crf, preset string) []string {
 func appendHDRReencodeArgs(args []string, c ColorProps, outputPath string) []string {
 	args = append(args, x265HDRArgs(c, "22", "medium")...)
 	return append(args, "-c:a", "copy", "-y", outputPath)
+}
+
+// hvc1TagArgs returns the arguments that mark HEVC as hvc1 for Apple
+// compatibility when the output lives in the MP4 family, or nil for any
+// other container. Without the tag ffmpeg writes hev1, which QuickTime,
+// iOS and many hardware players refuse to play — and the default output
+// names of the re-encode wizards keep the input's extension, so HDR phone
+// recordings (.mov/.mp4) land exactly in that trap. The simple -vf
+// generators encode exactly one video stream, so the unindexed -tag:v form
+// is correct.
+func hvc1TagArgs(outputPath string) []string {
+	if isMP4VideoExt(strings.ToLower(filepath.Ext(outputPath))) {
+		return []string{"-tag:v", "hvc1"}
+	}
+	return nil
 }
 
 // hdrProps extracts the optional trailing ColorProps from a generator's

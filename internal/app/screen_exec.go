@@ -58,13 +58,23 @@ type execModel struct {
 	running bool
 	done    *execDoneMsg
 	style   lipgloss.Style
+
+	// expectedTotal pins the progress-bar total when the caller knows it
+	// better than flag parsing can (output-side -ss/-to, side inputs).
+	// > 0: use it verbatim; noProgressTotal: run indeterminate; zero (the
+	// default): derive it by probing every -i input as before.
+	expectedTotal time.Duration
 }
 
-func newExecScreen(cfg Config, title string, cmd execx.Cmd) *execModel {
+// noProgressTotal forces an indeterminate progress indicator for commands
+// whose output length is meaningless (e.g. a single-frame screenshot).
+const noProgressTotal time.Duration = -1
+
+func newExecScreen(cfg Config, title string, cmd execx.Cmd, expectedTotal ...time.Duration) *execModel {
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
 	ctx, cancel := context.WithCancel(context.Background())
-	return &execModel{
+	m := &execModel{
 		cfg:       cfg,
 		title:     title,
 		cmd:       cmd,
@@ -76,6 +86,10 @@ func newExecScreen(cfg Config, title string, cmd execx.Cmd) *execModel {
 		startedAt: time.Now(),
 		style:     lipgloss.NewStyle().Padding(1, 2),
 	}
+	if len(expectedTotal) > 0 {
+		m.expectedTotal = expectedTotal[0]
+	}
+	return m
 }
 
 func (m *execModel) Init() tea.Cmd {
@@ -87,9 +101,17 @@ func (m *execModel) Init() tea.Cmd {
 
 	cmd := ffx.AddProgressArgs(m.cmd.Args)
 	streamCmd := execx.Cmd{Name: m.cmd.Name, Args: cmd}
-	go func() {
-		m.probeCh <- execTotalDuration(m.ctx, m.cfg.Prober, streamCmd.Args)
-	}()
+	switch {
+	case m.expectedTotal > 0:
+		m.dur = m.expectedTotal
+		m.probing = false
+	case m.expectedTotal == noProgressTotal:
+		m.probing = false
+	default:
+		go func() {
+			m.probeCh <- execTotalDuration(m.ctx, m.cfg.Prober, streamCmd.Args)
+		}()
+	}
 
 	go func() {
 		exitCode, err := m.cfg.Runner.RunStreaming(m.ctx, streamCmd,

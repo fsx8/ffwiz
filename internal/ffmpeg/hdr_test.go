@@ -1,6 +1,7 @@
 package ffmpeg
 
 import (
+	"slices"
 	"testing"
 )
 
@@ -124,5 +125,28 @@ func TestColorPropsX265Params(t *testing.T) {
 	}
 	if got := (ColorProps{}).X265Params(); got != "" {
 		t.Fatalf("no metadata must omit the parameter, got %q", got)
+	}
+}
+
+// HEVC re-encodes landing in the MP4 family must carry the hvc1 tag so
+// Apple players recognize them (the other generators behave like Modify
+// Tracks, which already tags hvc1).
+func TestHVCTagArgs(t *testing.T) {
+	cases := []struct {
+		path string
+		want []string
+	}{
+		{"out/c.mp4", []string{"-tag:v", "hvc1"}},
+		{"out/c.MOV", []string{"-tag:v", "hvc1"}},
+		{"out/c.m4v", []string{"-tag:v", "hvc1"}},
+		{"out/c.mkv", nil},
+		{"out/c.webm", nil},
+		{"out/c", nil},
+	}
+	for _, c := range cases {
+		got := hvc1TagArgs(c.path)
+		if !slices.Equal(got, c.want) {
+			t.Errorf("hvc1TagArgs(%q) = %v, want %v", c.path, got, c.want)
+		}
 	}
 }
