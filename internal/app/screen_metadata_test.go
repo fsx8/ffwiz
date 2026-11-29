@@ -383,3 +383,84 @@ func TestMetadataWizard_EscFromTagsDisarmsOverwriteGuard(t *testing.T) {
 		t.Fatalf("a fresh flow must start disarmed, armedFor=%q", m.guard.armedFor)
 	}
 }
+
+// Tag values routinely exceed the short-input limit (a 42-char iTunes
+// title is ordinary). Prefilling a longer tag must not truncate it in the
+// field, and writing the fields back must preserve the full strings —
+// editing the artist alone must never corrupt an untouched long
+// title/comment.
+func TestMetadataWizard_LongTagsSurvivePrefillAndWriteBack(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "clip.mp4")
+	longTitle := strings.Repeat("T", 42)
+	longComment := strings.Repeat("C", 40)
+	cfg := Config{Prober: &fakeProber{results: map[string]*ffprobe.ProbeResult{
+		in: taggedResult(map[string]string{"title": longTitle, "comment": longComment}),
+	}}}
+	m := newMetadataWizard(cfg, in)
+
+	m.Update(metadataProbeOf(t, selectMetadataOp(t, m, 0)))
+	if got := m.title.Value(); got != longTitle {
+		t.Fatalf("title prefill = %d chars, want the full %d", len(got), len(longTitle))
+	}
+	if got := m.comment.Value(); got != longComment {
+		t.Fatalf("comment prefill = %d chars, want the full %d", len(got), len(longComment))
+	}
+	if got := m.collectedTags()["title"]; got != longTitle {
+		t.Fatalf("collectedTags title = %q, want the full prefill", got)
+	}
+
+	// Touch only the artist, then run the flow to the exec screen.
+	m.artist.SetValue("Someone")
+	m.Update(keyMsg("enter")) // tags -> output
+	_, cmd := m.Update(keyMsg("enter"))
+
+	em := execOfPush(t, cmd)
+	if argIndex(em.cmd.Args, "title="+longTitle) < 0 {
+		t.Fatalf("long title must survive write-back: %#v", em.cmd.Args)
+	}
+	if argIndex(em.cmd.Args, "comment="+longComment) < 0 {
+		t.Fatalf("long comment must survive write-back: %#v", em.cmd.Args)
+	}
+	if argIndex(em.cmd.Args, "artist=Someone") < 0 {
+		t.Fatalf("edited artist missing: %#v", em.cmd.Args)
+	}
+}
+
+// Delete-on-clear holds for long tags too: clearing a prefilled 40-char
+// comment must delete it, not keep or truncate it.
+func TestMetadataWizard_ClearingLongTagDeletesIt(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "clip.mp4")
+	longComment := strings.Repeat("C", 40)
+	cfg := Config{Prober: &fakeProber{results: map[string]*ffprobe.ProbeResult{
+		in: taggedResult(map[string]string{"comment": longComment}),
+	}}}
+	m := newMetadataWizard(cfg, in)
+
+	m.Update(metadataProbeOf(t, selectMetadataOp(t, m, 0)))
+	m.title.SetValue("New")
+	m.comment.SetValue("")    // clear the prefilled long comment
+	m.Update(keyMsg("enter")) // tags -> output
+	_, cmd := m.Update(keyMsg("enter"))
+
+	em := execOfPush(t, cmd)
+	args := em.cmd.Args
+	deletes := 0
+	for i, a := range args {
+		if a == "-metadata" && args[i+1] == "comment=" {
+			deletes++
+		}
+	}
+	if deletes == 0 {
+		t.Fatalf("expected a deleting -metadata comment= argument, got %#v", args)
+	}
+	for _, a := range args {
+		if a == "comment="+longComment {
+			t.Fatal("the long comment must not be re-written")
+		}
+		if a == "comment="+longComment[:32] {
+			t.Fatalf("the cleared comment must not be re-written truncated: %#v", args)
+		}
+	}
+}

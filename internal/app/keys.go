@@ -113,14 +113,27 @@ func renderWarnLine(g overwriteGuard) string {
 }
 
 // newShortInput returns a short single-line text input (time specs, CRF,
-// crop fields, metadata tags, …) with the same width and character limit
-// across all wizards.
+// crop fields, …) with the same width and character limit across all
+// wizards.
 func newShortInput(placeholder string) textinput.Model {
 	in := textinput.New()
 	in.Placeholder = placeholder
 	in.Prompt = "> "
 	in.CharLimit = 32
 	in.Width = 30
+	return in
+}
+
+// newTagInput returns a single-line text input for media tag values
+// (metadata title/artist/comment). Tags routinely exceed the short-input
+// limit, and a prefilled tag truncated at the limit would be written back
+// corrupted when the wizard saves the fields — so the limit here matches
+// the generous one of path inputs.
+func newTagInput() textinput.Model {
+	in := textinput.New()
+	in.Prompt = "> "
+	in.CharLimit = 4096
+	in.Width = 50
 	return in
 }
 

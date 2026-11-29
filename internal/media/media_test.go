@@ -3,6 +3,7 @@ package media
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -90,7 +91,7 @@ func TestNaturalLess(t *testing.T) {
 		{"a1b2", "a1b10", true},
 		{"abc", "abd", true},
 		{"ab", "abc", true},
-		{"a01", "a1", false}, // numerically equal, not less
+		{"a01", "a1", true}, // numerically equal: the full-string tie-break decides (deterministic)
 		{"", "a", true},
 		{"2", "10", true},
 		{"B.mp4", "a.mp4", false}, // case-insensitive: b > a
@@ -102,6 +103,40 @@ func TestNaturalLess(t *testing.T) {
 		if got := naturalLess(c.a, c.b); got != c.want {
 			t.Errorf("naturalLess(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
 		}
+	}
+}
+
+// Names differing only in case fold to the same bytes, so the folded
+// comparison ties and the full-string tie-break must decide — otherwise
+// naturalCompare reports "equal" and the sort order follows the input.
+func TestNaturalCompareBreaksCaseTie(t *testing.T) {
+	ab := naturalCompare("A.mp4", "a.mp4")
+	ba := naturalCompare("a.mp4", "A.mp4")
+	if ab == 0 {
+		t.Fatal("case-only names must not compare equal")
+	}
+	if ab != -ba {
+		t.Fatalf("naturalCompare must be antisymmetric, got %d / %d", ab, ba)
+	}
+	if ab != -1 {
+		t.Fatalf(`naturalCompare("A.mp4", "a.mp4") = %d, want -1 (raw byte order)`, ab)
+	}
+}
+
+// A fold-equal name set must sort to the same order regardless of the
+// input order: the tie-break makes the comparison a total order.
+func TestNaturalSortIsOrderIndependent(t *testing.T) {
+	names := []string{"part10.mp4", "a1.mp4", "B.mp4", "part2.mp4", "a.mp4", "A.mp4", "b.mp4", "a01.mp4"}
+
+	forward := slices.Clone(names)
+	slices.SortFunc(forward, naturalCompare)
+
+	reversed := slices.Clone(names)
+	slices.Reverse(reversed)
+	slices.SortFunc(reversed, naturalCompare)
+
+	if !slices.Equal(forward, reversed) {
+		t.Fatalf("sort depends on input order:\nforward: %v\nreversed: %v", forward, reversed)
 	}
 }
 

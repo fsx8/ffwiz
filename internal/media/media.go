@@ -119,12 +119,15 @@ func naturalLess(a, b string) bool {
 		ia++
 		ib++
 	}
-	// Whichever string still has characters left is larger. Fully
-	// folded-equal strings fall back to a raw byte comparison so the
-	// resulting sort order is deterministic.
+	// Whichever string still has characters left is larger. When both
+	// tails are empty the strings are fold- and numerically equal, and a
+	// full raw byte comparison breaks the tie ("A.mp4" before "a.mp4")
+	// so the sort order never depends on the directory's input order.
+	// Numerically equal runs ("a01" vs "a1") may be decided by this
+	// tie-break too — arbitrary, but deterministic.
 	ta, tb := a[ia:], b[ib:]
 	if len(ta) != len(tb) {
 		return len(ta) < len(tb)
 	}
-	return ta < tb
+	return a < b
 }

@@ -22,6 +22,18 @@ func TestParseTimeSpec(t *testing.T) {
 		{"1:60", 120, false}, // lenient like ffmpeg: rolls over
 		{"1:1:1:1", 0, true},
 		{"1.5:30", 0, true},
+		// strconv.ParseFloat accepts these; ffmpeg rejects the garbage
+		// timestamps they render to, and NaN slips past ValidateTrim's
+		// start<end check (NaN comparisons are false).
+		{"NaN", 0, true},
+		{"nan", 0, true},
+		{"inf", 0, true},
+		{"Inf", 0, true},
+		{"+Inf", 0, true},
+		{"-Inf", 0, true},
+		{"Infinity", 0, true},
+		{"1:NaN", 0, true},
+		{"1e3", 1000, false}, // ordinary scientific notation stays valid
 	}
 	for _, c := range cases {
 		got, err := ParseTimeSpec(c.in)
@@ -56,5 +68,11 @@ func TestValidateTrim(t *testing.T) {
 	}
 	if err := ValidateTrim("0", "bad"); err == nil {
 		t.Fatal("invalid end accepted")
+	}
+	if err := ValidateTrim("NaN", "10"); err == nil {
+		t.Fatal("NaN start accepted (NaN comparisons are false, so the range check cannot catch it)")
+	}
+	if err := ValidateTrim("0", "inf"); err == nil {
+		t.Fatal("infinite end accepted")
 	}
 }

@@ -2,6 +2,7 @@ package ffmpeg
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -24,6 +25,13 @@ func ParseTimeSpec(s string) (float64, error) {
 		v, err := strconv.ParseFloat(p, 64)
 		if err != nil || v < 0 {
 			return 0, fmt.Errorf("invalid time %q: %q is not a number", s, p)
+		}
+		// ParseFloat also accepts "NaN" and "inf"; NaN slips past the
+		// start<end check in ValidateTrim (NaN comparisons are false)
+		// and infinite values render as garbage timestamps, so refuse
+		// them here. Ordinary scientific notation ("1e3") stays valid.
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, fmt.Errorf("invalid time %q: %q is not a finite number", s, p)
 		}
 		// Only the final component (seconds) may be fractional.
 		if i < len(parts)-1 {

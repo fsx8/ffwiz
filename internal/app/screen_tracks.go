@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/spinner"
@@ -23,6 +24,7 @@ import (
 
 type tracksDoneMsg struct {
 	tracks []trackView
+	dur    time.Duration // container duration; pins the exec progress total
 	err    error
 }
 
@@ -65,6 +67,7 @@ type tracksWizard struct {
 	codecList     list.Model
 	codecBulk     bool          // codec choice applies to every track of codecBulkType
 	codecBulkType ffx.TrackType // captured when the chooser opens
+	dur           time.Duration // container duration from the Init probe
 	out           textinput.Model
 	guard         overwriteGuard
 	vp            viewport.Model // scrolls the track list; keys stay with Update
@@ -130,7 +133,17 @@ func (m *tracksWizard) Init() tea.Cmd {
 		if len(tvs) == 0 {
 			return tracksDoneMsg{err: errNoTracks{}}
 		}
-		return tracksDoneMsg{tracks: tvs}
+		// The container duration pins the exec screen's progress total:
+		// its auto-detection sums every -i input, so an imported sidecar
+		// (e.g. a 60s .srt) would double the expected total. secs > 0
+		// also drops NaN, which slips past Duration()'s own check.
+		var dur time.Duration
+		if secs, ok := res.Duration(); ok && secs > 0 {
+			if d := time.Duration(secs * float64(time.Second)); d > 0 {
+				dur = d
+			}
+		}
+		return tracksDoneMsg{tracks: tvs, dur: dur}
 	})
 }
 
@@ -222,6 +235,7 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.tracks = msg.tracks
+		m.dur = msg.dur
 		for i := range m.tracks {
 			m.actions[i] = ffx.TrackActionInfo{Action: ffx.ActionKeep}
 		}
@@ -270,9 +284,14 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if ch, ok := m.codecList.SelectedItem().(simpleItem); ok {
 				if m.codecBulk {
 					for i, tv := range m.tracks {
-						if tv.Track.Type == m.codecBulkType {
-							m.actions[i] = ffx.TrackActionInfo{Action: ffx.ActionConvert, Codec: ch.value}
+						// Shift+C converts every track of the type that
+						// is not explicitly removed; a track the user
+						// marked removed stays removed even of the same
+						// type.
+						if tv.Track.Type != m.codecBulkType || m.actions[i].Action == ffx.ActionRemove {
+							continue
 						}
+						m.actions[i] = ffx.TrackActionInfo{Action: ffx.ActionConvert, Codec: ch.value}
 					}
 				} else {
 					m.actions[m.cursor] = ffx.TrackActionInfo{Action: ffx.ActionConvert, Codec: ch.value}
@@ -316,7 +335,7 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.step = "tracks"
 					return m, nil
 				}
-				return m, push(newExecScreen(m.cfg, "Converting…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
+				return m, push(newExecScreen(m.cfg, "Converting…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, m.dur))
 			case "n":
 				m.guard.armedFor = ""
 				m.step = "tracks"
