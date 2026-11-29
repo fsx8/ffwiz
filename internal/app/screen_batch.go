@@ -271,8 +271,11 @@ func isOwnBatchOutput(name string) bool {
 	return strings.HasSuffix(strings.ToLower(stem), "_batch")
 }
 
-// insideStartDir reports whether dir is a proper subdirectory of start, i.e.
-// the batch wizard's Esc may still walk up towards its starting point.
+// insideStartDir reports whether dir lies strictly inside the start
+// directory's subtree, i.e. the wizard's Esc may still walk up towards its
+// starting point. Built on filepath.Rel rather than a string prefix, so a
+// "/" start directory behaves (Rel("/", "/x") = "x", Rel("/", "/") = ".")
+// and prefix-adjacent names ("/videos" vs "/videos-backup") can never match.
 func insideStartDir(dir, start string) bool {
 	rel, err := filepath.Rel(start, dir)
 	if err != nil {

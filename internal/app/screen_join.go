@@ -479,19 +479,6 @@ func displayWidth(w int, sar string) int {
 	return int(math.Round(float64(w) * num / den))
 }
 
-// insideStartDir reports whether dir lies strictly inside the start
-// directory's subtree. Built on filepath.Rel rather than a string prefix,
-// so a "/" start directory behaves (Rel("/", "/x") = "x", Rel("/", "/")
-// = ".") and prefix-adjacent names ("/videos" vs "/videos-backup") can
-// never match.
-func insideStartDir(dir, startDir string) bool {
-	rel, err := filepath.Rel(startDir, dir)
-	if err != nil {
-		return false
-	}
-	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
 func anyHasAudio(inputs []ffx.JoinInput) bool {
 	for _, in := range inputs {
 		if in.HasAudio {
