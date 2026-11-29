@@ -13,7 +13,7 @@ import (
 func TestTransformRotate90(t *testing.T) {
 	requireTools(t)
 	out := filepath.Join(t.TempDir(), "basic_rot90.mp4")
-	cmd := ffx.BuildRotateCmd(fx(t, "basic.mp4"), 90, out)
+	cmd := ffx.BuildRotateCmd(fx(t, "basic.mp4"), 90, out, ffx.StreamLayout{})
 	runFFmpeg(t, 3*time.Minute, cmd.Args)
 
 	res := probeFile(t, out)
@@ -37,7 +37,7 @@ func TestTransformRotate90(t *testing.T) {
 func TestTransformRotate180(t *testing.T) {
 	requireTools(t)
 	out := filepath.Join(t.TempDir(), "basic_rot180.mp4")
-	cmd := ffx.BuildRotateCmd(fx(t, "basic.mp4"), 180, out)
+	cmd := ffx.BuildRotateCmd(fx(t, "basic.mp4"), 180, out, ffx.StreamLayout{})
 	runFFmpeg(t, 3*time.Minute, cmd.Args)
 
 	res := probeFile(t, out)
@@ -58,7 +58,7 @@ func TestTransformRotate180(t *testing.T) {
 func TestTransformRotate270(t *testing.T) {
 	requireTools(t)
 	out := filepath.Join(t.TempDir(), "basic_rot270.mp4")
-	cmd := ffx.BuildRotateCmd(fx(t, "basic.mp4"), 270, out)
+	cmd := ffx.BuildRotateCmd(fx(t, "basic.mp4"), 270, out, ffx.StreamLayout{})
 	runFFmpeg(t, 3*time.Minute, cmd.Args)
 
 	res := probeFile(t, out)
@@ -75,7 +75,7 @@ func TestTransformRotate270(t *testing.T) {
 func TestTransformFlipHorizontal(t *testing.T) {
 	requireTools(t)
 	out := filepath.Join(t.TempDir(), "join_a_fliph.mp4")
-	cmd := ffx.BuildFlipCmd(fx(t, "join_a.mp4"), "h", out)
+	cmd := ffx.BuildFlipCmd(fx(t, "join_a.mp4"), "h", out, ffx.StreamLayout{})
 	runFFmpeg(t, 3*time.Minute, cmd.Args)
 
 	res := probeFile(t, out)
@@ -94,7 +94,7 @@ func TestTransformFlipHorizontal(t *testing.T) {
 func TestTransformFlipVertical(t *testing.T) {
 	requireTools(t)
 	out := filepath.Join(t.TempDir(), "join_a_flipv.mp4")
-	cmd := ffx.BuildFlipCmd(fx(t, "join_a.mp4"), "v", out)
+	cmd := ffx.BuildFlipCmd(fx(t, "join_a.mp4"), "v", out, ffx.StreamLayout{})
 	runFFmpeg(t, 3*time.Minute, cmd.Args)
 
 	res := probeFile(t, out)
@@ -111,7 +111,7 @@ func TestTransformFlipVertical(t *testing.T) {
 func TestTransformCrop(t *testing.T) {
 	requireTools(t)
 	out := filepath.Join(t.TempDir(), "join_a_cropped.mp4")
-	cmd := ffx.BuildCropCmd(fx(t, "join_a.mp4"), 160, 120, 320, 240, out)
+	cmd := ffx.BuildCropCmd(fx(t, "join_a.mp4"), 160, 120, 320, 240, out, ffx.StreamLayout{})
 	runFFmpeg(t, 3*time.Minute, cmd.Args)
 
 	res := probeFile(t, out)
@@ -123,4 +123,30 @@ func TestTransformCrop(t *testing.T) {
 		t.Fatalf("video codec = %s, want h264", v.CodecName)
 	}
 	assertDuration(t, res, 5, 1)
+}
+
+// Cropping an HDR/10-bit source must take the 10-bit HEVC preserving
+// branch with the signaling intact — not silently crush it to 8-bit SDR.
+func TestTransformCropPreservesHDR(t *testing.T) {
+	requireTools(t)
+	in := fx(t, "hdr_small.mkv")
+	res := probeFile(t, in)
+	props := hdrPropsFromProbe(*res.FirstVideo())
+
+	out := filepath.Join(t.TempDir(), "hdr_small_cropped.mkv")
+	cmd := ffx.BuildCropCmd(in, 0, 0, 480, 270, out, ffx.StreamLayout{}, props)
+	runFFmpeg(t, 3*time.Minute, cmd.Args)
+
+	res = probeFile(t, out)
+	v := firstStream(t, res, "video")
+	if v.CodecName != "hevc" || v.PixFmt != "yuv420p10le" {
+		t.Fatalf("video = %s %s, want 10-bit hevc (crop must not crush HDR)", v.CodecName, v.PixFmt)
+	}
+	if v.ColorTransfer != "smpte2084" || v.ColorPrimaries != "bt2020" {
+		t.Fatalf("HDR10 signaling lost: trc=%s primaries=%s", v.ColorTransfer, v.ColorPrimaries)
+	}
+	if a := firstStream(t, res, "audio"); a.CodecName != "aac" {
+		t.Fatalf("audio codec = %s, want aac (stream copy)", a.CodecName)
+	}
+	assertDuration(t, res, 10, 1)
 }

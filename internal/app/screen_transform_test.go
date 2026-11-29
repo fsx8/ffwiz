@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 
 	ffx "github.com/fsx8/ffwiz/internal/ffmpeg"
@@ -463,5 +464,137 @@ func TestTransformWizard_CropAtOriginRuns(t *testing.T) {
 	em := execOfPush(t, cmd)
 	if got := flagValue(em.cmd.Args, "-vf"); got != "crop=w=320:h=180:x=0:y=0" {
 		t.Fatalf("-vf = %q, want crop=w=320:h=180:x=0:y=0", got)
+	}
+}
+
+// rotatedVideoFixture is coded 1920x1080 but displays 1080x1920 (portrait
+// phone recording with a -90° Display Matrix).
+func rotatedVideoFixture() *ffprobe.ProbeResult {
+	return &ffprobe.ProbeResult{
+		Streams: []ffprobe.Stream{
+			{Index: 0, CodecType: "video", CodecName: "h264", Width: 1920, Height: 1080, PixFmt: "yuv420p",
+				SideData: []ffprobe.StreamSideData{{SideDataType: "DisplayMatrix", Rotation: -90}}},
+			{Index: 1, CodecType: "audio", CodecName: "aac"},
+		},
+	}
+}
+
+// The crop prefill must center on the DISPLAYED frame: ffprobe reports the
+// coded dimensions, but ffmpeg autorotates before filters run, so the
+// half-size window of a portrait clip is computed from 1080x1920.
+func TestTransformWizard_CropPrefillUsesDisplayedFrame(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "phone.mp4")
+	cfg := Config{Prober: &fakeProber{results: map[string]*ffprobe.ProbeResult{in: rotatedVideoFixture()}}}
+	m := newTransformWizard(cfg, in)
+
+	for i := 0; i < 5; i++ {
+		m.Update(keyMsg("down"))
+	}
+	_, cmd := m.Update(keyMsg("enter")) // Crop… -> probing
+	for _, msg := range msgsOf(cmd) {
+		if _, ok := msg.(spinner.TickMsg); ok {
+			continue
+		}
+		m.Update(msg)
+	}
+	if m.step != "crop" {
+		t.Fatalf("expected the crop step, got %q", m.step)
+	}
+	if m.srcW != 1080 || m.srcH != 1920 {
+		t.Fatalf("validation dims = %dx%d, want the displayed 1080x1920", m.srcW, m.srcH)
+	}
+	if got, want := m.width.Value(), "540"; got != want {
+		t.Fatalf("width = %q, want %q (half of displayed 1080)", got, want)
+	}
+	if got, want := m.height.Value(), "960"; got != want {
+		t.Fatalf("height = %q, want %q (half of displayed 1920)", got, want)
+	}
+	if got, want := m.x.Value(), "270"; got != want {
+		t.Fatalf("x = %q, want %q (centered)", got, want)
+	}
+	if got, want := m.y.Value(), "480"; got != want {
+		t.Fatalf("y = %q, want %q (centered)", got, want)
+	}
+
+	// Validation runs against the displayed frame too: a 1200-wide window
+	// exceeds the displayed width (1080) even though the coded width is 1920.
+	m.width.SetValue("1200")
+	m.height.SetValue("480")
+	m.x.SetValue("0")
+	m.y.SetValue("0")
+	m.Update(keyMsg("enter"))
+	if m.err == "" {
+		t.Fatal("a window wider than the displayed frame must be rejected")
+	}
+}
+
+// The probed stream layout must reach the generated command for every
+// transform mode: rotating a multi-track file maps all audio streams.
+func TestTransformWizard_RotatePassesLayoutToCommand(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "clip.mkv")
+	cfg := Config{Prober: &fakeProber{results: map[string]*ffprobe.ProbeResult{in: multiAudioFixture()}}}
+	m := newTransformWizard(cfg, in)
+
+	_, cmd := m.Update(keyMsg("enter")) // Rotate 90° -> probing
+	for _, msg := range msgsOf(cmd) {
+		m.Update(msg)
+	}
+	if m.step != "output" {
+		t.Fatalf("expected the output step, got %q", m.step)
+	}
+
+	_, cmd = m.Update(keyMsg("enter"))
+	em := execOfPush(t, cmd)
+	args := em.cmd.Args
+	if got := flagValue(args, "-map"); got != "0:0" {
+		t.Fatalf("-map = %q, want 0:0", got)
+	}
+	if !containsPair(args, "-map", "0:a?") {
+		t.Fatalf("all audio streams must be mapped: %v", args)
+	}
+	if got := flagValue(args, "-c:a:2"); got != "copy" {
+		t.Fatalf("-c:a:2 = %q, want copy", got)
+	}
+	if !containsPair(args, "-map", "0:s:3") {
+		t.Fatalf("subtitle streams must be mapped: %v", args)
+	}
+	if got := flagValue(args, "-c:a"); got != "" {
+		t.Fatalf("with per-stream codecs there must be no blanket -c:a, got %q", got)
+	}
+}
+
+// Cropping must not silently fall back to the 8-bit SDR branch on an HDR
+// source: the probed color props reach the crop command like for rotate.
+func TestTransformWizard_CropUsesHDRProps(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "hdr.mkv")
+	hdr := &ffprobe.ProbeResult{Streams: []ffprobe.Stream{
+		{Index: 0, CodecType: "video", CodecName: "hevc", Width: 3840, Height: 2160,
+			PixFmt: "yuv420p10le", ColorTransfer: "smpte2084", ColorPrimaries: "bt2020", ColorSpace: "bt2020nc"},
+	}}
+	cfg := Config{Prober: &fakeProber{results: map[string]*ffprobe.ProbeResult{in: hdr}}}
+	m := newTransformWizard(cfg, in)
+
+	for i := 0; i < 5; i++ {
+		m.Update(keyMsg("down"))
+	}
+	_, cmd := m.Update(keyMsg("enter")) // Crop… -> probing
+	for _, msg := range msgsOf(cmd) {
+		m.Update(msg)
+	}
+	if m.hdr.note == "" || !strings.Contains(m.hdr.note, "HDR10") {
+		t.Fatalf("crop must surface the HDR note, got %q", m.hdr.note)
+	}
+	m.Update(keyMsg("enter")) // prefilled half window -> output
+	_, cmd = m.Update(keyMsg("enter"))
+
+	em := execOfPush(t, cmd)
+	if got := flagValue(em.cmd.Args, "-c:v"); got != "libx265" {
+		t.Fatalf("-c:v = %q, want libx265 (HDR must not be crushed to 8-bit x264)", got)
+	}
+	if !strings.Contains(flagValue(em.cmd.Args, "-vf"), "setparams=") {
+		t.Fatalf("the crop filter must compose the setparams signaling: %q", flagValue(em.cmd.Args, "-vf"))
 	}
 }

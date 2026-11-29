@@ -33,11 +33,14 @@ func transformOutputName(inputPath, suffix string) string {
 
 // BuildRotateCmd rotates the video by 90, 180 or 270 degrees and re-encodes
 // it with the standard encoding tail. Any other angle yields a zero Cmd.
-// An optional trailing ColorProps (the probed color format) switches to
-// 10-bit HEVC with the source's HDR signaling laid in via setparams after
-// the transform filter; omitting it keeps the historical 8-bit x264
-// command. The same applies to flip and crop below.
-func BuildRotateCmd(inputPath string, degrees int, outputPath string, color ...ColorProps) Cmd {
+// A probed StreamLayout maps the video stream and every audio and
+// container-compatible subtitle stream explicitly (the zero value keeps
+// the historical implicit selection). An optional trailing ColorProps
+// (the probed color format) switches to 10-bit HEVC with the source's HDR
+// signaling laid in via setparams after the transform filter; omitting it
+// keeps the historical 8-bit x264 command. The same applies to flip and
+// crop below.
+func BuildRotateCmd(inputPath string, degrees int, outputPath string, layout StreamLayout, color ...ColorProps) Cmd {
 	var filter string
 	switch degrees {
 	case 90:
@@ -50,14 +53,14 @@ func BuildRotateCmd(inputPath string, degrees int, outputPath string, color ...C
 		return Cmd{}
 	}
 	return Cmd{
-		Args: reencodeArgs([]string{"-i", inputPath}, filter, outputPath, hdrProps(color)),
+		Args: reencodeArgs([]string{"-i", inputPath}, filter, outputPath, hdrProps(color), layout),
 	}
 }
 
 // BuildFlipCmd mirrors the video horizontally ("h") or vertically ("v") and
 // re-encodes it with the standard encoding tail. Any other direction yields
 // a zero Cmd.
-func BuildFlipCmd(inputPath, direction, outputPath string, color ...ColorProps) Cmd {
+func BuildFlipCmd(inputPath, direction, outputPath string, layout StreamLayout, color ...ColorProps) Cmd {
 	var filter string
 	switch direction {
 	case "h":
@@ -68,7 +71,7 @@ func BuildFlipCmd(inputPath, direction, outputPath string, color ...ColorProps) 
 		return Cmd{}
 	}
 	return Cmd{
-		Args: reencodeArgs([]string{"-i", inputPath}, filter, outputPath, hdrProps(color)),
+		Args: reencodeArgs([]string{"-i", inputPath}, filter, outputPath, hdrProps(color), layout),
 	}
 }
 
@@ -77,17 +80,19 @@ func BuildFlipCmd(inputPath, direction, outputPath string, color ...ColorProps) 
 // be non-negative; anything else yields a zero Cmd. x=0/y=0 (top-left
 // origin) is the most common crop and fully valid. Whether the window fits
 // the source is ffmpeg's job to reject.
-func BuildCropCmd(inputPath string, x, y, width, height int, outputPath string, color ...ColorProps) Cmd {
+func BuildCropCmd(inputPath string, x, y, width, height int, outputPath string, layout StreamLayout, color ...ColorProps) Cmd {
 	if width <= 0 || height <= 0 || x < 0 || y < 0 {
 		return Cmd{}
 	}
 	filter := fmt.Sprintf("crop=w=%d:h=%d:x=%d:y=%d", width, height, x, y)
 	return Cmd{
-		Args: reencodeArgs([]string{"-i", inputPath}, filter, outputPath, hdrProps(color)),
+		Args: reencodeArgs([]string{"-i", inputPath}, filter, outputPath, hdrProps(color), layout),
 	}
 }
 
-// appendReencodeArgs appends the standard 8-bit SDR encoding tail.
+// appendReencodeArgs appends the standard 8-bit SDR encoding tail. It
+// predates the StreamLayout mapping and stays the tail of the layout-less
+// generators (effects.go).
 func appendReencodeArgs(args []string, outputPath string) []string {
 	return append(args,
 		"-c:v", "libx264",
@@ -101,11 +106,28 @@ func appendReencodeArgs(args []string, outputPath string) []string {
 
 // reencodeArgs finishes a simple geometric-filter command: an HDR/10-bit
 // source gets the source's signaling composed into the filtergraph after
-// the geometric filter plus the 10-bit HEVC tail, an SDR source keeps the
-// historical 8-bit x264 command byte-for-byte.
-func reencodeArgs(args []string, filter, outputPath string, c ColorProps) []string {
+// the geometric filter plus the 10-bit HEVC tail (tagged hvc1 for MP4-family
+// outputs), an SDR source keeps the historical 8-bit x264 command
+// byte-for-byte. A probed layout is mapped explicitly before the filter;
+// the zero layout keeps the implicit selection and the blanket -c:a copy.
+func reencodeArgs(args []string, filter, outputPath string, c ColorProps, l StreamLayout) []string {
+	mapped := !l.empty()
+	args = appendPreservedStreams(args, outputPath, l)
 	if c.HDR() {
-		return appendHDRReencodeArgs(append(args, "-vf", filter+","+c.FilterSuffix()), c, outputPath)
+		args = append(args, "-vf", filter+","+c.FilterSuffix())
+		args = append(args, x265HDRArgs(c, "22", "medium")...)
+		args = append(args, hvc1TagArgs(outputPath)...)
+	} else {
+		args = append(args, "-vf", filter)
+		args = append(args,
+			"-c:v", "libx264",
+			"-crf", "23",
+			"-preset", "medium",
+			"-pix_fmt", "yuv420p",
+		)
 	}
-	return appendReencodeArgs(append(args, "-vf", filter), outputPath)
+	if !mapped {
+		args = append(args, "-c:a", "copy")
+	}
+	return append(args, "-y", outputPath)
 }

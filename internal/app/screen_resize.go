@@ -94,6 +94,7 @@ func (m *resizeWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case hdrProbeMsg:
 		if m.step == "probing" {
 			m.hdr.apply(msg)
+			m.orientPreset(msg.w, msg.h)
 			return m.beginOutput()
 		}
 	case tea.KeyMsg:
@@ -218,7 +219,12 @@ func (m *resizeWizard) applyCustom() (tea.Model, tea.Cmd) {
 			m.err = "width must be a positive integer"
 			return m, nil
 		}
-		width = w
+		width = ffx.EvenDimension(w)
+		if width != w {
+			// libx264 with yuv420p refuses odd dimensions; write the
+			// rounded value back so the user sees exactly what will run.
+			m.width.SetValue(strconv.Itoa(width))
+		}
 	}
 	if hs != "" {
 		h, err := strconv.Atoi(hs)
@@ -226,7 +232,10 @@ func (m *resizeWizard) applyCustom() (tea.Model, tea.Cmd) {
 			m.err = "height must be a positive integer"
 			return m, nil
 		}
-		height = h
+		height = ffx.EvenDimension(h)
+		if height != h {
+			m.height.SetValue(strconv.Itoa(height))
+		}
 	}
 	m.err = ""
 	m.fromCustom = true
@@ -244,6 +253,21 @@ func (m *resizeWizard) beginProbe(width, height int, label string) (tea.Model, t
 	m.width.Blur()
 	m.height.Blur()
 	return m, tea.Batch(m.spin.Tick, m.hdr.begin(m.cfg.Prober, m.filePath, hdrPreserveNoteFor))
+}
+
+// orientPreset flips a "Np" preset to scale the short side when the probed
+// frame is portrait: ffprobe reports coded dimensions, but ffmpeg applies
+// the Display Matrix rotation automatically, so the scale filter actually
+// sees the displayed (swapped) frame — scaling by HEIGHT would shrink a
+// portrait clip wrongly. The label keeps its name: "720p" means "the 720
+// side". Custom dimensions are the user's own and stay untouched.
+func (m *resizeWizard) orientPreset(displayW, displayH int) {
+	if m.fromCustom || m.outWidth != -2 || m.outHeight <= 0 {
+		return
+	}
+	if displayW > 0 && displayH > displayW {
+		m.outWidth, m.outHeight = m.outHeight, -2
+	}
 }
 
 func (m *resizeWizard) beginOutput() (tea.Model, tea.Cmd) {
@@ -264,7 +288,7 @@ func (m *resizeWizard) run() (tea.Model, tea.Cmd) {
 	if m.guard.shouldWarn(outPath) {
 		return m, nil
 	}
-	cmd := ffx.BuildResizeCmd(m.filePath, m.outWidth, m.outHeight, outPath, m.hdr.props)
+	cmd := ffx.BuildResizeCmd(m.filePath, m.outWidth, m.outHeight, outPath, m.hdr.layout, m.hdr.props)
 	return m, push(newExecScreen(m.cfg, "Resizing video…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 }
 

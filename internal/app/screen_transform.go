@@ -20,9 +20,10 @@ import (
 )
 
 type transformProbeMsg struct {
-	width  int
-	height int
-	stream *ffprobe.Stream // nil when no playable video stream was found
+	width  int              // displayed frame width (after autorotation)
+	height int              // displayed frame height
+	stream *ffprobe.Stream  // nil when no playable video stream was found
+	layout ffx.StreamLayout // probed stream layout for the explicit mapping
 	err    error
 }
 
@@ -46,9 +47,9 @@ type transformWizard struct {
 	cropH   int
 	cropX   int
 	cropY   int
-	srcW    int // probed source dimensions; 0 when unknown
-	srcH    int
-	hdr     hdrWarner // color-format note + props for the re-encoding modes
+	srcW    int       // probed displayed frame width (after autorotation); 0 when unknown
+	srcH    int       // probed displayed frame height
+	hdr     hdrWarner // color-format note + props + stream layout for all modes
 	probing bool
 	spin    spinner.Model
 
@@ -229,8 +230,9 @@ func (m *transformWizard) selectMode() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.mode = mode
-	// Every mode probes: crop needs the source dimensions for prefill and
-	// validation, the re-encoding modes need the color-format warning.
+	// Every mode probes: crop needs the displayed frame dimensions for
+	// prefill and validation, all modes need the color-format note, the
+	// preserving props, and the probed stream layout.
 	m.step = "probing"
 	m.probing = true
 	return m, tea.Batch(m.spin.Tick, m.probeCmd())
@@ -251,22 +253,35 @@ func (m *transformWizard) probeCmd() tea.Cmd {
 			return transformProbeMsg{err: err}
 		}
 		if s := res.FirstVideo(); s != nil {
-			return transformProbeMsg{width: s.Width, height: s.Height, stream: s}
+			// ffprobe reports coded dimensions; ffmpeg autorotates before
+			// filters run, so the crop prefill/validation must use the
+			// displayed frame size.
+			w, h := s.DisplayDims()
+			return transformProbeMsg{width: w, height: h, stream: s, layout: streamLayout(res)}
 		}
 		return transformProbeMsg{err: errors.New("no video stream")}
 	}
 }
 
-// applyProbe prefills the crop fields with a centered half-size window and
-// remembers the source dimensions for validation. For the re-encoding
-// modes it collects the HDR/10-bit note and the color props for the
-// preserving branch instead. On probe failure the crop fields stay empty
-// ("required" placeholders) and the user enters the values manually.
+// applyProbe prefills the crop fields with a centered half-size window of
+// the DISPLAYED frame and remembers its dimensions for validation (coded
+// dimensions lie on rotated phone video). For every mode it collects the
+// HDR/10-bit note, the color props for the preserving branch, and the
+// probed stream layout — crop must not silently fall back to the 8-bit
+// SDR command or the implicit stream selection on an HDR multi-track
+// source. On probe failure the crop fields stay empty ("required"
+// placeholders) and the user enters the values manually.
 func (m *transformWizard) applyProbe(msg transformProbeMsg) (tea.Model, tea.Cmd) {
 	if m.step != "probing" || !m.probing {
 		return m, nil
 	}
 	m.probing = false
+
+	if msg.stream != nil {
+		m.hdr.note = hdrPreserveNoteFor(*msg.stream)
+		m.hdr.props = colorProps(*msg.stream)
+		m.hdr.layout = msg.layout
+	}
 
 	if m.mode == "crop" {
 		if msg.err == nil && msg.width > 0 && msg.height > 0 {
@@ -282,11 +297,6 @@ func (m *transformWizard) applyProbe(msg transformProbeMsg) (tea.Model, tea.Cmd)
 		m.step = "crop"
 		m.refocusCrop()
 		return m, textinput.Blink
-	}
-
-	if msg.stream != nil {
-		m.hdr.note = hdrPreserveNoteFor(*msg.stream)
-		m.hdr.props = colorProps(*msg.stream)
 	}
 	return m.beginOutput()
 }
@@ -359,22 +369,22 @@ func (m *transformWizard) run() (tea.Model, tea.Cmd) {
 	title := ""
 	switch m.mode {
 	case "rotate90":
-		cmd = ffx.BuildRotateCmd(m.filePath, 90, outPath, m.hdr.props)
+		cmd = ffx.BuildRotateCmd(m.filePath, 90, outPath, m.hdr.layout, m.hdr.props)
 		title = "Rotating video…"
 	case "rotate180":
-		cmd = ffx.BuildRotateCmd(m.filePath, 180, outPath, m.hdr.props)
+		cmd = ffx.BuildRotateCmd(m.filePath, 180, outPath, m.hdr.layout, m.hdr.props)
 		title = "Rotating video…"
 	case "rotate270":
-		cmd = ffx.BuildRotateCmd(m.filePath, 270, outPath, m.hdr.props)
+		cmd = ffx.BuildRotateCmd(m.filePath, 270, outPath, m.hdr.layout, m.hdr.props)
 		title = "Rotating video…"
 	case "fliph":
-		cmd = ffx.BuildFlipCmd(m.filePath, "h", outPath, m.hdr.props)
+		cmd = ffx.BuildFlipCmd(m.filePath, "h", outPath, m.hdr.layout, m.hdr.props)
 		title = "Flipping video…"
 	case "flipv":
-		cmd = ffx.BuildFlipCmd(m.filePath, "v", outPath, m.hdr.props)
+		cmd = ffx.BuildFlipCmd(m.filePath, "v", outPath, m.hdr.layout, m.hdr.props)
 		title = "Flipping video…"
 	case "crop":
-		cmd = ffx.BuildCropCmd(m.filePath, m.cropX, m.cropY, m.cropW, m.cropH, outPath, m.hdr.props)
+		cmd = ffx.BuildCropCmd(m.filePath, m.cropX, m.cropY, m.cropW, m.cropH, outPath, m.hdr.layout, m.hdr.props)
 		title = "Cropping video…"
 	}
 	return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))

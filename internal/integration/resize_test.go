@@ -13,7 +13,7 @@ import (
 func TestResize480pOnBasic(t *testing.T) {
 	requireTools(t)
 	out := filepath.Join(t.TempDir(), "basic_480p.mp4")
-	cmd := ffx.BuildResizeCmd(fx(t, "basic.mp4"), -2, 480, out)
+	cmd := ffx.BuildResizeCmd(fx(t, "basic.mp4"), -2, 480, out, ffx.StreamLayout{})
 	runFFmpeg(t, 3*time.Minute, cmd.Args)
 
 	res := probeFile(t, out)
@@ -39,7 +39,7 @@ func TestResize480pOnBasic(t *testing.T) {
 func TestResize720pPreserves43Aspect(t *testing.T) {
 	requireTools(t)
 	out := filepath.Join(t.TempDir(), "join_a_720p.mp4")
-	cmd := ffx.BuildResizeCmd(fx(t, "join_a.mp4"), -2, 720, out)
+	cmd := ffx.BuildResizeCmd(fx(t, "join_a.mp4"), -2, 720, out, ffx.StreamLayout{})
 	runFFmpeg(t, 3*time.Minute, cmd.Args)
 
 	v := firstStream(t, probeFile(t, out), "video")
@@ -51,7 +51,7 @@ func TestResize720pPreserves43Aspect(t *testing.T) {
 func TestResizeCustomWidthAutoHeight(t *testing.T) {
 	requireTools(t)
 	out := filepath.Join(t.TempDir(), "noaudio_resized.mp4")
-	cmd := ffx.BuildResizeCmd(fx(t, "noaudio.mp4"), 320, -2, out)
+	cmd := ffx.BuildResizeCmd(fx(t, "noaudio.mp4"), 320, -2, out, ffx.StreamLayout{})
 	runFFmpeg(t, 3*time.Minute, cmd.Args)
 
 	res := probeFile(t, out)

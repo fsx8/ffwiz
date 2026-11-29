@@ -108,7 +108,7 @@ func TestHDRCompressPreservesHDR10(t *testing.T) {
 	props := hdrPropsFromProbe(*probeFile(t, in).FirstVideo())
 
 	out := filepath.Join(t.TempDir(), "hdr_small_crf28.mkv")
-	cmd := ffx.BuildCompressCmd(in, 28, "veryfast", out, props)
+	cmd := ffx.BuildCompressCmd(in, 28, "veryfast", out, ffx.StreamLayout{}, props)
 	runFFmpeg(t, 3*time.Minute, cmd.Args)
 
 	res := probeFile(t, out)
@@ -118,6 +118,33 @@ func TestHDRCompressPreservesHDR10(t *testing.T) {
 	}
 	if v.ColorTransfer != "smpte2084" || v.ColorPrimaries != "bt2020" {
 		t.Fatalf("HDR10 signaling lost: trc=%s primaries=%s", v.ColorTransfer, v.ColorPrimaries)
+	}
+	if a := firstStream(t, res, "audio"); a.CodecName != "aac" {
+		t.Fatalf("audio codec = %s, want aac (stream copy)", a.CodecName)
+	}
+	assertDuration(t, res, 10, 1)
+}
+
+// Compressing an HDR/10-bit source into the MP4 family must tag the HEVC
+// stream as hvc1: ffmpeg's default hev1 is refused by QuickTime/iOS, and
+// the wizard's default output name keeps the input extension.
+func TestHDRCompressToMovCarriesHvc1(t *testing.T) {
+	requireTools(t)
+	in := fx(t, "hdr_small.mkv")
+	res := probeFile(t, in)
+	props := hdrPropsFromProbe(*res.FirstVideo())
+
+	out := filepath.Join(t.TempDir(), "hdr_small_crf28.mov")
+	cmd := ffx.BuildCompressCmd(in, 28, "veryfast", out, streamLayoutFromProbe(res), props)
+	runFFmpeg(t, 3*time.Minute, cmd.Args)
+
+	res = probeFile(t, out)
+	v := firstStream(t, res, "video")
+	if v.CodecName != "hevc" || v.PixFmt != "yuv420p10le" {
+		t.Fatalf("video = %s %s, want 10-bit hevc", v.CodecName, v.PixFmt)
+	}
+	if v.CodecTagString != "hvc1" {
+		t.Fatalf("codec_tag_string = %q, want hvc1 (Apple compatibility)", v.CodecTagString)
 	}
 	if a := firstStream(t, res, "audio"); a.CodecName != "aac" {
 		t.Fatalf("audio codec = %s, want aac (stream copy)", a.CodecName)

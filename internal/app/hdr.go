@@ -12,18 +12,23 @@ import (
 )
 
 type hdrProbeMsg struct {
-	note  string
-	props ffx.ColorProps // generator input for the HDR-preserving branch
+	note   string
+	props  ffx.ColorProps   // generator input for the HDR-preserving branch
+	w, h   int              // displayed frame size (after autorotation)
+	layout ffx.StreamLayout // probed stream layout for the explicit mapping
 }
 
 // hdrWarner carries the async color-format probe shared by the wizards
 // that re-encode video (compress, resize, transform). The probe both
 // informs the user (a note describing what happens to HDR) and feeds the
-// generators' HDR-preserving 10-bit branch; an unreadable file simply
-// produces neither.
+// generators' HDR-preserving 10-bit branch plus their explicit stream
+// mapping; an unreadable file simply produces neither.
 type hdrWarner struct {
 	note   string
 	props  ffx.ColorProps
+	layout ffx.StreamLayout
+	dispW  int // displayed frame width (after autorotation); 0 = unknown
+	dispH  int
 	cancel context.CancelFunc // aborts the in-flight probe (set by begin)
 }
 
@@ -36,6 +41,8 @@ type hdrWarner struct {
 func (h *hdrWarner) begin(prober ffprobe.Prober, path string, noteFor func(ffprobe.Stream) string) tea.Cmd {
 	h.note = ""
 	h.props = ffx.ColorProps{}
+	h.layout = ffx.StreamLayout{}
+	h.dispW, h.dispH = 0, 0
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	h.cancel = cancel
 	return func() tea.Msg {
@@ -48,7 +55,14 @@ func (h *hdrWarner) begin(prober ffprobe.Prober, path string, noteFor func(ffpro
 			return hdrProbeMsg{}
 		}
 		if s := res.FirstVideo(); s != nil {
-			return hdrProbeMsg{note: noteFor(*s), props: colorProps(*s)}
+			w, hgt := s.DisplayDims()
+			return hdrProbeMsg{
+				note:   noteFor(*s),
+				props:  colorProps(*s),
+				w:      w,
+				h:      hgt,
+				layout: streamLayout(res),
+			}
 		}
 		return hdrProbeMsg{}
 	}
@@ -66,7 +80,28 @@ func (h *hdrWarner) cancelProbe() {
 func (h *hdrWarner) apply(msg hdrProbeMsg) bool {
 	h.note = msg.note
 	h.props = msg.props
+	h.layout = msg.layout
+	h.dispW = msg.w
+	h.dispH = msg.h
 	return h.note != ""
+}
+
+// streamLayout converts a probe result into the generators' explicit
+// stream mapping: the first playable video stream plus every audio and
+// subtitle codec in stream order. A file without playable video reports
+// VideoIndex -1 (map nothing).
+func streamLayout(res *ffprobe.ProbeResult) ffx.StreamLayout {
+	l := ffx.StreamLayout{VideoIndex: -1}
+	if v := res.FirstVideo(); v != nil {
+		l.VideoIndex = v.Index
+	}
+	for _, s := range res.StreamsOfType("audio") {
+		l.AudioCodecs = append(l.AudioCodecs, s.CodecName)
+	}
+	for _, s := range res.StreamsOfType("subtitle") {
+		l.SubtitleCodecs = append(l.SubtitleCodecs, s.CodecName)
+	}
+	return l
 }
 
 // colorProps converts a probed video stream into the generator input for
