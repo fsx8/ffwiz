@@ -2,6 +2,7 @@ package ffmpeg
 
 import (
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -108,6 +109,17 @@ func BuildJoinCmd(inputs []JoinInput, outputPath string, target JoinTargets) Cmd
 		}
 	}
 
+	// The video tail follows the output container (a hand-typed .webm
+	// output name cannot carry H.264); the historical join tail has no
+	// -preset, so only the WebM branch uses the shared VP9 spelling.
+	videoTail := []string{"-c:v", "libx264", "-crf", "23", "-pix_fmt", "yuv420p"}
+	if strings.EqualFold(filepath.Ext(outputPath), ".webm") {
+		videoTail = []string{
+			"-c:v", "libvpx-vp9", "-b:v", "0", "-crf", vp9CRF("23"),
+			"-row-mt", "1", "-pix_fmt", "yuv420p",
+		}
+	}
+
 	if audioSegments {
 		for i := range inputs {
 			concatInputs.WriteString(fmt.Sprintf("[v%d][a%d]", i, i))
@@ -117,10 +129,10 @@ func BuildJoinCmd(inputs []JoinInput, outputPath string, target JoinTargets) Cmd
 			"-filter_complex", strings.Join(filters, ";"),
 			"-map", "[v]",
 			"-map", "[a]",
-			"-c:v", "libx264",
-			"-crf", "23",
-			"-pix_fmt", "yuv420p",
-			"-c:a", "aac",
+		)
+		args = append(args, videoTail...)
+		args = append(args,
+			"-c:a", reencodeAudioCodecFor(outputPath, "aac"),
 			"-b:a", "192k",
 		)
 	} else {
@@ -131,10 +143,8 @@ func BuildJoinCmd(inputs []JoinInput, outputPath string, target JoinTargets) Cmd
 		args = append(args,
 			"-filter_complex", strings.Join(filters, ";"),
 			"-map", "[v]",
-			"-c:v", "libx264",
-			"-crf", "23",
-			"-pix_fmt", "yuv420p",
 		)
+		args = append(args, videoTail...)
 	}
 
 	args = append(args, "-y", outputPath)

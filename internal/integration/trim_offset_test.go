@@ -43,7 +43,7 @@ func TestTrimOffsetContainerStartIsFileRelative(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	kf, err := prober.Keyframes(ctx, in)
+	kf, err := prober.Keyframes(ctx, in, 0)
 	if err != nil {
 		t.Fatalf("keyframe probe failed: %v", err)
 	}

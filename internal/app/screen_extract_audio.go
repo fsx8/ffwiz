@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/list"
@@ -17,17 +18,21 @@ import (
 )
 
 type audioCheckDoneMsg struct {
-	hasAudio bool
-	err      error
+	hasAudio  bool
+	bits      int // first audio stream's bits per raw sample; 0 = unknown
+	sampleFmt string
+	err       error
 }
 
 type extractAudioWizard struct {
 	cfg      Config
 	filePath string
 
-	loading  bool
-	spin     spinner.Model
-	hasAudio bool
+	loading   bool
+	spin      spinner.Model
+	hasAudio  bool
+	audioBits int    // first audio stream's depth, for WAV extraction
+	audioFmt  string // first audio stream's sample format
 
 	formatList list.Model
 	out        textinput.Model
@@ -67,8 +72,16 @@ func (m *extractAudioWizard) Init() tea.Cmd {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 		defer cancel()
-		has, err := m.cfg.Prober.HasAudio(ctx, m.filePath)
-		return audioCheckDoneMsg{hasAudio: has, err: err}
+		res, err := m.cfg.Prober.Probe(ctx, m.filePath)
+		if err != nil || res == nil {
+			return audioCheckDoneMsg{err: err}
+		}
+		msg := audioCheckDoneMsg{hasAudio: res.HasAudio()}
+		if audios := res.StreamsOfType("audio"); len(audios) > 0 {
+			msg.bits = atoiOrZero(audios[0].BitsPerRawSample)
+			msg.sampleFmt = audios[0].SampleFmt
+		}
+		return msg
 	})
 }
 
@@ -123,7 +136,13 @@ func (m *extractAudioWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.guard.shouldWarn(outPath) {
 					return m, nil
 				}
-				cmd := ffx.BuildExtractAudioCmd(m.filePath, fi.value, outPath)
+				// WAV keeps the source bit depth instead of always
+				// truncating to 16-bit PCM.
+				codec := ""
+				if fi.value == "wav" {
+					codec = ffx.WavCodecForDepth(m.audioBits, m.audioFmt)
+				}
+				cmd := ffx.BuildExtractAudioCmd(m.filePath, fi.value, outPath, codec)
 				return m, push(newExecScreen(m.cfg, "Extracting audio…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 			}
 		}
@@ -143,6 +162,8 @@ func (m *extractAudioWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.hasAudio = msg.hasAudio
+		m.audioBits = msg.bits
+		m.audioFmt = msg.sampleFmt
 		if !m.hasAudio {
 			m.err = "no audio stream found in this file"
 		}
@@ -164,7 +185,7 @@ func (m *extractAudioWizard) View() string {
 		return m.style.Render(m.spin.View() + " Checking for audio…\n\nEsc to go back • q to quit")
 	}
 	if !m.hasAudio {
-		return m.style.Render(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(m.err) + "\n\nEsc to go back • q to quit")
+		return m.style.Render(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(sanitizeMultiline(m.err)) + "\n\nEsc to go back • q to quit")
 	}
 
 	errLine := renderErrLine(m.err)
@@ -174,4 +195,12 @@ func (m *extractAudioWizard) View() string {
 		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + "\n\nEnter to run • Esc to go back • q to quit")
 	}
 	return m.style.Render(m.formatList.View() + "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("Enter to select format • Esc to go back • q to quit"))
+}
+
+func atoiOrZero(s string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil {
+		return 0
+	}
+	return n
 }

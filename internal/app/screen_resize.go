@@ -92,7 +92,7 @@ func (m *resizeWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 	case hdrProbeMsg:
-		if m.step == "probing" {
+		if m.step == "probing" && m.hdr.accept(msg) {
 			m.hdr.apply(msg)
 			m.orientPreset(msg.w, msg.h)
 			return m.beginOutput()
@@ -105,6 +105,7 @@ func (m *resizeWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if typing {
 				break
 			}
+			m.hdr.cancelProbe()
 			return m, tea.Quit
 		case "ctrl+c":
 			m.hdr.cancelProbe()
@@ -123,6 +124,7 @@ func (m *resizeWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.step = "preset"
 				return m, nil
 			case "probing":
+				m.hdr.cancelProbe()
 				m.err = ""
 				if m.fromCustom {
 					m.step = "custom"

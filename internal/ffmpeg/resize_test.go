@@ -99,6 +99,7 @@ func TestBuildResizeCmd_LayoutMapsAllStreams(t *testing.T) {
 		"-c:a:0", "copy",
 		"-c:a:1", "copy",
 		"-map", "0:s:0", "-c:s:0", "copy",
+		"-map", "0:t?", "-c:t", "copy",
 		"-vf", "scale=w=-2:h=720",
 		"-c:v", "libx264",
 		"-crf", "23",

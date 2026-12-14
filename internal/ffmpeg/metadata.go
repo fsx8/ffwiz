@@ -25,9 +25,10 @@ func StripMetadataOutputName(inputPath string) string {
 // -map 0 keeps every input stream: ffmpeg's automatic selection would
 // otherwise retain only the best stream of each type, so tagging a movie
 // with several audio/subtitle tracks would silently drop the rest (the
-// same reason BuildStripMetadataCmd maps everything).
+// same reason BuildStripMetadataCmd maps everything). Data streams are
+// excluded (-dn): most containers reject them at the muxer.
 func BuildSetMetadataCmd(inputPath string, tags map[string]string, outputPath string) Cmd {
-	args := []string{"-i", inputPath, "-map", "0", "-c", "copy"}
+	args := []string{"-i", inputPath, "-map", "0", "-dn", "-c", "copy"}
 	keys := make([]string, 0, len(tags))
 	for k := range tags {
 		keys = append(keys, k)
@@ -47,7 +48,7 @@ func BuildSetMetadataCmd(inputPath string, tags map[string]string, outputPath st
 // of each type. streamCount is the total number of streams from a probe;
 // values <= 0 skip the per-stream arguments.
 func BuildStripMetadataCmd(inputPath string, streamCount int, outputPath string) Cmd {
-	args := []string{"-i", inputPath, "-map", "0", "-c", "copy", "-map_metadata", "-1", "-map_chapters", "-1"}
+	args := []string{"-i", inputPath, "-map", "0", "-dn", "-c", "copy", "-map_metadata", "-1", "-map_chapters", "-1"}
 	for i := 0; i < streamCount; i++ {
 		s := "-metadata:s:" + strconv.Itoa(i)
 		args = append(args, s, "title=")

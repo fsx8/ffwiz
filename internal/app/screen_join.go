@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/spinner"
@@ -274,7 +275,16 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 				cmd := ffx.BuildJoinCmd(m.inputs, outPath, m.target)
-				return m, push(newExecScreen(m.cfg, "Joining videos…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
+				// The probe already measured every input: pin the
+				// summed duration as the progress total instead of
+				// re-probing every -i file in the exec screen.
+				var totalSec float64
+				for _, in := range m.inputs {
+					if in.DurationSec > 0 {
+						totalSec += in.DurationSec
+					}
+				}
+				return m, push(newExecScreen(m.cfg, "Joining videos…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(totalSec*float64(time.Second))))
 			}
 		}
 	}
@@ -317,7 +327,7 @@ func (m *joinWizard) confirmView() string {
 	var sb strings.Builder
 	sb.WriteString(lipgloss.NewStyle().Bold(true).Render(fmt.Sprintf("Join %d videos", len(m.inputs))) + "\n\n")
 	for i, in := range m.inputs {
-		sb.WriteString(fmt.Sprintf("%d. %s\n", i+1, filepath.Base(in.Path)))
+		sb.WriteString(fmt.Sprintf("%d. %s\n", i+1, sanitizeDisplay(filepath.Base(in.Path))))
 	}
 	sb.WriteString(fmt.Sprintf("\nTarget: %dx%d @ %s Hz\n", m.target.Width, m.target.Height, m.target.SampleRate))
 	if note := m.fpsNote(); note != "" {
@@ -398,7 +408,11 @@ func (m *joinWizard) probeCmd(selected []string) tea.Cmd {
 	if cfg.Prober == nil {
 		return func() tea.Msg { return joinProbeMsg{err: errors.New("ffprobe unavailable")} }
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	// The parent context is cancellable as a whole (Esc via
+	// m.probeCancel); each individual probe gets its own
+	// probeTimeout budget underneath it, so joining many files on
+	// slow storage is not failed by one shared deadline.
+	ctx, cancel := context.WithCancel(context.Background())
 	m.probeCancel = cancel
 	return func() tea.Msg {
 		defer cancel()
@@ -409,7 +423,9 @@ func (m *joinWizard) probeCmd(selected []string) tea.Cmd {
 		haveResolution := false
 		haveColor := false
 		for _, p := range selected {
-			res, err := cfg.Prober.Probe(ctx, p)
+			pctx, pcancel := context.WithTimeout(ctx, probeTimeout)
+			res, err := cfg.Prober.Probe(pctx, p)
+			pcancel()
 			if err != nil {
 				return joinProbeMsg{err: fmt.Errorf("%s: %w", filepath.Base(p), err)}
 			}

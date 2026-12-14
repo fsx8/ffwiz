@@ -3,6 +3,7 @@ package ffmpeg
 import (
 	"fmt"
 	"math"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -11,13 +12,13 @@ import (
 // <base>_<factor>x<ext> with the minimal decimal form of the factor,
 // e.g. clip.mp4 + 2 -> clip_2x.mp4, clip.mp4 + 1.25 -> clip_1.25x.mp4.
 func SpeedOutputName(inputPath string, factor float64) string {
-	return transformOutputName(inputPath, strconv.FormatFloat(factor, 'f', -1, 64)+"x")
+	return reencodeOutputName(inputPath, strconv.FormatFloat(factor, 'f', -1, 64)+"x")
 }
 
 // ReverseOutputName derives the default output name for a reversed copy:
 // <base>_reversed<ext>, e.g. clip.mp4 -> clip_reversed.mp4.
 func ReverseOutputName(inputPath string) string {
-	return transformOutputName(inputPath, "reversed")
+	return reencodeOutputName(inputPath, "reversed")
 }
 
 // MuteOutputName derives the default output name for a muted copy:
@@ -125,10 +126,9 @@ func BuildSpeedCmd(inputPath string, factor float64, hasAudio bool, audioStreams
 			args = appendAudioMaps(args, n)
 		}
 		args = append(args, chapters...)
-		args = append(args, x265HDRArgs(c, "22", "medium")...)
-		args = append(args, hvc1TagArgs(outputPath)...)
+		args = append(args, videoEncodeArgs(c, "22", "medium", outputPath)...)
 		if hasAudio {
-			args = append(args, "-c:a", "aac", "-b:a", "192k")
+			args = append(args, "-c:a", reencodeAudioCodecFor(outputPath, "aac"), "-b:a", "192k")
 		}
 		return Cmd{Args: append(args, "-y", outputPath)}
 	}
@@ -141,14 +141,9 @@ func BuildSpeedCmd(inputPath string, factor float64, hasAudio bool, audioStreams
 		args = appendAudioMaps(args, n)
 	}
 	args = append(args, chapters...)
-	args = append(args,
-		"-c:v", "libx264",
-		"-crf", "23",
-		"-preset", "medium",
-		"-pix_fmt", "yuv420p",
-	)
+	args = append(args, videoEncodeArgs(ColorProps{}, "23", "medium", outputPath)...)
 	if hasAudio {
-		args = append(args, "-c:a", "aac", "-b:a", "192k")
+		args = append(args, "-c:a", reencodeAudioCodecFor(outputPath, "aac"), "-b:a", "192k")
 	}
 	return Cmd{Args: append(args, "-y", outputPath)}
 }
@@ -207,7 +202,7 @@ func BuildReverseCmd(inputPath string, hasAudio bool, audioStreams int, videoDur
 		base := []string{"-i", inputPath, "-vf", vf, "-sn", "-map_chapters", "-1"}
 		if c.HDR() {
 			return Cmd{
-				Args: appendHDRReencodeArgs(append(base, hvc1TagArgs(outputPath)...), c, outputPath),
+				Args: appendHDRReencodeArgs(base, c, outputPath),
 			}
 		}
 		return Cmd{
@@ -229,18 +224,12 @@ func BuildReverseCmd(inputPath string, hasAudio bool, audioStreams int, videoDur
 	// marks are worse than none.
 	args = append(args, "-map_chapters", "-1")
 	if c.HDR() {
-		args = append(args, x265HDRArgs(c, "22", "medium")...)
-		args = append(args, hvc1TagArgs(outputPath)...)
+		args = append(args, videoEncodeArgs(c, "22", "medium", outputPath)...)
 	} else {
-		args = append(args,
-			"-c:v", "libx264",
-			"-crf", "23",
-			"-preset", "medium",
-			"-pix_fmt", "yuv420p",
-		)
+		args = append(args, videoEncodeArgs(ColorProps{}, "23", "medium", outputPath)...)
 	}
 	args = append(args,
-		"-c:a", "aac",
+		"-c:a", reencodeAudioCodecFor(outputPath, "aac"),
 		"-b:a", "192k",
 	)
 	return Cmd{Args: append(args, "-y", outputPath)}
@@ -264,21 +253,55 @@ func appendAudioMaps(args []string, n int) []string {
 	return args
 }
 
+// BuildAudioSpeedCmd changes the playback speed of an audio-only file
+// (no video stream to setpts): the same per-track atempo chains as
+// BuildSpeedCmd's audio branch, without the [0:v] graph that would fail
+// with "Stream specifier ':v' matches no streams".
+func BuildAudioSpeedCmd(inputPath string, factor float64, audioStreams int, outputPath string) Cmd {
+	if factor < 0.25 || factor > 4.0 || math.IsNaN(factor) || math.IsInf(factor, 0) {
+		return Cmd{}
+	}
+	n := audioStreamCount(true, audioStreams)
+	args := []string{"-i", inputPath, "-filter_complex", audioFilterChains(atempoFilter(factor), n)}
+	args = appendAudioMaps(args, n)
+	args = append(args, noStaleChapterArgs(factor)...)
+	args = append(args, "-c:a", reencodeAudioCodecFor(outputPath, "aac"), "-b:a", "192k")
+	return Cmd{Args: append(args, "-y", outputPath)}
+}
+
+// BuildAudioReverseCmd plays an audio-only file backwards (atempo-free
+// areverse per track); like BuildReverseCmd's audio branch it drops
+// chapters, whose timestamps no longer point at their content.
+func BuildAudioReverseCmd(inputPath string, audioStreams int, outputPath string) Cmd {
+	n := audioStreamCount(true, audioStreams)
+	args := []string{"-i", inputPath, "-filter_complex", audioFilterChains("areverse", n)}
+	args = appendAudioMaps(args, n)
+	args = append(args, "-map_chapters", "-1")
+	args = append(args, "-c:a", reencodeAudioCodecFor(outputPath, "aac"), "-b:a", "192k")
+	return Cmd{Args: append(args, "-y", outputPath)}
+}
+
 // BuildMuteCmd removes every audio track while stream-copying everything
 // else, so no re-encode happens at all. The explicit maps keep every video
 // (0:V excludes attached cover art) and every subtitle stream: with plain
 // -an ffmpeg's automatic selection would retain only the "best" subtitle
 // track and silently drop the rest.
 func BuildMuteCmd(inputPath, outputPath string) Cmd {
-	return Cmd{
-		Args: []string{
-			"-i", inputPath,
-			"-map", "0:V?",
-			"-map", "0:s?",
-			"-an",
-			"-c:v", "copy",
-			"-c:s", "copy",
-			"-y", outputPath,
-		},
+	args := []string{
+		"-i", inputPath,
+		"-map", "0:V?",
+		"-map", "0:s?",
 	}
+	// Matroska attachments (fonts, cover art) survive a mute into .mkv;
+	// other containers cannot carry them.
+	if strings.EqualFold(filepath.Ext(outputPath), ".mkv") {
+		args = append(args, "-map", "0:t?", "-c:t", "copy")
+	}
+	args = append(args,
+		"-an",
+		"-c:v", "copy",
+		"-c:s", "copy",
+		"-y", outputPath,
+	)
+	return Cmd{Args: args}
 }

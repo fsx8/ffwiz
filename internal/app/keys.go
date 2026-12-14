@@ -100,7 +100,7 @@ func renderErrLine(msg string) string {
 	if msg == "" {
 		return ""
 	}
-	return "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(msg)
+	return "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(sanitizeMultiline(msg))
 }
 
 // renderWarnLine renders an armed overwrite-guard warning in orange;
@@ -153,6 +153,6 @@ type dirItem struct {
 	path string // absolute directory path
 }
 
-func (i dirItem) Title() string       { return i.name + "/" }
+func (i dirItem) Title() string       { return sanitizeDisplay(i.name) + "/" }
 func (i dirItem) Description() string { return "" }
 func (i dirItem) FilterValue() string { return i.name }

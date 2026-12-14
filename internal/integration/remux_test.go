@@ -229,8 +229,9 @@ func TestRemuxToMp4AdaptsSubtitles(t *testing.T) {
 	assertSeq(t, "subtitle langs", tagValues(res, "subtitle", "language"), []string{"eng", "deu", "spa", "eng"})
 }
 
-// webm cannot carry the source streams: video re-encodes to VP9, audio to
-// Opus, and every subtitle is dropped — all via container normalization.
+// webm cannot carry the source streams as-is: video re-encodes to VP9,
+// audio to Opus, and text subtitles convert to WebVTT (the one subtitle
+// form WebM carries) — all via container normalization.
 func TestRemuxToWebmConvertsAndDrops(t *testing.T) {
 	requireTools(t)
 	res := runRemux(t, fx(t, "subs.mkv"), filepath.Join(t.TempDir(), "out.webm"), nil)
@@ -238,9 +239,7 @@ func TestRemuxToWebmConvertsAndDrops(t *testing.T) {
 		t.Fatalf("video must auto-convert to vp9, got %s", v.CodecName)
 	}
 	assertSeq(t, "audio codecs", codecNames(res, "audio"), []string{"opus"})
-	if got := len(streamsOfType(res, "subtitle")); got != 0 {
-		t.Fatalf("webm cannot carry subtitles, got %d", got)
-	}
+	assertSeq(t, "subtitle codecs", codecNames(res, "subtitle"), []string{"webvtt"})
 }
 
 func TestRemuxWebmToWebmStaysCopy(t *testing.T) {

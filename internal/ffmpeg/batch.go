@@ -52,6 +52,26 @@ func BuildBatchConvertCmd(inputPath, outputPath, format string, quality BatchVid
 		case QualitySame:
 			args = appendCopyArgs(args, outputPath, format, hasAudio, streams)
 		case QualityHigh, QualityMedium, QualityLow:
+			// Map every audio track (and, where the probe enumerated
+			// them, every subtitle) explicitly: ffmpeg's implicit
+			// selection would silently keep only the "best" audio track
+			// and drop the subtitles. AVI cannot carry subtitles, so
+			// they stay unmapped there as before.
+			args = append(args, "-map", "0:V?", "-map", "0:a?")
+			if format != "avi" {
+				mappedSubs := 0
+				for i, codec := range streams.SubtitleCodecs {
+					final := NormalizeCodecForContainer(TrackSubtitle, "copy", codec, outputPath)
+					if final == "" {
+						continue // no muxable form: drop explicitly instead of failing
+					}
+					args = append(args,
+						"-map", fmt.Sprintf("0:s:%d", i),
+						fmt.Sprintf("-c:s:%d", mappedSubs), final,
+					)
+					mappedSubs++
+				}
+			}
 			if format == "webm" {
 				// -row-mt enables VP9's row-based multi-threading, which
 				// cuts encode times measurably at equal quality.
@@ -94,8 +114,16 @@ func appendAudio(args []string, hasAudio bool, codec, bitrate string) []string {
 func appendCopyArgs(args []string, outputPath, format string, hasAudio bool, streams BatchStreamInfo) []string {
 	switch format {
 	case "mkv":
-		// Matroska muxes virtually any codec: copy every stream as-is.
-		return append(args, "-map", "0", "-c", "copy")
+		// Matroska muxes virtually any codec: copy every A/V/subtitle/
+		// attachment stream as-is (0:v, not 0:V, so MP4 cover art —
+		// an attached-pic video stream — rides along as a Matroska
+		// attachment). Data streams are excluded explicitly (-map 0
+		// would include them, and the Matroska muxer rejects them
+		// outright: "Only audio, video, and subtitles are supported
+		// for Matroska").
+		return append(args,
+			"-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?",
+			"-c", "copy")
 	case "mp4", "mov":
 		return appendMP4FamilyCopyArgs(args, outputPath, hasAudio, streams)
 	default: // "avi"

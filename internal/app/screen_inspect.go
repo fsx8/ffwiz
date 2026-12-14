@@ -16,20 +16,22 @@ import (
 )
 
 type inspectDoneMsg struct {
-	res *ffprobe.ProbeResult
-	err error
+	res   *ffprobe.ProbeResult
+	err   error
+	owner *inspectModel // launching instance; stale results are dropped
 }
 
 type inspectModel struct {
 	cfg      Config
 	filePath string
 
-	loading bool
-	spin    spinner.Model
-	vp      viewport.Model
-	content string
-	err     string
-	style   lipgloss.Style
+	loading     bool
+	spin        spinner.Model
+	vp          viewport.Model
+	content     string
+	err         string
+	style       lipgloss.Style
+	probeCancel context.CancelFunc // cancels the in-flight probe on q/Esc
 }
 
 func newInspectScreen(cfg Config, filePath string) *inspectModel {
@@ -45,15 +47,23 @@ func newInspectScreen(cfg Config, filePath string) *inspectModel {
 }
 
 func (m *inspectModel) Init() tea.Cmd {
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	m.probeCancel = cancel
 	return tea.Batch(m.spin.Tick, func() tea.Msg {
-		if m.cfg.Prober == nil {
-			return inspectDoneMsg{err: errors.New("ffprobe unavailable")}
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 		defer cancel()
+		if m.cfg.Prober == nil {
+			return inspectDoneMsg{err: errors.New("ffprobe unavailable"), owner: m}
+		}
 		res, err := m.cfg.Prober.Probe(ctx, m.filePath)
-		return inspectDoneMsg{res: res, err: err}
+		return inspectDoneMsg{res: res, err: err, owner: m}
 	})
+}
+
+func (m *inspectModel) cancelProbe() {
+	if m.probeCancel != nil {
+		m.probeCancel()
+		m.probeCancel = nil
+	}
 }
 
 func (m *inspectModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -64,8 +74,13 @@ func (m *inspectModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "q":
+			m.cancelProbe()
+			return m, tea.Quit
+		case "ctrl+c":
+			m.cancelProbe()
 			return m, tea.Quit
 		case "esc":
+			m.cancelProbe()
 			return m, pop()
 		}
 	case spinner.TickMsg:
@@ -75,6 +90,9 @@ func (m *inspectModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 	case inspectDoneMsg:
+		if msg.owner != nil && msg.owner != m {
+			return m, nil // stale: launched by a popped inspect screen
+		}
 		m.loading = false
 		if msg.err != nil {
 			m.err = msg.err.Error()
@@ -95,7 +113,7 @@ func (m *inspectModel) View() string {
 		return m.style.Render(m.spin.View() + " Inspecting…\n\nEsc to go back • q to quit")
 	}
 	if m.err != "" {
-		return m.style.Render(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Error:\n"+m.err) + "\n\nEsc to go back • q to quit")
+		return m.style.Render(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Error:\n"+sanitizeMultiline(m.err)) + "\n\nEsc to go back • q to quit")
 	}
 	return m.style.Render(m.vp.View() + "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("↑/↓ to scroll • Esc to go back • q to quit"))
 }
@@ -146,10 +164,10 @@ func formatProbe(res *ffprobe.ProbeResult) string {
 
 	var sb strings.Builder
 	sb.WriteString(bold.Render("File Information") + "\n")
-	sb.WriteString(fmt.Sprintf("%s %s\n", muted.Render("File:"), res.Format.Filename))
+	sb.WriteString(fmt.Sprintf("%s %s\n", muted.Render("File:"), sanitizeDisplay(res.Format.Filename)))
 	sb.WriteString(fmt.Sprintf("%s %s\n", muted.Render("Size:"), sizeStr))
 	sb.WriteString(fmt.Sprintf("%s %s\n", muted.Render("Duration:"), durationStr))
-	sb.WriteString(fmt.Sprintf("%s %s\n", muted.Render("Format:"), res.Format.FormatLongName))
+	sb.WriteString(fmt.Sprintf("%s %s\n", muted.Render("Format:"), sanitizeDisplay(res.Format.FormatLongName)))
 	sb.WriteString(fmt.Sprintf("%s %s\n", muted.Render("Bitrate:"), bitrateStr))
 
 	writeStreams := func(kind string) {
@@ -194,7 +212,7 @@ func formatProbe(res *ffprobe.ProbeResult) string {
 				parts = []string{fmt.Sprintf("#%d", s.Index), s.CodecName}
 			}
 			if lang := s.Tags["language"]; lang != "" {
-				parts = append(parts, lang)
+				parts = append(parts, sanitizeDisplay(lang))
 			}
 			if br := bitrateLabel(s.BitRate); br != "" {
 				parts = append(parts, br)

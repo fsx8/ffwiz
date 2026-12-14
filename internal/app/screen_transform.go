@@ -25,6 +25,7 @@ type transformProbeMsg struct {
 	stream *ffprobe.Stream  // nil when no playable video stream was found
 	layout ffx.StreamLayout // probed stream layout for the explicit mapping
 	err    error
+	seq    int // probe sequence this result belongs to (0 = synthetic)
 }
 
 type transformWizard struct {
@@ -54,6 +55,7 @@ type transformWizard struct {
 	spin    spinner.Model
 
 	probeCancel context.CancelFunc // cancels the in-flight probe on ctrl+c
+	probeSeq    int                // increments per probe; stale results are dropped
 
 	err   string
 	style lipgloss.Style
@@ -127,6 +129,10 @@ func (m *transformWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "q":
 			if typing {
 				break
+			}
+			if m.probeCancel != nil {
+				m.probeCancel()
+				m.probeCancel = nil
 			}
 			return m, tea.Quit
 		case "ctrl+c":
@@ -241,8 +247,13 @@ func (m *transformWizard) selectMode() (tea.Model, tea.Cmd) {
 func (m *transformWizard) probeCmd() tea.Cmd {
 	prober := m.cfg.Prober
 	path := m.filePath
+	if m.probeCancel != nil {
+		m.probeCancel() // never leave a superseded probe running
+	}
+	m.probeSeq++
+	seq := m.probeSeq
 	if prober == nil {
-		return func() tea.Msg { return transformProbeMsg{err: errors.New("no prober available")} }
+		return func() tea.Msg { return transformProbeMsg{err: errors.New("no prober available"), seq: seq} }
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	m.probeCancel = cancel
@@ -250,16 +261,16 @@ func (m *transformWizard) probeCmd() tea.Cmd {
 		defer cancel()
 		res, err := prober.Probe(ctx, path)
 		if err != nil {
-			return transformProbeMsg{err: err}
+			return transformProbeMsg{err: err, seq: seq}
 		}
 		if s := res.FirstVideo(); s != nil {
 			// ffprobe reports coded dimensions; ffmpeg autorotates before
 			// filters run, so the crop prefill/validation must use the
 			// displayed frame size.
 			w, h := s.DisplayDims()
-			return transformProbeMsg{width: w, height: h, stream: s, layout: streamLayout(res)}
+			return transformProbeMsg{width: w, height: h, stream: s, layout: streamLayout(res), seq: seq}
 		}
-		return transformProbeMsg{err: errors.New("no video stream")}
+		return transformProbeMsg{err: errors.New("no video stream"), seq: seq}
 	}
 }
 
@@ -275,6 +286,9 @@ func (m *transformWizard) applyProbe(msg transformProbeMsg) (tea.Model, tea.Cmd)
 	if m.step != "probing" || !m.probing {
 		return m, nil
 	}
+	if msg.seq != 0 && msg.seq != m.probeSeq {
+		return m, nil // stale: a newer probe superseded this result
+	}
 	m.probing = false
 
 	if msg.stream != nil {
@@ -286,12 +300,15 @@ func (m *transformWizard) applyProbe(msg transformProbeMsg) (tea.Model, tea.Cmd)
 	if m.mode == "crop" {
 		if msg.err == nil && msg.width > 0 && msg.height > 0 {
 			m.srcW, m.srcH = msg.width, msg.height
-			halfW := msg.width / 2
-			halfH := msg.height / 2
+			// Even dimensions only: the yuv420p encoders refuse odd
+			// sizes, and half of a common size (854/2=427, 1366/2=683)
+			// is odd — the default prefill must run as-is.
+			halfW := ffx.EvenDimension(msg.width / 2)
+			halfH := ffx.EvenDimension(msg.height / 2)
 			m.width.SetValue(strconv.Itoa(halfW))
 			m.height.SetValue(strconv.Itoa(halfH))
-			m.x.SetValue(strconv.Itoa((msg.width - halfW) / 2))
-			m.y.SetValue(strconv.Itoa((msg.height - halfH) / 2))
+			m.x.SetValue(strconv.Itoa(ffx.EvenDimension((msg.width - halfW) / 2)))
+			m.y.SetValue(strconv.Itoa(ffx.EvenDimension((msg.height - halfH) / 2)))
 		}
 		m.focus = 0
 		m.step = "crop"
@@ -311,6 +328,18 @@ func (m *transformWizard) applyCrop() (tea.Model, tea.Cmd) {
 		m.err = "width and height must be positive; x and y must be zero or positive"
 		return m, nil
 	}
+	// Round to even dimensions (the encoders reject odd sizes) and
+	// write the corrected values back so the user sees what will run.
+	w, h = ffx.EvenDimension(w), ffx.EvenDimension(h)
+	if w < 2 || h < 2 {
+		m.err = "crop width and height must be at least 2"
+		return m, nil
+	}
+	x, y = ffx.EvenDimension(x), ffx.EvenDimension(y)
+	m.width.SetValue(strconv.Itoa(w))
+	m.height.SetValue(strconv.Itoa(h))
+	m.x.SetValue(strconv.Itoa(x))
+	m.y.SetValue(strconv.Itoa(y))
 	if m.srcW > 0 && m.srcH > 0 {
 		if w > m.srcW || h > m.srcH {
 			m.err = fmt.Sprintf("crop window %dx%d exceeds the source size %dx%d", w, h, m.srcW, m.srcH)

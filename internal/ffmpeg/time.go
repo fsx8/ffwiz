@@ -34,8 +34,12 @@ func ParseTimeSpec(s string) (float64, error) {
 			return 0, fmt.Errorf("invalid time %q: %q is not a finite number", s, p)
 		}
 		// Only the final component (seconds) may be fractional.
+		// Minutes and seconds must stay below 60 (ffmpeg rejects
+		// "60:30" too), but the hours component of a 3-part spec may
+		// exceed 59 — "60:00:00" is a legitimate 60-hour timestamp
+		// ffmpeg accepts.
 		if i < len(parts)-1 {
-			if v != float64(int64(v)) || int64(v) > 59 {
+			if v != float64(int64(v)) || (int64(v) > 59 && !(len(parts) == 3 && i == 0)) {
 				return 0, fmt.Errorf("invalid time %q: %q must be an integer below 60", s, p)
 			}
 		}

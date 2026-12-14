@@ -87,7 +87,7 @@ func (s stubProber) HasAudio(ctx context.Context, path string) (bool, error) {
 	return false, nil
 }
 
-func (s stubProber) Keyframes(_ context.Context, _ string) ([]float64, error) {
+func (s stubProber) Keyframes(_ context.Context, _ string, _ float64) ([]float64, error) {
 	return nil, nil
 }
 

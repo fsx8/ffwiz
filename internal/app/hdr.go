@@ -16,6 +16,13 @@ type hdrProbeMsg struct {
 	props  ffx.ColorProps   // generator input for the HDR-preserving branch
 	w, h   int              // displayed frame size (after autorotation)
 	layout ffx.StreamLayout // probed stream layout for the explicit mapping
+	// owner+seq bind the result to the probe that started it: a result
+	// from a superseded begin (same wizard) or from a popped wizard
+	// landing on another wizard's screen (Bubble Tea delivers to the
+	// top of stack) must not be applied to the wrong file. Zero values
+	// (synthetic test messages) carry no identity and pass accept.
+	owner *hdrWarner
+	seq   int
 }
 
 // hdrWarner carries the async color-format probe shared by the wizards
@@ -30,6 +37,7 @@ type hdrWarner struct {
 	dispW  int // displayed frame width (after autorotation); 0 = unknown
 	dispH  int
 	cancel context.CancelFunc // aborts the in-flight probe (set by begin)
+	seq    int                // increments per begin; results carry it (see hdrProbeMsg)
 }
 
 // begin starts the off-UI-thread probe; it never fails the wizard — an
@@ -39,20 +47,23 @@ type hdrWarner struct {
 // cancel, so quitting the wizard aborts the probe instead of letting it
 // run to completion.
 func (h *hdrWarner) begin(prober ffprobe.Prober, path string, noteFor func(ffprobe.Stream) string) tea.Cmd {
+	h.cancelProbe() // never leave a superseded probe running behind this one
 	h.note = ""
 	h.props = ffx.ColorProps{}
 	h.layout = ffx.StreamLayout{}
 	h.dispW, h.dispH = 0, 0
+	h.seq++
+	seq := h.seq
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	h.cancel = cancel
 	return func() tea.Msg {
 		defer cancel()
 		if prober == nil {
-			return hdrProbeMsg{}
+			return hdrProbeMsg{owner: h, seq: seq}
 		}
 		res, err := prober.Probe(ctx, path)
 		if err != nil || res == nil {
-			return hdrProbeMsg{}
+			return hdrProbeMsg{owner: h, seq: seq}
 		}
 		if s := res.FirstVideo(); s != nil {
 			w, hgt := s.DisplayDims()
@@ -62,10 +73,28 @@ func (h *hdrWarner) begin(prober ffprobe.Prober, path string, noteFor func(ffpro
 				w:      w,
 				h:      hgt,
 				layout: streamLayout(res),
+				owner:  h,
+				seq:    seq,
 			}
 		}
-		return hdrProbeMsg{}
+		return hdrProbeMsg{owner: h, seq: seq}
 	}
+}
+
+// accept reports whether msg belongs to this warner's latest begin —
+// the identity guard that keeps a stale result (superseded probe, or a
+// popped wizard's late message landing on a different wizard now on top
+// of the stack) from being applied to the wrong file. Real results
+// always carry their owner (set in begin); identity-less zero messages
+// (only tests construct those) are accepted.
+func (h *hdrWarner) accept(msg hdrProbeMsg) bool {
+	if msg.owner == nil {
+		return true
+	}
+	if msg.owner != h {
+		return false
+	}
+	return msg.seq == h.seq
 }
 
 // cancelProbe aborts an in-flight probe, if one is running.
@@ -209,7 +238,20 @@ func preserveNoteFor(transfer, pixFmt string) string {
 }
 
 // hdrPreserveNoteFor is preserveNoteFor in stream form; it doubles as the
-// note builder the hdrWarner probes use.
+// note builder the hdrWarner probes use. For an HDR-transfer source
+// whose mastering-display side data the probe did not surface, the
+// note says so instead of claiming metadata is preserved when there
+// was none to forward (the color signaling itself is still kept).
 func hdrPreserveNoteFor(s ffprobe.Stream) string {
-	return preserveNoteFor(s.ColorTransfer, s.PixFmt)
+	note := preserveNoteFor(s.ColorTransfer, s.PixFmt)
+	if note == "" {
+		return ""
+	}
+	if s.ColorTransfer == "smpte2084" || s.ColorTransfer == "arib-std-b67" {
+		if _, ok := s.MasteringDisplay(); !ok {
+			return "Note: source is " + describeColor(s.ColorTransfer, s.PixFmt) +
+				". It will be re-encoded in 10-bit HEVC with HDR signaling preserved, but no mastering-display metadata was found to forward."
+		}
+	}
+	return note
 }

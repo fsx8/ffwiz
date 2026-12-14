@@ -20,6 +20,7 @@ type trimKeyframesMsg struct {
 	keyframes []float64
 	dur       float64 // container duration in seconds; 0 when unknown
 	err       error
+	seq       int // probe sequence this result belongs to (0 = synthetic)
 }
 
 type trimPending struct {
@@ -44,6 +45,7 @@ type trimWizard struct {
 	spin        spinner.Model
 	pending     trimPending
 	probeCancel context.CancelFunc // cancels the in-flight keyframe probe on Esc
+	probeSeq    int                // increments per submit; stale results are dropped
 
 	style lipgloss.Style
 }
@@ -79,6 +81,9 @@ func (m *trimWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// values the user has since changed).
 		if m.step != "snapping" {
 			return m, nil
+		}
+		if msg.seq != 0 && msg.seq != m.probeSeq {
+			return m, nil // stale: a newer submit superseded this probe
 		}
 		return m.startTrim(msg)
 	case tea.KeyMsg:
@@ -172,16 +177,22 @@ func (m *trimWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *trimWizard) probeKeyframesCmd() tea.Cmd {
 	prober := m.cfg.Prober
 	path := m.filePath
+	startSec := m.pending.startSec
+	if m.probeCancel != nil {
+		m.probeCancel() // never leave a superseded probe running
+	}
+	m.probeSeq++
+	seq := m.probeSeq
 	if prober == nil {
-		return func() tea.Msg { return trimKeyframesMsg{} }
+		return func() tea.Msg { return trimKeyframesMsg{seq: seq} }
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.probeCancel = cancel
 	return func() tea.Msg {
 		defer cancel()
-		msg := trimKeyframesMsg{}
+		msg := trimKeyframesMsg{seq: seq}
 		kfCtx, kfCancel := context.WithTimeout(ctx, probeTimeout)
-		kf, err := prober.Keyframes(kfCtx, path)
+		kf, err := prober.Keyframes(kfCtx, path, startSec)
 		kfCancel()
 		msg.keyframes, msg.err = kf, err
 
@@ -216,6 +227,15 @@ func (m *trimWizard) startTrim(msg trimKeyframesMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	title := "Trimming video…"
+	if msg.err != nil && len(msg.keyframes) == 0 {
+		// The probe failed (timeout, unreadable file): the cut runs
+		// unsnapped, which can drop video up to the next keyframe.
+		// Say so on the exec screen instead of silently degrading.
+		title = "Trimming video… (keyframe probe failed — cut may start late)"
+		if m.cfg.Logger != nil {
+			m.cfg.Logger.Printf("trim: keyframe probe failed, cutting unsnapped: %v", msg.err)
+		}
+	}
 	if snapped < p.startSec-0.05 {
 		title = fmt.Sprintf("Trimming video… (lossless cut starts at %s)", ffx.FormatTimeSpec(snapped))
 		if m.cfg.Logger != nil {

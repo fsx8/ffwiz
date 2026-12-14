@@ -10,25 +10,47 @@ import (
 // RotateOutputName derives the default output name for a rotated copy:
 // <base>_rot<degrees><ext>, e.g. clip.mp4 + 90 -> clip_rot90.mp4.
 func RotateOutputName(inputPath string, degrees int) string {
-	return transformOutputName(inputPath, "rot"+strconv.Itoa(degrees))
+	return reencodeOutputName(inputPath, "rot"+strconv.Itoa(degrees))
 }
 
 // FlipOutputName derives the default output name for a flipped copy:
 // <base>_flip<direction><ext>, e.g. clip.mp4 + "h" -> clip_fliph.mp4.
 func FlipOutputName(inputPath, direction string) string {
-	return transformOutputName(inputPath, "flip"+direction)
+	return reencodeOutputName(inputPath, "flip"+direction)
 }
 
 // CropOutputName derives the default output name for a cropped copy:
 // <base>_cropped<ext>, e.g. clip.mp4 -> clip_cropped.mp4.
 func CropOutputName(inputPath string) string {
-	return transformOutputName(inputPath, "cropped")
+	return reencodeOutputName(inputPath, "cropped")
 }
 
 func transformOutputName(inputPath, suffix string) string {
 	ext := filepath.Ext(inputPath)
 	base := strings.TrimSuffix(filepath.Base(inputPath), ext)
 	return base + "_" + suffix + ext
+}
+
+// reencodeExt maps a source extension onto the output extension a
+// re-encode can actually use: .ogv (Theora-only) and .gif (GIF-only)
+// cannot carry the libx264/libx265 encodes these generators produce, so
+// their re-encode outputs default to .mp4 instead of building a command
+// the muxer rejects outright. Copy-based outputs (mute, metadata, trim)
+// keep the source extension via transformOutputName/TrimOutputName.
+func reencodeExt(ext string) string {
+	switch strings.ToLower(ext) {
+	case ".ogv", ".gif":
+		return ".mp4"
+	}
+	return ext
+}
+
+// reencodeOutputName is transformOutputName with reencodeExt applied,
+// for the generators that re-encode video.
+func reencodeOutputName(inputPath, suffix string) string {
+	ext := filepath.Ext(inputPath)
+	base := strings.TrimSuffix(filepath.Base(inputPath), ext)
+	return base + "_" + suffix + reencodeExt(ext)
 }
 
 // BuildRotateCmd rotates the video by 90, 180 or 270 degrees and re-encodes
@@ -94,14 +116,9 @@ func BuildCropCmd(inputPath string, x, y, width, height int, outputPath string, 
 // predates the StreamLayout mapping and stays the tail of the layout-less
 // generators (effects.go).
 func appendReencodeArgs(args []string, outputPath string) []string {
-	return append(args,
-		"-c:v", "libx264",
-		"-crf", "23",
-		"-preset", "medium",
-		"-pix_fmt", "yuv420p",
-		"-c:a", "copy",
-		"-y", outputPath,
-	)
+	args = append(args, videoEncodeArgs(ColorProps{}, "23", "medium", outputPath)...)
+	args = append(args, unmappedAudioArgs(outputPath)...)
+	return append(args, "-y", outputPath)
 }
 
 // reencodeArgs finishes a simple geometric-filter command: an HDR/10-bit
@@ -113,21 +130,16 @@ func appendReencodeArgs(args []string, outputPath string) []string {
 func reencodeArgs(args []string, filter, outputPath string, c ColorProps, l StreamLayout) []string {
 	mapped := !l.empty()
 	args = appendPreservedStreams(args, outputPath, l)
+	crf := "23"
 	if c.HDR() {
 		args = append(args, "-vf", filter+","+c.FilterSuffix())
-		args = append(args, x265HDRArgs(c, "22", "medium")...)
-		args = append(args, hvc1TagArgs(outputPath)...)
+		crf = "22"
 	} else {
 		args = append(args, "-vf", filter)
-		args = append(args,
-			"-c:v", "libx264",
-			"-crf", "23",
-			"-preset", "medium",
-			"-pix_fmt", "yuv420p",
-		)
 	}
+	args = append(args, videoEncodeArgs(c, crf, "medium", outputPath)...)
 	if !mapped {
-		args = append(args, "-c:a", "copy")
+		args = append(args, unmappedAudioArgs(outputPath)...)
 	}
 	return append(args, "-y", outputPath)
 }

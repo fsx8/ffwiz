@@ -11,7 +11,7 @@ import (
 func CompressOutputName(inputPath string, crf int) string {
 	ext := filepath.Ext(inputPath)
 	base := strings.TrimSuffix(filepath.Base(inputPath), ext)
-	return base + "_crf" + strconv.Itoa(crf) + ext
+	return base + "_crf" + strconv.Itoa(crf) + reencodeExt(ext)
 }
 
 // BuildCompressCmd re-encodes the video with libx264 at the given CRF and
@@ -31,18 +31,10 @@ func BuildCompressCmd(inputPath string, crf int, preset string, outputPath strin
 	args := appendPreservedStreams([]string{"-i", inputPath}, outputPath, layout)
 	if c.HDR() {
 		args = append(args, "-vf", c.FilterSuffix())
-		args = append(args, x265HDRArgs(c, strconv.Itoa(crf), preset)...)
-		args = append(args, hvc1TagArgs(outputPath)...)
-	} else {
-		args = append(args,
-			"-c:v", "libx264",
-			"-crf", strconv.Itoa(crf),
-			"-preset", preset,
-			"-pix_fmt", "yuv420p",
-		)
 	}
+	args = append(args, videoEncodeArgs(c, strconv.Itoa(crf), preset, outputPath)...)
 	if !mapped {
-		args = append(args, "-c:a", "copy")
+		args = append(args, unmappedAudioArgs(outputPath)...)
 	}
 	return Cmd{
 		Args: append(args, "-y", outputPath),

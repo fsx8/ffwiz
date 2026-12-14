@@ -26,6 +26,11 @@ type tracksDoneMsg struct {
 	tracks []trackView
 	dur    time.Duration // container duration; pins the exec progress total
 	err    error
+	// owner binds the result to the wizard instance that launched it:
+	// Bubble Tea delivers to the top of stack, so a popped wizard's
+	// late result could otherwise land on a newer tracks screen and
+	// replace its (different file's) track list. Nil = synthetic.
+	owner *tracksWizard
 }
 
 // addProbeMsg carries a probed sidecar file back into the add step. Seq
@@ -54,9 +59,10 @@ type tracksWizard struct {
 	cfg      Config
 	filePath string
 
-	loading bool
-	spin    spinner.Model
-	err     string
+	loading     bool
+	spin        spinner.Model
+	err         string
+	probeCancel context.CancelFunc // cancels the Init probe on q/ctrl+c
 
 	tracks  []trackView
 	actions map[int]ffx.TrackActionInfo
@@ -119,19 +125,20 @@ func newAddList() list.Model {
 }
 
 func (m *tracksWizard) Init() tea.Cmd {
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	m.probeCancel = cancel
 	return tea.Batch(m.spin.Tick, func() tea.Msg {
-		if m.cfg.Prober == nil {
-			return tracksDoneMsg{err: errors.New("ffprobe unavailable")}
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 		defer cancel()
+		if m.cfg.Prober == nil {
+			return tracksDoneMsg{err: errors.New("ffprobe unavailable"), owner: m}
+		}
 		res, err := m.cfg.Prober.Probe(ctx, m.filePath)
 		if err != nil {
-			return tracksDoneMsg{err: err}
+			return tracksDoneMsg{err: err, owner: m}
 		}
 		tvs := tracksFromProbe(res)
 		if len(tvs) == 0 {
-			return tracksDoneMsg{err: errNoTracks{}}
+			return tracksDoneMsg{err: errNoTracks{}, owner: m}
 		}
 		// The container duration pins the exec screen's progress total:
 		// its auto-detection sums every -i input, so an imported sidecar
@@ -143,7 +150,7 @@ func (m *tracksWizard) Init() tea.Cmd {
 				dur = d
 			}
 		}
-		return tracksDoneMsg{tracks: tvs, dur: dur}
+		return tracksDoneMsg{tracks: tvs, dur: dur, owner: m}
 	})
 }
 
@@ -172,11 +179,13 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				break // q types into the add browser's filter
 			}
 			m.cancelAddProbe()
+			m.cancelInitProbe()
 			return m, tea.Quit
 		case "ctrl+c":
 			// Root quits either way; the screen's job is to not leave an
 			// ffprobe orphaned behind it.
 			m.cancelAddProbe()
+			m.cancelInitProbe()
 			return m, tea.Quit
 		case "esc":
 			// Esc walks exactly one step back along the flow
@@ -229,6 +238,12 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 	case tracksDoneMsg:
+		if msg.owner != nil && msg.owner != m {
+			return m, nil // stale: launched by a popped wizard instance
+		}
+		if !m.loading {
+			return m, nil // duplicate/late result; the load already landed
+		}
 		m.loading = false
 		if msg.err != nil {
 			m.err = msg.err.Error()
@@ -238,6 +253,11 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.dur = msg.dur
 		for i := range m.tracks {
 			m.actions[i] = ffx.TrackActionInfo{Action: ffx.ActionKeep}
+		}
+		if len(m.tracks) == 0 {
+			m.cursor = 0
+		} else if m.cursor >= len(m.tracks) {
+			m.cursor = len(m.tracks) - 1
 		}
 		return m, nil
 	case addProbeMsg:
@@ -353,6 +373,14 @@ func (m *tracksWizard) updateTracksStep(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// (previously "c" indexed the empty slice and crashed the app).
 	if len(m.tracks) == 0 {
 		return m, nil
+	}
+	// Defense in depth: the cursor must always be a valid index here,
+	// whatever path replaced the track list last.
+	if m.cursor < 0 {
+		m.cursor = 0
+	}
+	if m.cursor >= len(m.tracks) {
+		m.cursor = len(m.tracks) - 1
 	}
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
@@ -565,6 +593,14 @@ func (m *tracksWizard) probeAddCmd(path string) tea.Cmd {
 		defer cancel() // release the timer on natural completion too
 		res, err := m.cfg.Prober.Probe(ctx, path)
 		return addProbeMsg{path: path, res: res, err: err, seq: seq}
+	}
+}
+
+// cancelInitProbe aborts the Init probe, if still in flight.
+func (m *tracksWizard) cancelInitProbe() {
+	if m.probeCancel != nil {
+		m.probeCancel()
+		m.probeCancel = nil
 	}
 }
 
@@ -809,7 +845,7 @@ func titleSuffix(title string) string {
 	if title == "" {
 		return ""
 	}
-	return "  " + truncateBudget(title, trackTitleBudget)
+	return "  " + truncateBudget(sanitizeDisplay(title), trackTitleBudget)
 }
 
 func trackLine(i int, tv trackView) string {
@@ -820,13 +856,13 @@ func trackLine(i int, tv trackView) string {
 	case ffx.TrackVideo:
 		return "[" + strconv.Itoa(i) + "] VIDEO  idx=" + strconv.Itoa(tv.Track.Index) + "  " + tv.Track.Codec + "  " + strconv.Itoa(tv.Width) + "x" + strconv.Itoa(tv.Height) + "  " + tv.FPS + titleSuffix(tv.Title)
 	case ffx.TrackAudio:
-		lang := tv.Language
+		lang := sanitizeDisplay(tv.Language)
 		if lang == "" {
 			lang = "und"
 		}
 		return "[" + strconv.Itoa(i) + "] AUDIO  idx=" + strconv.Itoa(tv.Track.Index) + "  " + tv.Track.Codec + "  " + tv.SampleRate + "Hz  " + strconv.Itoa(tv.Channels) + "ch  " + lang + titleSuffix(tv.Title)
 	case ffx.TrackSubtitle:
-		lang := tv.Language
+		lang := sanitizeDisplay(tv.Language)
 		if lang == "" {
 			lang = "und"
 		}
@@ -840,11 +876,11 @@ func trackLine(i int, tv trackView) string {
 // (budget-truncated like every other variable segment) replaces the source
 // stream index, which says nothing about where the track came from.
 func externalTrackLine(i int, tv trackView) string {
-	lang := tv.Language
+	lang := sanitizeDisplay(tv.Language)
 	if lang == "" {
 		lang = "und"
 	}
-	file := "file=" + truncateBudget(filepath.Base(tv.Track.SourceFile), trackTitleBudget)
+	file := "file=" + truncateBudget(sanitizeDisplay(filepath.Base(tv.Track.SourceFile)), trackTitleBudget)
 	switch tv.Track.Type {
 	case ffx.TrackAudio:
 		return "[" + strconv.Itoa(i) + "] AUDIO  " + file + "  " + tv.Track.Codec + "  " + tv.SampleRate + "Hz  " + strconv.Itoa(tv.Channels) + "ch  " + lang + titleSuffix(tv.Title)
