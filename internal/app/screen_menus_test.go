@@ -96,7 +96,8 @@ func TestActionMenu_PushesWizardPerAction(t *testing.T) {
 		{"trim opens the trim wizard", 2, newTrimWizard(Config{}, file), false},
 		{"extract-audio opens its wizard", 3, newExtractAudioWizard(Config{}, file), false},
 		{"metadata opens its wizard", 9, newMetadataWizard(Config{}, file), false},
-		{"back pops the action menu", 10, nil, true},
+		{"burn-in subtitles opens its wizard", 10, newBurnSubsWizard(Config{}, file), false},
+		{"back pops the action menu", 11, nil, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

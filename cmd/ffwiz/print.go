@@ -35,6 +35,7 @@ Supported actions:
   mute           [-o OUT] <file>
   loudnorm       --lufs I (-16) --tp TP (-1.5) --lra LRA (11) [-o OUT] <file>
   screenshot     --at T --format png|jpg (png) [-o OUT] <file>
+  burn-subs      [--sub-file PATH | --sub-index N] [-o OUT] <file>
 
 Unsupported interactive-only actions:
   tracks (interactive per-track editor), batch (directory loop), metadata (tag editor), join`)
@@ -473,6 +474,41 @@ func runPrint(ctx context.Context, prober ffprobe.Prober, args []string, stdout,
 			outPath = filepath.Join(filepath.Dir(in), ffx.ScreenshotOutputName(in, *at, *format))
 		}
 		return emit(ffx.BuildScreenshotCmd(in, *at, outPath))
+
+	case "burn-subs":
+		fs := flag.NewFlagSet("burn-subs", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		subFile := fs.String("sub-file", "", "external subtitle file (.srt/.ass/.vtt)")
+		subIdx := fs.Int("sub-index", 0, "0-based embedded subtitle stream index (si=)")
+		out := fs.String("o", "", "output file path")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() != 1 {
+			fmt.Fprintln(stderr, "usage: ffwiz --print burn-subs [--sub-file PATH | --sub-index 0] [-o out] <file>")
+			return 2
+		}
+		in := fs.Arg(0)
+		res, err := probe(in)
+		if err != nil {
+			fmt.Fprintln(stderr, "probe error:", err)
+			return 1
+		}
+		layout, color := layoutAndColorFromProbe(res)
+		outPath := *out
+		if outPath == "" {
+			outPath = filepath.Join(filepath.Dir(in), ffx.BurnSubtitlesOutputName(in))
+		}
+		absIn := in
+		absSub := *subFile
+		if absSub != "" {
+			if a, err := filepath.Abs(absSub); err == nil {
+				absSub = a
+			}
+		} else if a, err := filepath.Abs(absIn); err == nil {
+			absIn = a
+		}
+		return emit(ffx.BuildBurnSubtitlesCmd(absIn, absSub, *subIdx, outPath, layout, color))
 
 	default:
 		fmt.Fprintf(stderr, "error: unsupported --print action %q\n\n", action)

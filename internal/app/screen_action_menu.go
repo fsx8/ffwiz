@@ -37,6 +37,7 @@ func newActionMenu(cfg Config, filePath string) *actionMenuModel {
 		actionItem{title: "Speed / Reverse / Mute / Loudness", desc: "Change speed, reverse, mute, or normalize loudness", kind: "effects"},
 		actionItem{title: "Take Screenshot", desc: "Grab a single frame as png/jpg", kind: "screenshot"},
 		actionItem{title: "Edit Metadata", desc: "Edit title/artist/comment or strip all tags", kind: "metadata"},
+		actionItem{title: "Burn-in Subtitles", desc: "Hardcode a subtitle track into video", kind: "burn_subs"},
 		actionItem{title: "Back", kind: "back"},
 	}
 	l := list.New(items, list.NewDefaultDelegate(), 0, 0)
@@ -86,6 +87,8 @@ func (m *actionMenuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, push(newScreenshotWizard(m.cfg, m.filePath))
 				case "metadata":
 					return m, push(newMetadataWizard(m.cfg, m.filePath))
+				case "burn_subs":
+					return m, push(newBurnSubsWizard(m.cfg, m.filePath))
 				case "back":
 					return m, pop()
 				}
