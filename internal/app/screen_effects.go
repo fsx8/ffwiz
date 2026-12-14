@@ -20,11 +20,16 @@ import (
 
 type effectsAudioMsg struct {
 	hasAudio     bool
-	audioStreams int            // probed audio track count; every track must survive
-	videoDurSec  float64        // probed video duration in seconds; 0 = unknown, drives the reverse audio sync
-	note         string         // HDR/10-bit note for the re-encoding ops; empty when N/A
-	props        ffx.ColorProps // generator input for the HDR-preserving branch
+	hasVideo     bool // playable video present (cover art excluded); gates the audio-only branches
+	audioStreams int  // probed audio track count; every track must survive
+	videoDurSec  float64
+	videoW       int
+	videoH       int
+	fps          float64 // probed frame rate; 0 = unknown (reverse RAM estimate)
+	note         string  // HDR/10-bit note for the re-encoding ops; empty when N/A
+	props        ffx.ColorProps
 	err          error
+	seq          int // probe sequence this result belongs to (0 = synthetic)
 }
 
 type effectsWizard struct {
@@ -41,15 +46,21 @@ type effectsWizard struct {
 	step         string // "op" | "factor" | "custom" | "probing" | "output"
 	factor       float64
 	hasAudio     bool
+	hasVideo     bool
 	audioStreams int
 	videoDur     float64 // probed video duration in seconds; 0 = unknown
+	videoW       int
+	videoH       int
+	fps          float64
 	hdrNote      string
 	props        ffx.ColorProps // color props for the HDR-preserving generators
 	fromCustom   bool
 	probing      bool
 	spin         spinner.Model
 
-	probeCancel context.CancelFunc // cancels the in-flight probe on ctrl+c
+	probeCancel   context.CancelFunc // cancels the in-flight probe on ctrl+c
+	probeSeq      int                // increments per probe; stale results are dropped
+	reverseWarned bool               // reverse-RAM warning already shown for this output step
 
 	err   string
 	style lipgloss.Style
@@ -126,6 +137,10 @@ func (m *effectsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "q":
 			if typing {
 				break
+			}
+			if m.probeCancel != nil {
+				m.probeCancel()
+				m.probeCancel = nil
 			}
 			return m, tea.Quit
 		case "ctrl+c":
@@ -289,8 +304,13 @@ func (m *effectsWizard) beginSpeed(f float64) (tea.Model, tea.Cmd) {
 func (m *effectsWizard) probeCmd() tea.Cmd {
 	prober := m.cfg.Prober
 	path := m.filePath
+	if m.probeCancel != nil {
+		m.probeCancel() // never leave a superseded probe running
+	}
+	m.probeSeq++
+	seq := m.probeSeq
 	if prober == nil {
-		return func() tea.Msg { return effectsAudioMsg{err: errors.New("no prober available")} }
+		return func() tea.Msg { return effectsAudioMsg{err: errors.New("no prober available"), seq: seq} }
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	m.probeCancel = cancel
@@ -298,14 +318,21 @@ func (m *effectsWizard) probeCmd() tea.Cmd {
 		defer cancel()
 		res, err := prober.Probe(ctx, path)
 		if err != nil {
-			return effectsAudioMsg{err: err}
+			return effectsAudioMsg{err: err, seq: seq}
 		}
 		note := ""
 		props := ffx.ColorProps{}
 		videoDur := 0.0
+		videoW, videoH := 0, 0
+		fps := 0.0
 		if s := res.FirstVideo(); s != nil {
 			note = hdrPreserveNoteFor(*s)
 			props = colorProps(*s)
+			videoW, videoH = s.DisplayDims()
+			fps = parseFPS(s.AvgFrameRate)
+			if fps <= 0 {
+				fps = parseFPS(s.RFrameRate)
+			}
 			// The video stream's own duration wins: the container
 			// duration can cover a longer audio track.
 			if d, ok := parseProbeSeconds(s.Duration); ok {
@@ -319,17 +346,66 @@ func (m *effectsWizard) probeCmd() tea.Cmd {
 		}
 		return effectsAudioMsg{
 			hasAudio:     res.HasAudio(),
+			hasVideo:     res.HasVideo(),
 			audioStreams: len(res.StreamsOfType("audio")),
 			videoDurSec:  videoDur,
+			videoW:       videoW,
+			videoH:       videoH,
+			fps:          fps,
 			note:         note,
 			props:        props,
+			seq:          seq,
 		}
 	}
 }
 
+// parseFPS parses an ffprobe frame-rate spelling ("30/1", "30000/1001"
+// or a plain number) into frames per second; 0 when unparsable.
+func parseFPS(s string) float64 {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	if num, den, ok := strings.Cut(s, "/"); ok {
+		n, errN := strconv.ParseFloat(strings.TrimSpace(num), 64)
+		d, errD := strconv.ParseFloat(strings.TrimSpace(den), 64)
+		if errN != nil || errD != nil || d == 0 {
+			return 0
+		}
+		return n / d
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0
+	}
+	return f
+}
+
+// reverseMemEstimateBytes estimates the RAM ffmpeg's reverse filter
+// needs: it buffers every decoded frame of the whole clip (frames at
+// the probed rate, plane bytes at 1.5 bytes/pixel for yuv420p, with
+// headroom for filter references). Zero when the inputs are unknown.
+func reverseMemEstimateBytes(w, h int, durSec, fps float64) uint64 {
+	if w <= 0 || h <= 0 || durSec <= 0 {
+		return 0
+	}
+	if fps <= 0 {
+		fps = 30
+	}
+	return uint64(float64(w) * float64(h) * 2.25 * durSec * fps)
+}
+
+// reverseMemWarnBytes is the estimate above which the reverse wizard
+// warns before running: past a few GiB the machine swaps or the OOM
+// killer ends ffmpeg mid-write.
+const reverseMemWarnBytes = 4 << 30
+
 func (m *effectsWizard) applyProbe(msg effectsAudioMsg) (tea.Model, tea.Cmd) {
 	if m.step != "probing" || !m.probing {
 		return m, nil
+	}
+	if msg.seq != 0 && msg.seq != m.probeSeq {
+		return m, nil // stale: a newer probe superseded this result
 	}
 	m.probing = false
 	if msg.err != nil {
@@ -342,14 +418,36 @@ func (m *effectsWizard) applyProbe(msg effectsAudioMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.hasAudio = msg.hasAudio
+	m.hasVideo = msg.hasVideo
 	m.audioStreams = msg.audioStreams
 	m.videoDur = msg.videoDurSec
+	m.videoW = msg.videoW
+	m.videoH = msg.videoH
+	m.fps = msg.fps
 	m.hdrNote = msg.note
 	m.props = msg.props
+	// An audio-only file takes the audio-only speed/reverse branches;
+	// mute keeps the video stream, so with none it would produce an
+	// empty file — refuse it up front instead of failing in ffmpeg.
+	if !m.hasVideo && !m.hasAudio {
+		m.err = "no audio or video stream found in this file"
+		if m.op == "speed" {
+			m.step = "factor"
+		} else {
+			m.step = "op"
+		}
+		return m, nil
+	}
+	if m.op == "mute" && !m.hasVideo {
+		m.err = "mute keeps the video stream; this file has none"
+		m.step = "op"
+		return m, nil
+	}
 	return m.beginOutput()
 }
 
 func (m *effectsWizard) beginOutput() (tea.Model, tea.Cmd) {
+	m.reverseWarned = false
 	switch m.op {
 	case "speed":
 		m.out.SetValue(ffx.SpeedOutputName(m.filePath, m.factor))
@@ -374,18 +472,39 @@ func (m *effectsWizard) run() (tea.Model, tea.Cmd) {
 	if m.guard.shouldWarn(outPath) {
 		return m, nil
 	}
+	// Reversing buffers the whole decoded clip in ffmpeg's RAM; warn
+	// once (Enter again to proceed) when the estimate enters swap
+	// territory, instead of letting the OOM killer end the run.
+	if m.op == "reverse" && m.hasVideo && !m.reverseWarned {
+		if est := reverseMemEstimateBytes(m.videoW, m.videoH, m.videoDur, m.fps); est > reverseMemWarnBytes {
+			m.reverseWarned = true
+			m.err = "Reversing buffers the whole clip in RAM (~" +
+				strconv.FormatFloat(float64(est)/float64(1<<30), 'f', 1, 64) +
+				" GB estimated). Enter again to continue, or Esc to trim a shorter section first."
+			return m, nil
+		}
+	}
 	var cmd ffx.Cmd
 	title := ""
 	switch m.op {
 	case "speed":
-		cmd = ffx.BuildSpeedCmd(m.filePath, m.factor, m.hasAudio, m.audioStreams, outPath, m.props)
+		if !m.hasVideo {
+			cmd = ffx.BuildAudioSpeedCmd(m.filePath, m.factor, m.audioStreams, outPath)
+		} else {
+			cmd = ffx.BuildSpeedCmd(m.filePath, m.factor, m.hasAudio, m.audioStreams, outPath, m.props)
+		}
 		title = "Changing speed…"
 	case "reverse":
-		// Only the video duration is passed; the generator pins every
-		// audio chain to it, which is correct for longer and shorter
-		// source audio alike.
-		cmd = ffx.BuildReverseCmd(m.filePath, m.hasAudio, m.audioStreams, m.videoDur, 0, outPath, m.props)
-		title = "Reversing video…"
+		if !m.hasVideo {
+			cmd = ffx.BuildAudioReverseCmd(m.filePath, m.audioStreams, outPath)
+			title = "Reversing audio…"
+		} else {
+			// Only the video duration is passed; the generator pins every
+			// audio chain to it, which is correct for longer and shorter
+			// source audio alike.
+			cmd = ffx.BuildReverseCmd(m.filePath, m.hasAudio, m.audioStreams, m.videoDur, 0, outPath, m.props)
+			title = "Reversing video…"
+		}
 	default:
 		cmd = ffx.BuildMuteCmd(m.filePath, outPath)
 		title = "Muting audio…"

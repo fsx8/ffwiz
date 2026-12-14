@@ -211,7 +211,7 @@ func TestTrimMidGOPSnapsToPreviousKeyframe(t *testing.T) {
 	in := fx(t, "basic.mp4")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	kf, err := prober.Keyframes(ctx, in)
+	kf, err := prober.Keyframes(ctx, in, 0)
 	if err != nil {
 		t.Fatalf("keyframe probe failed: %v", err)
 	}
@@ -282,7 +282,7 @@ func TestKeyframesProbeMatchesFixtureGOP(t *testing.T) {
 	requireTools(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	kf, err := prober.Keyframes(ctx, fx(t, "basic.mp4"))
+	kf, err := prober.Keyframes(ctx, fx(t, "basic.mp4"), 0)
 	if err != nil {
 		t.Fatalf("keyframe probe failed: %v", err)
 	}

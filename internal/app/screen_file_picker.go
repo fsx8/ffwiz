@@ -19,7 +19,7 @@ type fileItem struct {
 	kind  string // "file" | "manual" | "back"
 }
 
-func (i fileItem) Title() string       { return i.title }
+func (i fileItem) Title() string       { return sanitizeDisplay(i.title) }
 func (i fileItem) Description() string { return "" }
 func (i fileItem) FilterValue() string { return i.title }
 
@@ -183,7 +183,7 @@ func (m *filePickerModel) View() string {
 	if m.mode == "manual" {
 		errLine := ""
 		if m.err != "" {
-			errLine = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(m.err)
+			errLine = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(sanitizeMultiline(m.err))
 		}
 		return m.style.Render("Enter a media file path:\n\n" + m.input.View() + errLine + "\n\nesc to go back")
 	}
@@ -192,6 +192,6 @@ func (m *filePickerModel) View() string {
 		errLine = renderErrLine(m.err)
 	}
 	info := lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
-		"Directory: " + m.dir + "\nEnter to select • / to filter • Esc to go back • q to quit")
+		"Directory: " + sanitizeDisplay(m.dir) + "\nEnter to select • / to filter • Esc to go back • q to quit")
 	return m.style.Render(m.list.View() + "\n" + info + errLine)
 }

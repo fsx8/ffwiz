@@ -40,7 +40,7 @@ func newActionMenu(cfg Config, filePath string) *actionMenuModel {
 		actionItem{title: "Back", kind: "back"},
 	}
 	l := list.New(items, list.NewDefaultDelegate(), 0, 0)
-	l.Title = "Actions for: " + filepath.Base(filePath)
+	l.Title = "Actions for: " + sanitizeDisplay(filepath.Base(filePath))
 	l.SetFilteringEnabled(false)
 	l.DisableQuitKeybindings()
 	return &actionMenuModel{

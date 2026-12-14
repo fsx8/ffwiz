@@ -68,5 +68,12 @@ func appendPreservedStreams(args []string, outputPath string, l StreamLayout) []
 		}
 		args = append(args, "-map", fmt.Sprintf("0:s:%d", i), fmt.Sprintf("-c:s:%d", i), c)
 	}
+	// Matroska attachments (embedded fonts for styled subtitles, cover
+	// art) ride along as stream copies; other containers cannot carry
+	// attachments and keep dropping them. Data streams are never mapped
+	// by this layout, so they are excluded everywhere by construction.
+	if strings.EqualFold(filepath.Ext(outputPath), ".mkv") {
+		args = append(args, "-map", "0:t?", "-c:t", "copy")
+	}
 	return args
 }

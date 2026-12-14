@@ -241,6 +241,7 @@ func TestBuildTransformCmds_LayoutMapsAllStreams(t *testing.T) {
 		"-c:a:1", "copy",
 		"-map", "0:s:0", "-c:s:0", "copy",
 		"-map", "0:s:1", "-c:s:1", "copy",
+		"-map", "0:t?", "-c:t", "copy",
 		"-vf", "transpose=1",
 		"-c:v", "libx264",
 		"-crf", "23",

@@ -267,7 +267,7 @@ func TestInteractiveConvert_WebmKeepsVP9Copy(t *testing.T) {
 	}
 }
 
-func TestInteractiveConvert_WebmDropsSubtitles(t *testing.T) {
+func TestInteractiveConvert_WebmKeepsSubtitlesAsWebVTT(t *testing.T) {
 	tracks := []Track{
 		{Index: 0, Type: TrackVideo, Codec: "h264"},
 		{Index: 2, Type: TrackSubtitle, Codec: "subrip"},
@@ -276,8 +276,11 @@ func TestInteractiveConvert_WebmDropsSubtitles(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("expected cmd (video kept)")
 	}
-	if got, want := maps(cmd.Args), []string{"0:0"}; !equalStrings(got, want) {
-		t.Fatalf("webm cannot carry subtitles; maps: got %#v want %#v", got, want)
+	if got, want := maps(cmd.Args), []string{"0:0", "0:2"}; !equalStrings(got, want) {
+		t.Fatalf("webm keeps text subtitles as WebVTT; maps: got %#v want %#v", got, want)
+	}
+	if got := flagValue(cmd.Args, "-c:s:0"); got != "webvtt" {
+		t.Fatalf("webm subtitle must encode as webvtt, got %q in %#v", got, cmd.Args)
 	}
 }
 
@@ -760,7 +763,7 @@ func TestInteractiveConvert_AllRemovedWithAddsStillReturnsNil(t *testing.T) {
 	}
 }
 
-func TestInteractiveConvert_WebmDropsAddedSubs(t *testing.T) {
+func TestInteractiveConvert_WebmKeepsAddedSubsAsWebVTT(t *testing.T) {
 	tracks := []Track{
 		{Index: 0, Type: TrackVideo, Codec: "h264"},
 		{SourceFile: "subs.srt", Index: 0, SourceIndex: 0, Type: TrackSubtitle, Codec: "subrip"},
@@ -769,11 +772,11 @@ func TestInteractiveConvert_WebmDropsAddedSubs(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("expected cmd (video kept)")
 	}
-	if got, want := maps(cmd.Args), []string{"0:0"}; !equalStrings(got, want) {
-		t.Fatalf("webm cannot carry subtitles; maps: got %#v want %#v", got, want)
+	if got, want := maps(cmd.Args), []string{"0:0", "1:0"}; !equalStrings(got, want) {
+		t.Fatalf("webm keeps added text subtitles as WebVTT; maps: got %#v want %#v", got, want)
 	}
-	if got, want := inputsOf(cmd.Args), []string{"in.mkv"}; !equalStrings(got, want) {
-		t.Fatalf("the dropped side file must not get an input\ngot:  %#v\nwant: %#v", got, want)
+	if got, want := inputsOf(cmd.Args), []string{"in.mkv", "subs.srt"}; !equalStrings(got, want) {
+		t.Fatalf("the kept side file must get its own input\ngot:  %#v\nwant: %#v", got, want)
 	}
 }
 

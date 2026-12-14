@@ -354,16 +354,63 @@ func countExistingOutputs(dir, format string) int {
 		return 0
 	}
 	n := 0
+	used := map[string]bool{}
 	for _, f := range files {
 		if isOwnBatchOutput(f) {
 			continue
 		}
-		out := ffx.BatchOutputName(f, format)
+		// Simulate the run's final names (including collision
+		// renaming) so the count matches what will be overwritten.
+		out := dedupeBatchOutputName(ffx.BatchOutputName(f, format), used)
+		used[out] = true
 		if outputExists(filepath.Join(dir, out)) {
 			n++
 		}
 	}
 	return n
+}
+
+// dedupeBatchOutputName returns canonical unless an earlier file in
+// this run already claimed it, in which case it inserts the next
+// free numeric infix before the _batch suffix (a_2_batch.mkv). The
+// suffix position keeps the name recognizable as this tool's own
+// output (isOwnBatchOutput) on later runs.
+func dedupeBatchOutputName(canonical string, used map[string]bool) string {
+	if !used[canonical] {
+		return canonical
+	}
+	ext := filepath.Ext(canonical)
+	base := strings.TrimSuffix(strings.TrimSuffix(canonical, ext), "_batch")
+	for n := 2; ; n++ {
+		cand := fmt.Sprintf("%s_%d_batch%s", base, n, ext)
+		if !used[cand] {
+			return cand
+		}
+	}
+}
+
+// snapshotOutput reports whether path exists and its modification time,
+// taken before a conversion starts so a failed run can tell whether it
+// created or touched the file (see removePartialBatchOutput).
+func snapshotOutput(path string) (bool, time.Time) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false, time.Time{}
+	}
+	return true, fi.ModTime()
+}
+
+// removePartialBatchOutput deletes a batch output a failed conversion
+// created or modified, leaving pre-existing untouched files alone.
+func removePartialBatchOutput(path string, existed bool, modTime time.Time) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return
+	}
+	if existed && !fi.ModTime().After(modTime) {
+		return
+	}
+	_ = os.Remove(path)
 }
 
 func (m *batchRunModel) Init() tea.Cmd {
@@ -396,7 +443,13 @@ func pollBatchProgress(ch <-chan batchProgMsg) tea.Cmd {
 func waitForBatchExit(ch <-chan struct{}) tea.Cmd {
 	return func() tea.Msg {
 		if ch != nil {
-			<-ch
+			select {
+			case <-ch:
+			case <-time.After(quitWaitTimeout):
+				// Same escape hatch as the exec screen: a child
+				// stuck in uninterruptible sleep must not trap
+				// the user in the app forever.
+			}
 		}
 		return tea.Quit()
 	}
@@ -516,7 +569,7 @@ func (m *batchRunModel) View() string {
 	// run waiting for its first progress message shows no "File 0/N".
 	if m.running && m.totalFiles > 0 && m.curIdx >= 1 {
 		muted := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
-		fileLine := fmt.Sprintf("File %d/%d: %s", m.curIdx, m.totalFiles, m.curName)
+		fileLine := fmt.Sprintf("File %d/%d: %s", m.curIdx, m.totalFiles, sanitizeDisplay(m.curName))
 		body += "\n" + fileLine + "\n"
 		if m.curName == "" {
 			body += muted.Render("starting…") + "\n"
@@ -546,11 +599,11 @@ func (m *batchRunModel) View() string {
 	}
 	last := ""
 	if m.last != "" {
-		last = "\n\nLast: " + m.last
+		last = "\n\nLast: " + sanitizeDisplay(m.last)
 	}
 	errLine := ""
 	if m.err != "" {
-		errLine = "\n\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Error:\n"+m.err)
+		errLine = "\n\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Error:\n"+sanitizeMultiline(m.err))
 	}
 	footer := "\n\nEsc/Enter to go back • q to quit"
 	return m.style.Render(header + body + stats + hdrNote + last + errLine + m.tailView() + footer)
@@ -655,9 +708,10 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 			if line == "" || len(tail) >= 400 {
 				return
 			}
-			tail = append(tail, line)
+			tail = append(tail, sanitizeDisplay(line))
 		}
 		cancelled := false
+		usedOutputs := map[string]bool{} // final output names claimed this run
 		total := len(files)
 		if total > 0 {
 			sendProg(batchProgMsg{name: "", idx: 0, total: total})
@@ -737,8 +791,14 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 				}
 			}
 
-			outName := ffx.BatchOutputName(inPath, format)
+			// Two inputs sharing a stem (a.mp4, a.mkv) map to the same
+			// output name; disambiguate repeats (a_2_batch.mkv, still
+			// recognized as this tool's own output next run) instead
+			// of silently overwriting the earlier conversion.
+			outName := dedupeBatchOutputName(ffx.BatchOutputName(inPath, format), usedOutputs)
+			usedOutputs[outName] = true
 			outPath := filepath.Join(dir, outName)
+			outExisted, outModTime := snapshotOutput(outPath)
 
 			fileDur := time.Duration(0)
 			if d, ok := res.Duration(); ok {
@@ -761,7 +821,18 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 			}
 
 			if format == "gif" {
-				palette := filepath.Join(dir, "palette_"+strings.TrimSuffix(f, filepath.Ext(f))+".png")
+				// A unique temp palette: a predictable name could
+				// clobber (and then delete) a user's own
+				// palette_<stem>.png sitting in the batch directory.
+				paletteFile, terr := os.CreateTemp(dir, "palette_*.png")
+				if terr != nil {
+					failCount++
+					last = "failed palette for " + f
+					m.logf("batch: palette temp file failed for %s: %v", inPath, terr)
+					continue
+				}
+				palette := paletteFile.Name()
+				_ = paletteFile.Close()
 				removePalette := func() { _ = os.Remove(palette) }
 				sendProg(batchProgMsg{name: f, idx: i + 1, stage: "palette"})
 				_, onProg := newTracker()
@@ -782,6 +853,7 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 				args = ffx.AddProgressArgs(ffx.BuildGifFromPaletteCmd(inPath, palette, outPath).Args)
 				if _, err := cfg.Runner.RunStreaming(m.ctx, execx.Cmd{Name: "ffmpeg", Args: args}, onProg, stderrLog); err != nil {
 					removePalette()
+					removePartialBatchOutput(outPath, outExisted, outModTime)
 					failCount++
 					last = "failed gif for " + f
 					m.logf("batch: gif conversion failed for %s: %v", inPath, err)
@@ -805,6 +877,7 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 			_, onProg := newTracker()
 			args := ffx.AddProgressArgs(cmd.Args)
 			if _, err := cfg.Runner.RunStreaming(m.ctx, execx.Cmd{Name: "ffmpeg", Args: args}, onProg, stderrLog); err != nil {
+				removePartialBatchOutput(outPath, outExisted, outModTime)
 				failCount++
 				last = "failed " + f
 				m.logf("batch: conversion failed for %s: %v", inPath, err)

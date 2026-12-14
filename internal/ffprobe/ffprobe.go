@@ -14,9 +14,10 @@ type Prober interface {
 	// Keyframes returns the timestamps (in seconds, FILE-RELATIVE — i.e.
 	// already shifted by the container start_time so they line up with
 	// ffmpeg's output-side -ss) of the default video stream's keyframes,
-	// probed via -skip_frame nokey (decodes keyframes only). Used for
-	// lossless trim snapping.
-	Keyframes(ctx context.Context, path string) ([]float64, error)
+	// probed packet-wise (no decoding) and, when startSec > 0, bounded
+	// to a window around the requested cut start. Used for lossless
+	// trim snapping.
+	Keyframes(ctx context.Context, path string, startSec float64) ([]float64, error)
 }
 
 type prober struct {
@@ -30,7 +31,7 @@ func New(runner execx.Runner) Prober {
 func (p *prober) Probe(ctx context.Context, path string) (*ProbeResult, error) {
 	cmd := execx.Cmd{
 		Name: "ffprobe",
-		Args: []string{"-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", path},
+		Args: []string{"-v", "error", "-print_format", "json", "-show_format", "-show_streams", path},
 	}
 	stdout, stderr, err := p.runner.Run(ctx, cmd)
 	if err != nil {

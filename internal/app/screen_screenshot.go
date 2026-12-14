@@ -227,7 +227,14 @@ func (m *screenshotWizard) run() (tea.Model, tea.Cmd) {
 	if m.guard.shouldWarn(outPath) {
 		return m, nil
 	}
-	cmd := ffx.BuildScreenshotCmd(m.filePath, m.ts, outPath)
+	// Pass the canonical rendering of the parsed timestamp, not the raw
+	// user text: ParseTimeSpec accepts forms ffmpeg's -ss rejects
+	// (scientific notation, hex floats).
+	ts := m.ts
+	if sec, err := ffx.ParseTimeSpec(m.ts); err == nil {
+		ts = ffx.FormatTimeSpec(sec)
+	}
+	cmd := ffx.BuildScreenshotCmd(m.filePath, ts, outPath)
 	// A single-frame grab has no meaningful output length: pin an
 	// indeterminate progress indicator (and skip the duration probe,
 	// which would also misread the input-side -ss as a trim).

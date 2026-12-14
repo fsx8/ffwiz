@@ -1,5 +1,7 @@
 package ffmpeg
 
+import "strings"
+
 func CodecOptions(trackType TrackType) []string {
 	switch trackType {
 	case TrackVideo:
@@ -44,4 +46,24 @@ func AudioCodecFor(format string) string {
 	default:
 		return format
 	}
+}
+
+// WavCodecForDepth picks the WAV PCM encoder matching the source audio
+// so a >16-bit source is not silently truncated to 16-bit on
+// extraction. The decision keys on bits_per_raw_sample alone: lossy
+// decoders (aac/mp3/…) all report a float sample_fmt (fltp) with zero
+// raw bits, so keying on sample_fmt would turn nearly every extraction
+// into 32-bit float. Only a genuine >=32-bit float source (raw bits
+// set AND float format) keeps its format; everything else without a
+// reported depth falls back to the historical pcm_s16le.
+func WavCodecForDepth(bitsPerRawSample int, sampleFmt string) string {
+	switch {
+	case bitsPerRawSample >= 32 && strings.Contains(sampleFmt, "flt"):
+		return "pcm_f32le"
+	case bitsPerRawSample >= 32:
+		return "pcm_s32le"
+	case bitsPerRawSample > 16:
+		return "pcm_s24le"
+	}
+	return "pcm_s16le"
 }

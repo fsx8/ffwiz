@@ -13,6 +13,9 @@ func TestParseTimeSpec(t *testing.T) {
 		{"1:30", 90, false},
 		{"01:00:10", 3610, false},
 		{"1:2:3", 3723, false},
+		{"60:00:00", 216000, false}, // hours may exceed 59 (ffmpeg accepts)
+		{"60:30", 0, true},          // minutes may not (ffmpeg rejects too)
+		{"1:60:00", 0, true},
 		{"00:00:10.25", 10.25, false},
 		{"  12  ", 12, false},
 		{"", 0, true},

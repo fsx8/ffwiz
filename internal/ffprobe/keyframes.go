@@ -11,9 +11,10 @@ import (
 )
 
 type keyframeReport struct {
-	Frames []struct {
+	Packets []struct {
 		PTSTime string `json:"pts_time"`
-	} `json:"frames"`
+		Flags   string `json:"flags"`
+	} `json:"packets"`
 	Format struct {
 		StartTime string `json:"start_time"`
 	} `json:"format"`
@@ -27,9 +28,33 @@ type keyframeReport struct {
 // never be reached by a seek and is dropped.
 const startShiftEps = 0.1
 
+// keyframeWindowHalfWidth bounds the packet scan around the requested
+// cut start (seconds on either side). Snapping needs the keyframe at
+// or just before the start (within one GOP), so a window this wide
+// covers any realistic GOP while keeping the probe's I/O proportional
+// to the cut neighbourhood instead of the whole file.
+const keyframeWindowHalfWidth = 60.0
+
 // Keyframes probes the keyframe timestamps of the first video stream.
-// -skip_frame nokey makes ffprobe decode keyframes only, so the cost stays
-// proportional to the GOP count rather than the frame count.
+//
+// The probe reads PACKETS, not frames: unlike the previous
+// -skip_frame nokey approach it never decodes anything, so its cost is
+// demuxing only. When startSec > 0 the scan is additionally bounded by
+// a -read_intervals window around the requested cut start, so a
+// two-hour remux on slow storage no longer needs a full-file scan (and
+// a 30s timeout) just to snap one cut; startSec == 0 scans the whole
+// file packet-wise.
+//
+// The window is expressed in ABSOLUTE stream timestamps
+// ("<absStart>%<absEnd>"): ffprobe's read_intervals start seeks on the
+// absolute timeline and a "+duration" window counts from wherever the
+// seek lands (the preceding keyframe), so a file-relative window on a
+// start_time-offset container (mid-stream TS at +3600s) would silently
+// cover the wrong span — the format start_time is probed first and
+// added to both bounds. If the windowed scan yields no keyframe at or
+// before the cut (a GOP wider than the window, or an imprecise seek
+// landing late), the probe falls back to a full packet scan rather
+// than snapping to a keyframe after the cut.
 //
 // The returned times are FILE-RELATIVE (0 = the file's first decodable
 // position), not stream-absolute pts_time. The trim wizard seeks with
@@ -45,18 +70,87 @@ const startShiftEps = 0.1
 // a small epsilon of zero (the usual jitter case). Order stays ascending;
 // on probe or parse failure the error surfaces and callers degrade to an
 // unsnapped cut via the empty list.
-func (p *prober) Keyframes(ctx context.Context, path string) ([]float64, error) {
-	cmd := execx.Cmd{
-		Name: "ffprobe",
-		Args: []string{
-			"-v", "quiet",
-			"-skip_frame", "nokey",
-			"-select_streams", "v:0",
-			"-show_entries", "frame=pts_time:format=start_time",
-			"-of", "json",
-			path,
-		},
+func (p *prober) Keyframes(ctx context.Context, path string, startSec float64) ([]float64, error) {
+	var offset float64
+	if startSec > 0 {
+		// The window bounds are absolute stream timestamps, so the
+		// container's start_time offset is needed up front. A failed
+		// pre-probe degrades to the full scan below (offset 0 window
+		// would be wrong on offset containers, so skip windowing).
+		if st, err := p.formatStartTime(ctx, path); err == nil {
+			offset = st
+		} else {
+			startSec = 0
+		}
 	}
+	out, err := p.keyframePackets(ctx, path, startSec, offset)
+	if err != nil {
+		return nil, err
+	}
+	if startSec > 0 && !hasKeyframeAtOrBefore(out, startSec) {
+		// The window missed the keyframe the cut needs (GOP wider
+		// than the window, or the seek landed late): fall back to a
+		// full packet scan instead of snapping forward past the cut.
+		return p.keyframePackets(ctx, path, 0, offset)
+	}
+	return out, nil
+}
+
+// formatStartTime probes just the container start_time (0 when the
+// field is absent or unparsable — those files re-base to 0 anyway).
+func (p *prober) formatStartTime(ctx context.Context, path string) (float64, error) {
+	cmd := execx.Cmd{Name: "ffprobe", Args: []string{
+		"-v", "error", "-show_entries", "format=start_time", "-of", "json", path,
+	}}
+	stdout, stderr, err := p.runner.Run(ctx, cmd)
+	if err != nil {
+		return 0, fmt.Errorf("ffprobe start_time failed: %w\n%s", err, stderr)
+	}
+	var report struct {
+		Format struct {
+			StartTime string `json:"start_time"`
+		} `json:"format"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+		return 0, fmt.Errorf("ffprobe start_time parse failed: %w", err)
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(report.Format.StartTime), 64)
+	if err != nil {
+		return 0, nil
+	}
+	return v, nil
+}
+
+func hasKeyframeAtOrBefore(kfs []float64, t float64) bool {
+	for _, kf := range kfs {
+		if kf <= t+startShiftEps {
+			return true
+		}
+	}
+	return false
+}
+
+// keyframePackets runs one packet scan (windowed when startSec > 0,
+// using the absolute window derived from offset) and shifts the
+// keyframe timestamps file-relative.
+func (p *prober) keyframePackets(ctx context.Context, path string, startSec, offset float64) ([]float64, error) {
+	args := []string{
+		"-v", "error",
+		"-select_streams", "v:0",
+		"-show_entries", "packet=pts_time,flags:format=start_time",
+		"-of", "json",
+	}
+	if startSec > 0 {
+		absStart := offset + startSec - keyframeWindowHalfWidth
+		if absStart < 0 {
+			absStart = 0
+		}
+		absEnd := offset + startSec + keyframeWindowHalfWidth
+		args = append(args, "-read_intervals",
+			strconv.FormatFloat(absStart, 'f', -1, 64)+"%"+strconv.FormatFloat(absEnd, 'f', -1, 64))
+	}
+	args = append(args, path)
+	cmd := execx.Cmd{Name: "ffprobe", Args: args}
 	stdout, stderr, err := p.runner.Run(ctx, cmd)
 	if err != nil {
 		return nil, fmt.Errorf("ffprobe keyframes failed: %w\n%s", err, stderr)
@@ -74,11 +168,14 @@ func (p *prober) Keyframes(ctx context.Context, path string) ([]float64, error) 
 		start = 0
 	}
 	var out []float64
-	for _, f := range report.Frames {
-		if f.PTSTime == "" || f.PTSTime == "N/A" {
+	for _, pkt := range report.Packets {
+		if !strings.Contains(pkt.Flags, "K") {
+			continue // not a keyframe packet
+		}
+		if pkt.PTSTime == "" || pkt.PTSTime == "N/A" {
 			continue
 		}
-		v, err := strconv.ParseFloat(f.PTSTime, 64)
+		v, err := strconv.ParseFloat(pkt.PTSTime, 64)
 		if err != nil || v < 0 {
 			continue
 		}

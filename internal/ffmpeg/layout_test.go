@@ -23,6 +23,7 @@ func TestAppendPreservedStreams_MKVKeepsEverything(t *testing.T) {
 		"-map", "0:s:1", "-c:s:1", "copy",
 		"-map", "0:s:2", "-c:s:2", "copy",
 		"-map", "0:s:3", "-c:s:3", "copy",
+		"-map", "0:t?", "-c:t", "copy",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got  %#v\nwant %#v", got, want)
@@ -74,6 +75,7 @@ func TestAppendPreservedStreams_NoAudioCodecInfoFallback(t *testing.T) {
 		"-map", "0:a?",
 		"-c:a", "copy",
 		"-map", "0:s:0", "-c:s:0", "copy",
+		"-map", "0:t?", "-c:t", "copy",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("mkv: got  %#v\nwant %#v", got, want)

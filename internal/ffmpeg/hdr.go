@@ -119,11 +119,84 @@ func x265HDRArgs(c ColorProps, crf, preset string) []string {
 }
 
 // appendHDRReencodeArgs appends the tail used by the simple -vf generators
-// (resize/transform/reverse-without-audio): 10-bit HEVC at the standard
-// quality, audio stream-copied.
+// (resize/transform/reverse-without-audio): the container-appropriate
+// HDR-preserving video encode at the standard quality, audio handled by
+// the unmapped fallback policy.
 func appendHDRReencodeArgs(args []string, c ColorProps, outputPath string) []string {
-	args = append(args, x265HDRArgs(c, "22", "medium")...)
-	return append(args, "-c:a", "copy", "-y", outputPath)
+	args = append(args, videoEncodeArgs(c, "22", "medium", outputPath)...)
+	args = append(args, unmappedAudioArgs(outputPath)...)
+	return append(args, "-y", outputPath)
+}
+
+// videoEncodeArgs renders the video encoding tail for a re-encode
+// generator, resolved against the OUTPUT container — the generators'
+// historical hard-coded libx264/libx265/AAC tails are only muxable into
+// MP4-family/Matroska outputs, so a .webm output (the format of most
+// yt-dlp downloads, and a first-class input here) needs VP9 instead:
+//
+//   - .webm SDR: libvpx-vp9 at the CRF mapped from the x264-scale value
+//     the caller asked for (batch.go's webm presets use the same scale),
+//     constant-quality mode (-b:v 0) and row-threaded encoding.
+//   - .webm HDR/10-bit: the same encoder in profile 2 (10-bit 4:2:0);
+//     the setparams filter segment the caller composes already lays in
+//     the color signaling and the yuv420p10le format.
+//   - anything else keeps the historical tails byte-for-byte: 10-bit
+//     HEVC (x265, hvc1-tagged for MP4-family outputs) for HDR sources,
+//     8-bit libx264 yuv420p otherwise.
+func videoEncodeArgs(c ColorProps, crf, preset, outputPath string) []string {
+	if strings.EqualFold(filepath.Ext(outputPath), ".webm") {
+		if c.HDR() {
+			return []string{
+				"-c:v", "libvpx-vp9", "-profile:v", "2",
+				"-b:v", "0", "-crf", vp9CRF(crf), "-row-mt", "1",
+			}
+		}
+		return []string{
+			"-c:v", "libvpx-vp9",
+			"-b:v", "0", "-crf", vp9CRF(crf), "-row-mt", "1",
+			"-pix_fmt", "yuv420p",
+		}
+	}
+	if c.HDR() {
+		args := x265HDRArgs(c, crf, preset)
+		return append(args, hvc1TagArgs(outputPath)...)
+	}
+	return []string{
+		"-c:v", "libx264",
+		"-crf", crf,
+		"-preset", preset,
+		"-pix_fmt", "yuv420p",
+	}
+}
+
+// vp9CRF maps an x264-scale CRF (the value the compress wizard and the
+// fixed tails use) onto VP9's wider CRF range, anchored on the batch
+// webm presets (18->24, 23->31, 28->38) and clamped to libvpx's 0-63.
+func vp9CRF(crf string) string {
+	n, err := strconv.Atoi(crf)
+	if err != nil {
+		return "31"
+	}
+	v := 0
+	switch {
+	case n <= 0:
+		v = 0
+	case n < 18:
+		v = 24 - (18 - n)
+	case n <= 23:
+		v = 24 + (n-18)*7/5
+	case n <= 28:
+		v = 31 + (n-23)*7/5
+	default:
+		v = 38 + (n-28)*2
+	}
+	if v < 0 {
+		v = 0
+	}
+	if v > 63 {
+		v = 63
+	}
+	return strconv.Itoa(v)
 }
 
 // hvc1TagArgs returns the arguments that mark HEVC as hvc1 for Apple

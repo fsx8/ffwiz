@@ -17,9 +17,12 @@ func BuildTrimCmd(inputPath, start, end, outputPath string) Cmd {
 	// (e.g. Ubuntu 22.04 ships 4.x), so seek on the output side instead.
 	// -map 0 keeps every input stream: with plain -c copy ffmpeg's
 	// automatic selection would retain only the "best" stream of each
-	// type, silently dropping the rest of a multi-track file.
+	// type, silently dropping the rest of a multi-track file. Data
+	// streams are the exception: -dn drops them deliberately, because
+	// -map 0 would otherwise feed timecode/vendor tracks most
+	// containers reject straight into the muxer.
 	return Cmd{
-		Args: []string{"-i", inputPath, "-map", "0", "-ss", start, "-to", end, "-c", "copy", "-y", outputPath},
+		Args: []string{"-i", inputPath, "-map", "0", "-dn", "-ss", start, "-to", end, "-c", "copy", "-y", outputPath},
 	}
 }
 

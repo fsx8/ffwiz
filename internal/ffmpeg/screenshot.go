@@ -19,9 +19,15 @@ func ScreenshotOutputName(inputPath, timestamp, format string) string {
 // BuildScreenshotCmd grabs a single frame at the given timestamp:
 // -ss <timestamp> -i <input> -frames:v 1 -y <output>. The seek is an input
 // option on purpose: a single-frame grab always re-encodes, so fast input
-// seeking is safe and works on every ffmpeg version.
+// seeking is safe and works on every ffmpeg version. JPEG outputs get an
+// explicit high-quality qscale (the MJPEG default is visibly lossy for a
+// still grab); PNG is lossless and takes no quality option.
 func BuildScreenshotCmd(inputPath, timestamp, outputPath string) Cmd {
-	return Cmd{
-		Args: []string{"-ss", timestamp, "-i", inputPath, "-frames:v", "1", "-y", outputPath},
+	args := []string{"-ss", timestamp, "-i", inputPath, "-frames:v", "1"}
+	switch strings.ToLower(filepath.Ext(outputPath)) {
+	case ".jpg", ".jpeg":
+		args = append(args, "-q:v", "2")
 	}
+	args = append(args, "-y", outputPath)
+	return Cmd{Args: args}
 }

@@ -20,6 +20,7 @@ type metadataProbeMsg struct {
 	tags  map[string]string
 	count int
 	err   error
+	seq   int // probe sequence this result belongs to (0 = synthetic)
 }
 
 type metadataWizard struct {
@@ -43,6 +44,7 @@ type metadataWizard struct {
 	spin        spinner.Model
 
 	probeCancel context.CancelFunc // cancels the in-flight probe on ctrl+c
+	probeSeq    int                // increments per probe; stale results are dropped
 
 	err   string
 	style lipgloss.Style
@@ -98,6 +100,10 @@ func (m *metadataWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if typing {
 				break
 			}
+			if m.probeCancel != nil {
+				m.probeCancel()
+				m.probeCancel = nil
+			}
 			return m, tea.Quit
 		case "ctrl+c":
 			if m.probeCancel != nil {
@@ -131,6 +137,10 @@ func (m *metadataWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.step = "op"
 				return m, nil
 			case "probing":
+				if m.probeCancel != nil {
+					m.probeCancel()
+					m.probeCancel = nil
+				}
 				m.probing = false
 				m.err = ""
 				m.step = "op"
@@ -213,8 +223,13 @@ func (m *metadataWizard) selectOp() (tea.Model, tea.Cmd) {
 func (m *metadataWizard) probeCmd() tea.Cmd {
 	prober := m.cfg.Prober
 	path := m.filePath
+	if m.probeCancel != nil {
+		m.probeCancel() // never leave a superseded probe running
+	}
+	m.probeSeq++
+	seq := m.probeSeq
 	if prober == nil {
-		return func() tea.Msg { return metadataProbeMsg{err: errors.New("no prober available")} }
+		return func() tea.Msg { return metadataProbeMsg{err: errors.New("no prober available"), seq: seq} }
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	m.probeCancel = cancel
@@ -222,7 +237,7 @@ func (m *metadataWizard) probeCmd() tea.Cmd {
 		defer cancel()
 		res, err := prober.Probe(ctx, path)
 		if err != nil {
-			return metadataProbeMsg{err: err}
+			return metadataProbeMsg{err: err, seq: seq}
 		}
 		var tags map[string]string
 		if res.Format.Tags != nil {
@@ -230,13 +245,16 @@ func (m *metadataWizard) probeCmd() tea.Cmd {
 		} else {
 			tags = map[string]string{}
 		}
-		return metadataProbeMsg{tags: tags, count: len(res.Streams)}
+		return metadataProbeMsg{tags: tags, count: len(res.Streams), seq: seq}
 	}
 }
 
 func (m *metadataWizard) applyProbe(msg metadataProbeMsg) (tea.Model, tea.Cmd) {
 	if m.step != "probing" || !m.probing {
 		return m, nil
+	}
+	if msg.seq != 0 && msg.seq != m.probeSeq {
+		return m, nil // stale: a newer probe superseded this result
 	}
 	m.probing = false
 	if msg.err != nil {
@@ -245,10 +263,22 @@ func (m *metadataWizard) applyProbe(msg metadataProbeMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if m.op == "edit" {
-		m.orig = msg.tags
-		m.title.SetValue(msg.tags["title"])
-		m.artist.SetValue(msg.tags["artist"])
-		m.comment.SetValue(msg.tags["comment"])
+		// Tag keys keep their stored case (TITLE/ARTIST from most
+		// taggers), but the fields and the clear-detection key on
+		// lowercase — normalize the lookup map once here. ffmpeg
+		// matches -metadata keys case-insensitively, so emitting the
+		// canonical lowercase key still sets/deletes the stored tag.
+		lower := make(map[string]string, len(msg.tags))
+		for k, v := range msg.tags {
+			lk := strings.ToLower(k)
+			if _, exists := lower[lk]; !exists {
+				lower[lk] = v
+			}
+		}
+		m.orig = lower
+		m.title.SetValue(sanitizeDisplay(lower["title"]))
+		m.artist.SetValue(sanitizeDisplay(lower["artist"]))
+		m.comment.SetValue(sanitizeDisplay(lower["comment"]))
 		m.focus = 0
 		m.refocusTagInput()
 		m.step = "tags"
@@ -274,6 +304,14 @@ func (m *metadataWizard) collectedTags() map[string]string {
 		v := strings.TrimSpace(in.Value())
 		switch {
 		case v != "":
+			// An untouched field was prefilled through
+			// sanitizeDisplay; if that altered the stored value
+			// (control characters, newlines), re-emitting it would
+			// silently rewrite the tag stripped — skip it instead.
+			// Clean prefills keep the historical emit-always contract.
+			if prefilled := sanitizeDisplay(m.orig[key]); v == prefilled && prefilled != m.orig[key] {
+				continue
+			}
 			tags[key] = v
 		case m.orig[key] != "":
 			tags[key] = "" // deletion

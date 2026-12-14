@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,7 +29,26 @@ type execProbeMsg struct{ total time.Duration }
 type execDoneMsg struct {
 	exitCode int
 	err      error
+	// tail carries the last stderr lines the runner saw, including any
+	// the line channel dropped while the UI was behind. The runner
+	// goroutine fills it before queueing the result, so by the time the
+	// done message is handled every stderr line has been pushed — the
+	// handler drains whatever is still buffered and merges this tail
+	// so the final (usually fatal) lines cannot be lost to the select
+	// race between lineCh and doneCh in pollExec.
+	tail []string
 }
+
+// quitWaitTimeout bounds how long quitting waits for the runner
+// goroutine. The structural guarantee (never exit while teardown may
+// still race the child) holds on every path that finishes inside the
+// deadline; the deadline only rescues the pathological case of a child
+// stuck in uninterruptible sleep (e.g. a dead NFS mount), where waiting
+// forever would trap the user in the app. A var so tests can shrink it.
+var quitWaitTimeout = 10 * time.Second
+
+// execTailLines bounds the stderr tail carried by execDoneMsg.
+const execTailLines = 50
 
 type execTickMsg struct{}
 
@@ -70,6 +90,19 @@ type execModel struct {
 	// > 0: use it verbatim; noProgressTotal: run indeterminate; zero (the
 	// default): derive it by probing every -i input as before.
 	expectedTotal time.Duration
+
+	// tailBuf is written only by the runner goroutine (in the stderr
+	// callback) and read by finishRun from that same goroutine, so it
+	// needs no synchronization.
+	tailBuf []string
+
+	// Output-file snapshot taken in Init, used to clean up a partial
+	// output when the run fails: the file is removed only if this run
+	// created or modified it, so a pre-existing file the command never
+	// opened survives a failure.
+	outPath     string
+	outExisted  bool
+	outModified time.Time
 }
 
 // noProgressTotal forces an indeterminate progress indicator for commands
@@ -109,6 +142,16 @@ func (m *execModel) Init() tea.Cmd {
 
 	cmd := ffx.AddProgressArgs(m.cmd.Args)
 	streamCmd := execx.Cmd{Name: m.cmd.Name, Args: cmd}
+	// Snapshot the output file (if the command names one via -y) before
+	// anything runs, so a failed run can clean up exactly the partial
+	// output it created — and nothing it never touched.
+	m.outPath = outputPathFromArgs(m.cmd.Args)
+	m.outExisted, m.outModified = false, time.Time{}
+	if m.outPath != "" {
+		if fi, err := os.Stat(m.outPath); err == nil {
+			m.outExisted, m.outModified = true, fi.ModTime()
+		}
+	}
 	switch {
 	case m.expectedTotal > 0:
 		m.dur = m.expectedTotal
@@ -135,10 +178,21 @@ func (m *execModel) Init() tea.Cmd {
 					}
 				},
 				func(line string) {
+					// Blank lines are never displayed (execLineMsg
+					// skips them); keeping them out of the tail keeps
+					// the done-time merge aligned.
+					if line != "" {
+						m.tailBuf = append(m.tailBuf, line)
+						if len(m.tailBuf) > execTailLines {
+							m.tailBuf = m.tailBuf[len(m.tailBuf)-execTailLines:]
+						}
+					}
 					select {
 					case m.lineCh <- line:
 					default:
-						// Drop if UI can't keep up.
+						// Drop if UI can't keep up; the tail above
+						// still carries the last lines to the done
+						// handler, and the log file has every line.
 					}
 					if m.cfg.Logger != nil {
 						m.cfg.Logger.Printf("%s", line)
@@ -155,8 +209,113 @@ func (m *execModel) Init() tea.Cmd {
 // completion. Sole owner of the exitCh close, guarded against double
 // close (Init could in principle run more than once).
 func (m *execModel) finishRun(res execDoneMsg) {
+	if res.tail == nil && len(m.tailBuf) > 0 {
+		res.tail = append([]string(nil), m.tailBuf...)
+	}
+	// Partial-output cleanup lives here, not in the done handler: on
+	// the quit paths the program exits as soon as exitCh closes and
+	// the done message is never delivered, which would otherwise
+	// strand the truncated file. Cleaning up before close(exitCh)
+	// makes every exit path (Esc, q, ctrl+c) pass through it. A zero
+	// exit code never deletes: exec.ErrWaitDelay (a grandchild held
+	// the pipes past WaitDelay) reports an error alongside exit 0 for
+	// a command whose output is in fact complete.
+	if res.err != nil && res.exitCode != 0 {
+		m.removePartialOutput()
+	}
 	m.doneCh <- res
 	m.exitOnce.Do(func() { close(m.exitCh) })
+}
+
+// outputPathFromArgs extracts the output file named by the last -y flag,
+// or "" when the command writes elsewhere (no -y).
+func outputPathFromArgs(args []string) string {
+	out := ""
+	for i, a := range args {
+		if a == "-y" && i+1 < len(args) {
+			out = args[i+1]
+		}
+	}
+	return out
+}
+
+// removePartialOutput deletes the output file when this run created or
+// modified it and the run failed, so a truncated artifact never
+// masquerades as a finished conversion. Files that pre-existed with an
+// untouched modification time are left alone (the command failed before
+// ever opening them, and -y would have destroyed them anyway once it
+// did).
+func (m *execModel) removePartialOutput() {
+	if m.outPath == "" {
+		return
+	}
+	fi, err := os.Stat(m.outPath)
+	if err != nil {
+		return
+	}
+	if m.outExisted && !fi.ModTime().After(m.outModified) {
+		return
+	}
+	_ = os.Remove(m.outPath)
+}
+
+// drainExecChannels non-blockingly empties whatever the runner already
+// queued, so lines pushed just before the done message are not stranded
+// in the channels when pollExec's select picks doneCh first.
+func (m *execModel) drainExecChannels() {
+drain:
+	for {
+		select {
+		case line := <-m.lineCh:
+			if line != "" {
+				m.lines = append(m.lines, sanitizeDisplay(line))
+			}
+		case line := <-m.progCh:
+			m.tracker.Observe(line)
+		default:
+			break drain
+		}
+	}
+}
+
+// mergeExecTail appends the tail lines that are not already at the end
+// of the displayed lines (largest overlap wins), then re-applies the
+// on-screen line cap. It recovers lines the channel dropped while the
+// buffer was full without duplicating the ones already shown.
+func mergeExecTail(lines, tail []string) []string {
+	if len(tail) == 0 {
+		return lines
+	}
+	clean := make([]string, 0, len(tail))
+	for _, l := range tail {
+		if l != "" {
+			clean = append(clean, sanitizeDisplay(l))
+		}
+	}
+	overlap := 0
+	maxOverlap := len(lines)
+	if len(clean) < maxOverlap {
+		maxOverlap = len(clean)
+	}
+outer:
+	for k := maxOverlap; k > 0; k-- {
+		for i := 0; i < k; i++ {
+			if lines[len(lines)-k+i] != clean[i] {
+				continue outer
+			}
+		}
+		overlap = k
+		break
+	}
+	if overlap == 0 && len(lines) > 0 && len(clean) > 0 && lines[len(lines)-1] == clean[len(clean)-1] {
+		// Lines were dropped mid-stream (channel full), so the tail
+		// is not a suffix-extension of what's shown — but both end at
+		// the same final line, meaning the tail adds nothing the
+		// screen doesn't already end with. Appending it would
+		// duplicate the overlap-free middle segment.
+		return lines
+	}
+	return append(lines, clean[overlap:]...)
 }
 
 func pollExec(m *execModel) tea.Cmd {
@@ -195,7 +354,13 @@ func (m *execModel) quitWhenRunnerDone() tea.Cmd {
 	}
 	exitCh := m.exitCh
 	return func() tea.Msg {
-		<-exitCh
+		select {
+		case <-exitCh:
+		case <-time.After(quitWaitTimeout):
+			// A child stuck in uninterruptible sleep (dead NFS
+			// mount) can never be reaped; quit anyway rather than
+			// trapping the user in the app forever.
+		}
 		return tea.Quit()
 	}
 }
@@ -249,7 +414,7 @@ func (m *execModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case execLineMsg:
 		if msg.line != "" {
-			m.lines = append(m.lines, msg.line)
+			m.lines = append(m.lines, sanitizeDisplay(msg.line))
 			if len(m.lines) > m.maxLines {
 				m.lines = m.lines[len(m.lines)-m.maxLines:]
 			}
@@ -277,6 +442,20 @@ func (m *execModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.running = false
 		m.done = &msg
 		m.probing = false
+		// The runner pushes every stderr line before queueing this
+		// result, but pollExec's select may deliver done before the
+		// queued lines: drain what is buffered, merge in the runner's
+		// tail (recovering anything the channel dropped), and only
+		// then render — otherwise the final, usually fatal, lines
+		// silently vanish from the one screen meant to explain the
+		// failure.
+		m.drainExecChannels()
+		m.lines = mergeExecTail(m.lines, msg.tail)
+		if len(m.lines) > m.maxLines {
+			m.lines = m.lines[len(m.lines)-m.maxLines:]
+		}
+		// Partial-output cleanup already happened in finishRun (the
+		// quit paths never deliver this message).
 		if msg.err == nil && m.dur > 0 {
 			m.tracker.Complete(m.dur)
 		}
@@ -291,7 +470,7 @@ func (m *execModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *execModel) View() string {
 	header := lipgloss.NewStyle().Bold(true).Render(m.title) + "\n" +
-		lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(m.cmd.String()) + "\n\n"
+		lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(sanitizeDisplay(m.cmd.String())) + "\n\n"
 
 	if prog := m.progressLine(); m.running && prog != "" {
 		header += prog + "\n\n"

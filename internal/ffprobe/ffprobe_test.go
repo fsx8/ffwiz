@@ -18,11 +18,13 @@ type recordingRunner struct {
 	err    error
 
 	lastCmd execx.Cmd
+	cmds    []execx.Cmd
 	runs    int
 }
 
 func (r *recordingRunner) Run(_ context.Context, cmd execx.Cmd) (string, string, error) {
 	r.lastCmd = cmd
+	r.cmds = append(r.cmds, cmd)
 	r.runs++
 	return r.stdout, r.stderr, r.err
 }
@@ -48,7 +50,7 @@ func TestProber_ProbeBuildsJSONReportArgs(t *testing.T) {
 		t.Fatalf("command name = %q, want ffprobe", got)
 	}
 	wantArgs := []string{
-		"-v", "quiet",
+		"-v", "error",
 		"-print_format", "json",
 		"-show_format",
 		"-show_streams",
@@ -62,11 +64,11 @@ func TestProber_ProbeBuildsJSONReportArgs(t *testing.T) {
 	}
 }
 
-func TestProber_KeyframesBuildsNokeyArgs(t *testing.T) {
-	runner := &recordingRunner{stdout: `{"frames": [{"pts_time": "0"}, {"pts_time": "2"}]}`}
+func TestProber_KeyframesBuildsPacketArgs(t *testing.T) {
+	runner := &recordingRunner{stdout: `{"packets": [{"pts_time": "0", "flags": "K_"}, {"pts_time": "1", "flags": "___"}, {"pts_time": "2", "flags": "K_"}]}`}
 	p := New(runner)
 
-	kf, err := p.Keyframes(context.Background(), "clip.mp4")
+	kf, err := p.Keyframes(context.Background(), "clip.mp4", 0)
 	if err != nil {
 		t.Fatalf("keyframes probe failed: %v", err)
 	}
@@ -74,10 +76,9 @@ func TestProber_KeyframesBuildsNokeyArgs(t *testing.T) {
 		t.Fatalf("command name = %q, want ffprobe", got)
 	}
 	wantArgs := []string{
-		"-v", "quiet",
-		"-skip_frame", "nokey",
+		"-v", "error",
 		"-select_streams", "v:0",
-		"-show_entries", "frame=pts_time:format=start_time",
+		"-show_entries", "packet=pts_time,flags:format=start_time",
 		"-of", "json",
 		"clip.mp4",
 	}
@@ -122,7 +123,7 @@ func TestProber_KeyframesRunnerErrorSurfacesStderr(t *testing.T) {
 	runner := &recordingRunner{err: errors.New("exit status 1"), stderr: "no such file"}
 	p := New(runner)
 
-	if _, err := p.Keyframes(context.Background(), "clip.mp4"); err == nil || !strings.Contains(err.Error(), "ffprobe keyframes failed") || !strings.Contains(err.Error(), "no such file") {
+	if _, err := p.Keyframes(context.Background(), "clip.mp4", 0); err == nil || !strings.Contains(err.Error(), "ffprobe keyframes failed") || !strings.Contains(err.Error(), "no such file") {
 		t.Fatalf("runner failure must surface as keyframes error incl. stderr, got %v", err)
 	}
 }
@@ -131,7 +132,7 @@ func TestProber_KeyframesGarbageOutputFailsToParse(t *testing.T) {
 	runner := &recordingRunner{stdout: "garbage"}
 	p := New(runner)
 
-	if _, err := p.Keyframes(context.Background(), "clip.mp4"); err == nil || !strings.Contains(err.Error(), "ffprobe keyframes parse failed") {
+	if _, err := p.Keyframes(context.Background(), "clip.mp4", 0); err == nil || !strings.Contains(err.Error(), "ffprobe keyframes parse failed") {
 		t.Fatalf("garbage output must fail with a parse error, got %v", err)
 	}
 }
@@ -140,18 +141,19 @@ func TestProber_KeyframesGarbageOutputFailsToParse(t *testing.T) {
 // entries (and unparseable or negative ones) must be skipped, not crash
 // the trim wizard's keyframe snapping.
 func TestProber_KeyframesFiltersInvalidPTSTimes(t *testing.T) {
-	runner := &recordingRunner{stdout: `{"frames": [
-		{"pts_time": "N/A"},
-		{"pts_time": ""},
-		{"pts_time": "0"},
-		{"pts_time": "junk"},
-		{"pts_time": "-1.5"},
-		{"pts_time": "2.5"},
+	runner := &recordingRunner{stdout: `{"packets": [
+		{"pts_time": "N/A", "flags": "K_"},
+		{"pts_time": "", "flags": "K_"},
+		{"pts_time": "0", "flags": "K_"},
+		{"pts_time": "junk", "flags": "K_"},
+		{"pts_time": "-1.5", "flags": "K_"},
+		{"pts_time": "2.5", "flags": "K_"},
+		{"pts_time": "9", "flags": "___"},
 		{}
 	]}`}
 	p := New(runner)
 
-	kf, err := p.Keyframes(context.Background(), "clip.mp4")
+	kf, err := p.Keyframes(context.Background(), "clip.mp4", 0)
 	if err != nil {
 		t.Fatalf("keyframes probe failed: %v", err)
 	}

@@ -26,6 +26,7 @@ func TestBuildSetMetadataCmd_SortsTagsByKey(t *testing.T) {
 	want := []string{
 		"-i", "in.mp4",
 		"-map", "0",
+		"-dn",
 		"-c", "copy",
 		"-metadata", "artist=An Artist",
 		"-metadata", "comment=A Comment",
@@ -42,6 +43,7 @@ func TestBuildSetMetadataCmd_SingleTag(t *testing.T) {
 	want := []string{
 		"-i", "in.mp4",
 		"-map", "0",
+		"-dn",
 		"-c", "copy",
 		"-metadata", "title=Only",
 		"-y", "out.mp4",
@@ -69,6 +71,7 @@ func TestBuildStripMetadataCmd_ThreeStreams(t *testing.T) {
 	want := []string{
 		"-i", "in.mkv",
 		"-map", "0",
+		"-dn",
 		"-c", "copy",
 		"-map_metadata", "-1",
 		"-map_chapters", "-1",
@@ -90,6 +93,7 @@ func TestBuildStripMetadataCmd_NoStreamsSkipsPerStreamArgs(t *testing.T) {
 	want := []string{
 		"-i", "in.mkv",
 		"-map", "0",
+		"-dn",
 		"-c", "copy",
 		"-map_metadata", "-1",
 		"-map_chapters", "-1",

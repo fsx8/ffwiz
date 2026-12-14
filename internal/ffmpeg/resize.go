@@ -11,7 +11,7 @@ import (
 func ResizeOutputName(inputPath, label string) string {
 	ext := filepath.Ext(inputPath)
 	base := strings.TrimSuffix(filepath.Base(inputPath), ext)
-	return base + "_" + label + ext
+	return base + "_" + label + reencodeExt(ext)
 }
 
 // BuildResizeCmd scales the video to width x height and re-encodes it with
@@ -32,19 +32,16 @@ func BuildResizeCmd(inputPath string, width, height int, outputPath string, layo
 	args := appendPreservedStreams([]string{"-i", inputPath}, outputPath, layout)
 	if c.HDR() {
 		args = append(args, "-vf", filter+","+c.FilterSuffix())
-		args = append(args, x265HDRArgs(c, "22", "medium")...)
-		args = append(args, hvc1TagArgs(outputPath)...)
 	} else {
 		args = append(args, "-vf", filter)
-		args = append(args,
-			"-c:v", "libx264",
-			"-crf", "23",
-			"-preset", "medium",
-			"-pix_fmt", "yuv420p",
-		)
 	}
+	crf := "23"
+	if c.HDR() {
+		crf = "22"
+	}
+	args = append(args, videoEncodeArgs(c, crf, "medium", outputPath)...)
 	if !mapped {
-		args = append(args, "-c:a", "copy")
+		args = append(args, unmappedAudioArgs(outputPath)...)
 	}
 	return Cmd{
 		Args: append(args, "-y", outputPath),

@@ -10,9 +10,9 @@ var (
 	webmAudioCodecs = map[string]bool{"vorbis": true, "libvorbis": true, "opus": true, "libopus": true}
 	mp4FamilyVideo  = map[string]bool{"copy": true, "libx264": true, "libx265": true, "libvpx-vp9": true, "libaom-av1": true}
 
-	// mp4FamilyNoAudioCopy lists audio codecs that cannot reach the MP4
-	// family as-is, so both a kept source and an equivalent explicit
-	// choice must quietly become an AAC re-encode instead of failing at
+	// mp4AudioCopyCodecs is the ALLOWLIST of audio codecs the MP4-family
+	// muxers carry as a stream copy. Anything outside it — kept or
+	// explicitly chosen — becomes an AAC re-encode instead of failing at
 	// the muxing stage (or producing a file most players cannot decode):
 	//   - opus has no standard MP4 mapping in ffmpeg <= 5,
 	//   - vorbis is muxed under a non-standard "mp4a" tag that most
@@ -20,19 +20,45 @@ var (
 	//   - flac is rejected outright by the ffmpeg <= 5.x muxer ("flac in
 	//     MP4 support is experimental"); newer builds mux it, but player
 	//     support is still poor,
-	//   - DTS/TrueHD/PCM are not supported by the muxer at all.
-	mp4FamilyNoAudioCopy = map[string]bool{
-		"opus": true, "vorbis": true, "flac": true, "dts": true, "truehd": true,
+	//   - DTS/TrueHD/most PCM flavors are not supported by the muxer.
+	// An allowlist (rather than a denylist) also covers the long tail of
+	// legacy codecs (adpcm_*, pcm_u8, amr variants, …) that a denylist
+	// would silently pass through to a muxer rejection.
+	mp4AudioCopyCodecs = map[string]bool{
+		"aac": true, "mp3": true, "mp2": true, "ac3": true, "eac3": true, "alac": true,
+	}
+
+	// movExtraAudioCopyCodecs lists codecs the QuickTime (.mov) muxer
+	// carries beyond the MP4 allowlist: PCM in its common flavors muxes
+	// into MOV fine (the MP4 muxer rejects it), so a .mov target keeps
+	// PCM sources instead of pointlessly re-encoding them to AAC. FLAC
+	// stays excluded: MODE_MOV rejects it outright (see the normalize
+	// comment below).
+	movExtraAudioCopyCodecs = map[string]bool{
 		"pcm_s16le": true, "pcm_s24le": true, "pcm_s32le": true, "pcm_f32le": true,
 	}
 
-	// mp4FamilyNoVideoCopy lists video codecs the MP4 muxer rejects — VP8
-	// has no MP4 codec tag at all (never muxable), FLV/Theora/VP6 are
-	// legacy rejects — so "keep" becomes an H.264 re-encode. VP9 is left
-	// copyable deliberately: it required -strict experimental on ffmpeg
-	// <= 5.x, but modern versions mux it fine.
-	mp4FamilyNoVideoCopy = map[string]bool{
-		"vp8": true, "flv1": true, "theora": true, "vp6": true, "vp6a": true, "vp6f": true,
+	// mp4VideoCopyCodecs is the ALLOWLIST of video codecs the MP4 muxer
+	// carries as a stream copy; anything else (VP8 has no MP4 tag at all,
+	// FLV/Theora/VP6/WMV are legacy rejects, ProRes/QTRLE have no MP4
+	// mapping) becomes an H.264 re-encode. VP9 is included deliberately:
+	// it required -strict experimental on ffmpeg <= 5.x, but modern
+	// versions mux it fine. The list was verified against the mov/mp4
+	// muxers (mpeg1/2video, dnxhd and png video all mux into MP4).
+	mp4VideoCopyCodecs = map[string]bool{
+		"h264": true, "hevc": true, "mpeg4": true, "mpeg2video": true,
+		"mpeg1video": true, "mjpeg": true, "vp9": true, "av1": true,
+		"dnxhd": true, "png": true,
+	}
+
+	// movVideoCopyCodecs extends the MP4 allowlist with the QuickTime-
+	// native codecs (.mov only): ProRes and QTRLE mux into MOV but have
+	// no MP4 mapping, so a .mov target keeps them as copies instead of
+	// re-encoding professional intermediates to 8-bit H.264.
+	movVideoCopyCodecs = map[string]bool{
+		"h264": true, "hevc": true, "mpeg4": true, "mpeg2video": true,
+		"mpeg1video": true, "mjpeg": true, "vp9": true, "av1": true,
+		"dnxhd": true, "png": true, "prores": true, "qtrle": true,
 	}
 
 	hevcNames = map[string]bool{"hevc": true, "hvc1": true, "hev1": true}
@@ -76,6 +102,8 @@ func audioFamily(codec, sourceCodec string) string {
 		return "vorbis"
 	case "libopus":
 		return "opus"
+	case "libmp3lame":
+		return "mp3"
 	}
 	return codec
 }
@@ -99,7 +127,11 @@ func NormalizeCodecForContainer(trackType TrackType, codec, sourceCodec, outputP
 		switch trackType {
 		case TrackVideo:
 			if codec == "copy" {
-				if mp4FamilyNoVideoCopy[sourceCodec] {
+				allowed := mp4VideoCopyCodecs
+				if ext == ".mov" {
+					allowed = movVideoCopyCodecs
+				}
+				if !allowed[sourceCodec] {
 					return "libx264"
 				}
 				return "copy"
@@ -109,18 +141,19 @@ func NormalizeCodecForContainer(trackType TrackType, codec, sourceCodec, outputP
 			}
 			return "libx264"
 		case TrackAudio:
-			// Kept and chosen audio are classified by the same table (see
-			// mp4FamilyNoAudioCopy), so a muxing-incompatible codec becomes
-			// an AAC re-encode no matter whether it was kept or explicitly
-			// picked. This also covers .mov: the QuickTime muxer runs as
-			// MODE_MOV while .mp4/.m4a/.m4v use MODE_MP4, and MODE_MOV
-			// rejects FLAC/Opus/TrueHD outright ("flac only supported in
-			// MP4") — those table members map to AAC for kept and chosen
-			// codecs alike.
-			if mp4FamilyNoAudioCopy[audioFamily(codec, sourceCodec)] {
-				return "aac"
+			// Kept and chosen audio are classified by the same allowlist
+			// (see mp4AudioCopyCodecs), so a muxing-incompatible codec
+			// becomes an AAC re-encode no matter whether it was kept or
+			// explicitly picked. This also covers .mov: the QuickTime
+			// muxer runs as MODE_MOV while .mp4/.m4a/.m4v use MODE_MP4,
+			// and MODE_MOV rejects FLAC/Opus/TrueHD outright ("flac only
+			// supported in MP4") — those map to AAC for kept and chosen
+			// codecs alike, while PCM (which MOV muxes natively) is kept.
+			fam := audioFamily(codec, sourceCodec)
+			if mp4AudioCopyCodecs[fam] || (ext == ".mov" && movExtraAudioCopyCodecs[fam]) {
+				return codec
 			}
-			return codec
+			return "aac"
 		case TrackSubtitle:
 			// MP4-family containers only carry text subtitles, and a bitmap
 			// source cannot be converted to text — drop it (as with webm)
@@ -173,9 +206,48 @@ func NormalizeCodecForContainer(trackType TrackType, codec, sourceCodec, outputP
 			}
 			return "libopus"
 		case TrackSubtitle:
-			// webm cannot carry subtitle streams at all.
-			return ""
+			// WebM carries WebVTT subtitle streams, so text sources
+			// convert instead of being dropped; bitmap sources cannot
+			// become text and are dropped explicitly.
+			if IsBitmapSubtitleCodec(sourceCodec) {
+				return ""
+			}
+			return "webvtt"
 		}
 	}
 	return codec
+}
+
+// reencodeAudioCodecFor maps a blanket re-encode audio choice onto the
+// output container: AAC is not muxable into WebM/Ogg, so those targets
+// get their native audio encoder instead. Other containers keep the
+// caller's choice.
+func reencodeAudioCodecFor(outputPath, def string) string {
+	switch strings.ToLower(filepath.Ext(outputPath)) {
+	case ".webm", ".opus":
+		return "libopus"
+	case ".ogv", ".ogg":
+		return "libvorbis"
+	case ".mp3":
+		return "libmp3lame"
+	case ".flac":
+		return "flac"
+	case ".wav":
+		return "pcm_s16le"
+	}
+	return def
+}
+
+// unmappedAudioArgs is the audio tail for generators that fall back to
+// ffmpeg's implicit stream selection (no probed layout): a blanket
+// stream copy where the container allows it, native re-encodes for
+// WebM/Ogg (where a copied AAC track would kill the mux).
+func unmappedAudioArgs(outputPath string) []string {
+	switch strings.ToLower(filepath.Ext(outputPath)) {
+	case ".webm":
+		return []string{"-c:a", "libopus", "-b:a", "192k"}
+	case ".ogv":
+		return []string{"-c:a", "libvorbis", "-b:a", "192k"}
+	}
+	return []string{"-c:a", "copy"}
 }

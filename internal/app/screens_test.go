@@ -62,7 +62,7 @@ func (f *fakeProber) HasAudio(ctx context.Context, path string) (bool, error) {
 	return false, nil
 }
 
-func (f *fakeProber) Keyframes(_ context.Context, path string) ([]float64, error) {
+func (f *fakeProber) Keyframes(_ context.Context, path string, _ float64) ([]float64, error) {
 	if kf, ok := f.keyframes[path]; ok {
 		return kf, nil
 	}
@@ -88,7 +88,7 @@ func (f *blockingProber) HasAudio(ctx context.Context, path string) (bool, error
 	return res.HasAudio(), nil
 }
 
-func (f *blockingProber) Keyframes(ctx context.Context, _ string) ([]float64, error) {
+func (f *blockingProber) Keyframes(ctx context.Context, _ string, _ float64) ([]float64, error) {
 	close(f.started)
 	<-ctx.Done()
 	close(f.cancelled)
@@ -117,7 +117,7 @@ func (f *blockingProbeProber) HasAudio(ctx context.Context, path string) (bool, 
 	return res.HasAudio(), nil
 }
 
-func (f *blockingProbeProber) Keyframes(context.Context, string) ([]float64, error) {
+func (f *blockingProbeProber) Keyframes(context.Context, string, float64) ([]float64, error) {
 	return nil, nil
 }
 
