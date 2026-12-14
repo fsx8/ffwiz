@@ -388,3 +388,42 @@ func TestCompressWizard_TargetSizeAudioOnlyPushesExec(t *testing.T) {
 		t.Fatalf("expectedTotal = %v, want 120s", em.expectedTotal)
 	}
 }
+
+func TestCompressWizard_HardwareEncoderToggleAndFallback(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "clip.mp4")
+	m := newCompressWizard(Config{}, in)
+
+	m.Update(keyMsg("enter")) // High (CRF 18) -> speed
+	m.Update(keyMsg("enter")) // medium -> probing
+	m.Update(hdrProbeMsg{})   // -> output
+
+	// Toggle hardware via ctrl+e and deliver detected NVENC.
+	m.Update(keyMsg("ctrl+e"))
+	if !m.useHW || !m.hwDetecting {
+		t.Fatalf("ctrl+e must start hardware detection, useHW=%v detecting=%v", m.useHW, m.hwDetecting)
+	}
+	m.Update(hwDetectMsg{hw: ffx.HWEncoderNVENC, seq: m.hwSeq, owner: m})
+	if m.hwDetecting || m.hwDetected != ffx.HWEncoderNVENC {
+		t.Fatalf("expected NVENC detected, detecting=%v hw=%q", m.hwDetecting, m.hwDetected)
+	}
+
+	_, cmd := m.Update(keyMsg("enter"))
+	em := execOfPush(t, cmd)
+	if got := flagValue(em.cmd.Args, "-c:v"); got != "h264_nvenc" {
+		t.Fatalf("expected h264_nvenc when hardware selected, got %q", got)
+	}
+
+	// Fallback case: when detection returns none, software libx264 is used and note is shown.
+	m2 := newCompressWizard(Config{}, in)
+	m2.Update(keyMsg("enter"))
+	m2.Update(keyMsg("enter"))
+	m2.Update(hdrProbeMsg{})
+	m2.Update(keyMsg("ctrl+e"))
+	m2.Update(hwDetectMsg{hw: ffx.HWEncoderNone, note: "No usable hardware encoder detected; falling back to software encoding.", seq: m2.hwSeq, owner: m2})
+	_, cmd2 := m2.Update(keyMsg("enter"))
+	em2 := execOfPush(t, cmd2)
+	if got := flagValue(em2.cmd.Args, "-c:v"); got != "libx264" {
+		t.Fatalf("expected software fallback libx264, got %q", got)
+	}
+}

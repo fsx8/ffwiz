@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"os"
@@ -18,6 +19,13 @@ import (
 	"github.com/fsx8/ffwiz/internal/execx"
 	ffx "github.com/fsx8/ffwiz/internal/ffmpeg"
 )
+
+type hwDetectMsg struct {
+	hw    ffx.HWEncoder
+	note  string
+	seq   int
+	owner *compressWizard
+}
 
 type compressWizard struct {
 	cfg      Config
@@ -37,13 +45,21 @@ type compressWizard struct {
 	// from the output step can restore it (presets go back to "speed").
 	fromCustom bool
 	// targetMode switches from CRF mode to 2-pass target-size ABR mode.
-	targetMode bool
-	targetMB   float64
-	plan       ffx.TargetSizePlan
-	hdr        hdrWarner
-	spin       spinner.Model
-	err        string
-	style      lipgloss.Style
+	targetMode  bool
+	targetMB    float64
+	plan        ffx.TargetSizePlan
+	useHW       bool
+	hwDetected  ffx.HWEncoder
+	hwProbed    bool
+	hwDetecting bool
+	hwNote      string
+	hwSeq       int
+	hwCancel    context.CancelFunc
+	outFocus    int // 0=output path, 1=encoder toggle (CRF mode only)
+	hdr         hdrWarner
+	spin        spinner.Model
+	err         string
+	style       lipgloss.Style
 }
 
 var compressQualities = []list.Item{
@@ -121,18 +137,34 @@ func (m *compressWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.qualityList.SetSize(dim(msg.Width, 4), dim(msg.Height, 6))
 		m.speedList.SetSize(dim(msg.Width, 4), dim(msg.Height, 6))
 	case spinner.TickMsg:
-		if m.step == "probing" {
+		if m.step == "probing" || m.hwDetecting {
 			var cmd tea.Cmd
 			m.spin, cmd = m.spin.Update(msg)
 			return m, cmd
 		}
+	case hwDetectMsg:
+		if msg.owner != nil && msg.owner != m {
+			return m, nil
+		}
+		if msg.seq != 0 && msg.seq != m.hwSeq {
+			return m, nil
+		}
+		m.hwDetecting = false
+		m.hwProbed = true
+		m.hwDetected = msg.hw
+		m.hwNote = msg.note
+		return m, nil
 	case hdrProbeMsg:
 		if m.step == "probing" && m.hdr.accept(msg) {
 			m.hdr.apply(msg)
+			// Source HDR property may have changed; re-probe HW on next toggle.
+			m.hwProbed = false
+			m.hwDetected = ffx.HWEncoderNone
+			m.hwNote = ""
 			return m.beginOutput()
 		}
 	case tea.KeyMsg:
-		typing := (m.step == "output" && textInputFocused(m.out)) ||
+		typing := (m.step == "output" && m.outFocus == 0 && textInputFocused(m.out)) ||
 			(m.step == "custom" && textInputFocused(m.crf)) ||
 			(m.step == "target" && textInputFocused(m.target))
 		switch msg.String() {
@@ -141,13 +173,38 @@ func (m *compressWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				break
 			}
 			m.hdr.cancelProbe()
+			m.cancelHWDetect()
 			return m, tea.Quit
 		case "ctrl+c":
 			m.hdr.cancelProbe()
+			m.cancelHWDetect()
 			return m, tea.Quit
+		case "ctrl+e":
+			if m.step == "output" && !m.targetMode {
+				return m.toggleHWEncoder()
+			}
+		case "tab", "shift+tab", "up", "down":
+			if m.step == "output" && !m.targetMode {
+				if m.outFocus == 0 {
+					m.outFocus = 1
+					m.out.Blur()
+				} else {
+					m.outFocus = 0
+					m.out.Focus()
+					return m, textinput.Blink
+				}
+				return m, nil
+			}
+		case " ", "left", "right":
+			if m.step == "output" && !m.targetMode && m.outFocus == 1 {
+				return m.toggleHWEncoder()
+			}
 		case "esc":
 			switch m.step {
 			case "output":
+				m.cancelHWDetect()
+				m.hwDetecting = false
+				m.outFocus = 0
 				m.guard.armedFor = ""
 				m.err = ""
 				m.out.Blur()
@@ -219,7 +276,9 @@ func (m *compressWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case "target":
 		m.target, cmd = m.target.Update(msg)
 	case "output":
-		m.out, cmd = m.out.Update(msg)
+		if m.outFocus == 0 {
+			m.out, cmd = m.out.Update(msg)
+		}
 	case "speed":
 		m.speedList, cmd = m.speedList.Update(msg)
 	default:
@@ -300,7 +359,9 @@ func (m *compressWizard) selectSpeed() (tea.Model, tea.Cmd) {
 }
 
 func (m *compressWizard) beginOutput() (tea.Model, tea.Cmd) {
+	m.outFocus = 0
 	if m.targetMode {
+		m.useHW = false
 		if !m.hdr.hasVideo && !m.hdr.hasAudio {
 			m.err = "no video or audio stream found in this file"
 			m.step = "target"
@@ -331,7 +392,43 @@ func (m *compressWizard) beginOutput() (tea.Model, tea.Cmd) {
 	return m, textinput.Blink
 }
 
+func (m *compressWizard) cancelHWDetect() {
+	if m.hwCancel != nil {
+		m.hwCancel()
+		m.hwCancel = nil
+	}
+}
+
+func (m *compressWizard) toggleHWEncoder() (tea.Model, tea.Cmd) {
+	if m.useHW {
+		m.useHW = false
+		m.hwDetecting = false
+		m.cancelHWDetect()
+		return m, nil
+	}
+	m.useHW = true
+	if m.hwProbed {
+		return m, nil
+	}
+	m.cancelHWDetect()
+	m.hwDetecting = true
+	m.hwSeq++
+	seq := m.hwSeq
+	hdr := m.hdr.props.HDR()
+	runner := m.cfg.Runner
+	ctx, cancel := context.WithCancel(context.Background())
+	m.hwCancel = cancel
+	return m, tea.Batch(m.spin.Tick, func() tea.Msg {
+		defer cancel()
+		hw, note := DetectHWEncoder(ctx, runner, hdr)
+		return hwDetectMsg{hw: hw, note: note, seq: seq, owner: m}
+	})
+}
+
 func (m *compressWizard) run() (tea.Model, tea.Cmd) {
+	if m.hwDetecting {
+		return m, nil
+	}
 	outName := strings.TrimSpace(m.out.Value())
 	if outName == "" {
 		m.err = "output file is required"
@@ -362,7 +459,11 @@ func (m *compressWizard) run() (tea.Model, tea.Cmd) {
 		cleanup := func() { _ = os.RemoveAll(tmpDir) }
 		return m, push(newSeqExecScreen(m.cfg, steps, expected, cleanup))
 	}
-	cmd := ffx.BuildCompressCmd(m.filePath, m.crfV, m.preset, outPath, m.hdr.layout, m.hdr.props)
+	hw := ffx.HWEncoderNone
+	if m.useHW && m.hwDetected != ffx.HWEncoderNone {
+		hw = m.hwDetected
+	}
+	cmd := ffx.BuildCompressCmdWithEncoder(m.filePath, m.crfV, m.preset, outPath, m.hdr.layout, hw, m.hdr.props)
 	return m, push(newExecScreen(m.cfg, "Compressing video…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 }
 
@@ -384,6 +485,7 @@ func (m *compressWizard) View() string {
 	case "output":
 		warnLine := renderWarnLine(m.guard)
 		infoLine := ""
+		encLine := ""
 		if m.targetMode {
 			mb := strconv.FormatFloat(m.targetMB, 'f', -1, 64)
 			if m.hdr.hasVideo {
@@ -400,12 +502,36 @@ func (m *compressWizard) View() string {
 				infoLine += "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
 					"Note: clip is very short; bitrate capped at upper safety limit.")
 			}
+		} else {
+			label := "Software (CPU)"
+			if m.useHW {
+				switch {
+				case m.hwDetecting:
+					label = m.spin.View() + " Hardware (detecting…)"
+				case m.hwDetected != ffx.HWEncoderNone:
+					label = fmt.Sprintf("Hardware (%s)", m.hwDetected.CodecName(m.hdr.props.HDR()))
+				default:
+					label = "Software (hardware unavailable)"
+				}
+			}
+			prefix := "  Encoder: [ " + label + " ]"
+			if m.outFocus == 1 {
+				prefix = lipgloss.NewStyle().Bold(true).Render("> Encoder: [ " + label + " ]")
+			}
+			encLine = "\n\n" + prefix
+			if m.useHW && !m.hwDetecting && m.hwNote != "" {
+				encLine += "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(m.hwNote)
+			}
 		}
 		noteLine := ""
 		if m.hdr.note != "" {
 			noteLine = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(m.hdr.note)
 		}
-		return m.style.Render("Output file:\n\n" + m.out.View() + infoLine + errLine + warnLine + noteLine + "\n\nEnter to run • Esc to go back • q to quit")
+		help := "Enter to run • Esc to go back • q to quit"
+		if !m.targetMode {
+			help = "Enter to run • Tab/Ctrl+E encoder • Esc to go back • q to quit"
+		}
+		return m.style.Render("Output file:\n\n" + m.out.View() + encLine + infoLine + errLine + warnLine + noteLine + "\n\n" + help)
 	case "probing":
 		return m.style.Render(m.spin.View() + " Checking source media…\n\n" +
 			lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("Esc to go back"))
