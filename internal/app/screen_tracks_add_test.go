@@ -346,6 +346,57 @@ func TestTracksWizard_AddMetaSetsLanguageTitleDefaultAndCharenc(t *testing.T) {
 	}
 }
 
+func TestTracksWizard_UTF16BOMSkipsCharencAndMultiStreamPromptsSeparately(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "movie.mkv")
+
+	// UTF-16LE with BOM (0xFF 0xFE) fails utf8.Valid but must stay on ffmpeg's auto decoder.
+	utf16Srt := filepath.Join(dir, "u16.srt")
+	if err := os.WriteFile(utf16Srt, []byte{0xFF, 0xFE, '1', 0x00, '\n', 0x00}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if fileLooksNonUTF8(utf16Srt) {
+		t.Fatal("BOM-marked UTF-16LE srt must not trigger -sub_charenc CP1252")
+	}
+
+	// Multi-stream .mka with two distinct audio tracks must preserve each track's own metadata.
+	mka := filepath.Join(dir, "dual.mka")
+	writeFile(t, dir, "dual.mka")
+	cfg := Config{Prober: &fakeProber{results: map[string]*ffprobe.ProbeResult{
+		mka: {Streams: []ffprobe.Stream{
+			{Index: 0, CodecType: "audio", CodecName: "aac", Tags: map[string]string{"language": "eng", "title": "Main"}},
+			{Index: 1, CodecType: "audio", CodecName: "aac", Tags: map[string]string{"language": "jpn", "title": "Commentary"}},
+		}},
+	}}}
+	m := newTracksWizard(cfg, filepath.Join(dir, "movie.mkv"))
+	m.loading = false
+	m.tracks = []trackView{{Track: ffx.Track{Index: 0, Type: ffx.TrackVideo, Codec: "h264"}}}
+	m.actions[0] = ffx.TrackActionInfo{Action: ffx.ActionKeep}
+
+	m.Update(keyMsg("a"))
+	m.Update(keyMsg("down")) // dual.mka
+	_, cmd := m.Update(keyMsg("enter"))
+	m.Update(probeMsgOf(t, cmd))
+
+	if m.step != "add_meta" || m.addLang.Value() != "eng" || m.addTitle.Value() != "Main" {
+		t.Fatalf("first stream prefill = %q/%q, want eng/Main", m.addLang.Value(), m.addTitle.Value())
+	}
+	m.Update(keyMsg("enter")) // commit stream 1 -> prompt stream 2
+	if m.step != "add_meta" || m.addLang.Value() != "jpn" || m.addTitle.Value() != "Commentary" {
+		t.Fatalf("second stream prefill = %q/%q, want jpn/Commentary", m.addLang.Value(), m.addTitle.Value())
+	}
+	m.Update(keyMsg("enter")) // commit stream 2 -> tracks
+	if m.step != "tracks" || len(m.tracks) != 3 {
+		t.Fatalf("expected 3 tracks on tracks step, got step=%q len=%d", m.step, len(m.tracks))
+	}
+	if m.tracks[1].Track.Language != "eng" || m.tracks[1].Track.Title != "Main" {
+		t.Fatalf("track 1 metadata = %+v, want eng/Main", m.tracks[1].Track)
+	}
+	if m.tracks[2].Track.Language != "jpn" || m.tracks[2].Track.Title != "Commentary" {
+		t.Fatalf("track 2 metadata = %+v, want jpn/Commentary", m.tracks[2].Track)
+	}
+}
+
 // Quitting (q or ctrl+c) while an add probe is in flight must abort the
 // ffprobe instead of orphaning it, and Esc must cancel it too.
 func TestTracksWizard_AddProbeCancelledOnQuitPaths(t *testing.T) {

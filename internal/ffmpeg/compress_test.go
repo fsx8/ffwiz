@@ -220,6 +220,11 @@ func TestComputeTargetSizePlan(t *testing.T) {
 	if _, err := ComputeTargetSizePlan(10, 0, true, 0, 0); err == nil {
 		t.Fatal("expected error for zero duration")
 	}
+
+	// Per-track fallback reserves 128k for each unknown track even when another track's rate is known.
+	if got := EstimateAudioBitrateKbps([]string{"640000", ""}); got != 768 {
+		t.Fatalf("EstimateAudioBitrateKbps([640000, \"\"]) = %d, want 768", got)
+	}
 }
 
 func TestBuildTargetSizeCmds_SDRWithLayout(t *testing.T) {
@@ -280,6 +285,12 @@ func TestBuildTargetSizeCmds_HDREscapesStatsAndTagsHvc1(t *testing.T) {
 	}
 	if got := flagValue(p2.Args, "-vf"); got != testHDRSuffix {
 		t.Fatalf("p2 -vf = %q, want %q", got, testHDRSuffix)
+	}
+
+	// Apostrophe in temporary passlog path must also be escaped for x265-params.
+	ap1, _ := BuildTargetSizeCmds("in.mkv", 2000, "medium", "/tmp/Bob's/pass", "out.mkv", StreamLayout{}, testHDRProps)
+	if got, want := flagValue(ap1.Args, "-x265-params"), `pass=1:stats=/tmp/Bob\'s/pass.log:`+testHDRParams; got != want {
+		t.Fatalf("apostrophe -x265-params = %q, want %q", got, want)
 	}
 }
 

@@ -452,12 +452,22 @@ func (m *compressWizard) run() (tea.Model, tea.Cmd) {
 		}
 		passPrefix := filepath.Join(tmpDir, "pass")
 		p1, p2 := ffx.BuildTargetSizeCmds(m.filePath, m.plan.VideoBitrateKbps, m.preset, passPrefix, outPath, m.hdr.layout, m.hdr.props)
+		// Build a self-contained shell snippet for clipboard export so copied
+		// commands create and clean up their own passlog dir instead of
+		// referencing tmpDir after cleanup deletes it.
+		const passPlaceholder = "__FFWIZ_PASSDIR__"
+		cp1, cp2 := ffx.BuildTargetSizeCmds(m.filePath, m.plan.VideoBitrateKbps, m.preset, passPlaceholder+"/pass", outPath, m.hdr.layout, m.hdr.props)
+		copyScript := execx.FormatTwoPassScript(
+			execx.Cmd{Name: "ffmpeg", Args: cp1.Args},
+			execx.Cmd{Name: "ffmpeg", Args: cp2.Args},
+			passPlaceholder,
+		)
 		steps := []seqExecStep{
 			{title: "Compressing video (pass 1/2)…", cmd: execx.Cmd{Name: "ffmpeg", Args: p1.Args}},
 			{title: "Compressing video (pass 2/2)…", cmd: execx.Cmd{Name: "ffmpeg", Args: p2.Args}},
 		}
 		cleanup := func() { _ = os.RemoveAll(tmpDir) }
-		return m, push(newSeqExecScreen(m.cfg, steps, expected, cleanup))
+		return m, push(newSeqExecScreen(m.cfg, steps, expected, cleanup, copyScript))
 	}
 	hw := ffx.HWEncoderNone
 	if m.useHW && m.hwDetected != ffx.HWEncoderNone {

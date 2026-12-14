@@ -74,6 +74,18 @@ func BuildInteractiveConvertCmd(inputPath, outputPath string, tracks []Track, ac
 				codec = "copy"
 			}
 		}
+		// -sub_charenc is applied during subtitle decoding, so stream copy
+		// would bypass it and copy raw non-UTF-8 bytes verbatim. Force a
+		// compatible text subtitle encoder so ffmpeg actually transcodes
+		// the character set to UTF-8.
+		if kept[i].track.Type == TrackSubtitle && kept[i].track.SubCharenc != "" && codec == "copy" {
+			switch strings.ToLower(kept[i].track.Codec) {
+			case "ass", "ssa":
+				codec = "ass"
+			default:
+				codec = "srt"
+			}
+		}
 		kept[i].final = NormalizeCodecForContainer(kept[i].track.Type, codec, kept[i].track.Codec, outputPath)
 		if kept[i].final == "" {
 			kept[i].dropped = true
@@ -148,8 +160,18 @@ func BuildInteractiveConvertCmd(inputPath, outputPath string, tracks []Track, ac
 			(ot.final == "libx265" || (ot.final == "copy" && hevcNames[ot.track.Codec]))
 		args = appendVideoArgs(args, i, ot, tagHVC1)
 	}
+	// When any track of a type is explicitly marked default, clear inherited
+	// default dispositions on that type first so the new track becomes the
+	// sole default across ffmpeg 4.4–8.x (ffmpeg 4.4's matroskaenc only keeps
+	// the first stream carrying AV_DISPOSITION_DEFAULT).
+	if anyDefaultTrack(audios) {
+		args = append(args, "-disposition:a", "0")
+	}
 	for i, ot := range audios {
 		args = appendAudioArgs(args, i, ot)
+	}
+	if anyDefaultTrack(subs) {
+		args = append(args, "-disposition:s", "0")
 	}
 	for i, ot := range subs {
 		args = appendSubtitleArgs(args, i, ot)
@@ -167,6 +189,15 @@ func filterDropped(kept []outTrack) []outTrack {
 		}
 	}
 	return out
+}
+
+func anyDefaultTrack(tracks []outTrack) bool {
+	for _, ot := range tracks {
+		if ot.track.Default {
+			return true
+		}
+	}
+	return false
 }
 
 // external reports whether the track is imported from a side file rather

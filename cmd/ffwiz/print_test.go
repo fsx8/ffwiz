@@ -51,9 +51,20 @@ func TestRunPrint_CompressCRFAndTargetSize(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("target-mb code=%d stderr=%s", code, errOut.String())
 	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 2 || !strings.Contains(lines[0], "-pass 1") || !strings.Contains(lines[1], "-pass 2") {
-		t.Fatalf("expected 2-pass commands, got:\n%s", out.String())
+	script := strings.TrimSpace(out.String())
+	if !strings.Contains(script, "PASSDIR=$(mktemp -d)") || !strings.Contains(script, "-pass 1") || !strings.Contains(script, "-pass 2") || !strings.Contains(script, `"$PASSDIR"/pass`) {
+		t.Fatalf("expected self-contained 2-pass mktemp script, got:\n%s", script)
+	}
+
+	// Crop arguments must be passed in x, y, w, h order.
+	out.Reset()
+	errOut.Reset()
+	code = runPrint(context.Background(), p, []string{"crop", "--w", "320", "--h", "180", "--x", "10", "--y", "20", "clip.mp4"}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("crop code=%d stderr=%s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "crop=w=320:h=180:x=10:y=20") {
+		t.Fatalf("crop args transposed: %s", out.String())
 	}
 }
 

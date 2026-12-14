@@ -169,11 +169,13 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.pixFmt = msg.pixFmt
 		m.step = "confirm"
 		return m, nil
+	case copyResultMsg:
+		m.copyStatus = msg.text
+		return m, nil
 	case tea.KeyMsg:
 		if m.step == "confirm" && msg.String() == "c" {
 			cmd := ffx.BuildJoinCmd(m.inputs, m.outputPath(), m.target)
-			m.copyStatus = copyCommand(m.cfg, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}.String())
-			return m, nil
+			return m, copyCommandCmd(m.cfg, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}.String())
 		}
 		filtering := m.step == "select" && filterActive(m.list)
 		typing := m.step == "output" && textInputFocused(m.out)

@@ -33,3 +33,14 @@ func TestCmdStringQuotesArgs(t *testing.T) {
 		t.Fatalf("Cmd.String() =\n  %s\nwant:\n  %s", got, want)
 	}
 }
+
+func TestFormatTwoPassScript(t *testing.T) {
+	const ph = "__FFWIZ_PASSDIR__"
+	p1 := Cmd{Name: "ffmpeg", Args: []string{"-i", "in.mp4", "-pass", "1", "-passlogfile", ph + "/pass", "-f", "null", "-"}}
+	p2 := Cmd{Name: "ffmpeg", Args: []string{"-i", "in.mp4", "-pass", "2", "-passlogfile", ph + "/pass", "-y", "out.mp4"}}
+	got := FormatTwoPassScript(p1, p2, ph)
+	want := `PASSDIR=$(mktemp -d) && (trap 'rm -rf "$PASSDIR"' EXIT; ffmpeg -i in.mp4 -pass 1 -passlogfile "$PASSDIR"/pass -f null - && ffmpeg -i in.mp4 -pass 2 -passlogfile "$PASSDIR"/pass -y out.mp4)`
+	if got != want {
+		t.Fatalf("FormatTwoPassScript:\ngot  %s\nwant %s", got, want)
+	}
+}

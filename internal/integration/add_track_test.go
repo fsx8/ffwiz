@@ -3,11 +3,14 @@
 package integration
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/fsx8/ffwiz/internal/execx"
 	ffx "github.com/fsx8/ffwiz/internal/ffmpeg"
 	ffprobe "github.com/fsx8/ffwiz/internal/ffprobe"
 )
@@ -165,6 +168,9 @@ func TestRemuxAddExternalSubtitleAndAudioWithMetadataAndDefault(t *testing.T) {
 	if audios[1].Tags["language"] != "jpn" || audios[1].Tags["title"] != "Commentary" {
 		t.Fatalf("imported audio tags = %#v, want jpn / Commentary", audios[1].Tags)
 	}
+	if def, _ := audios[0].Disposition["default"].(float64); def != 0 {
+		t.Fatalf("original audio default disposition = %v, want 0 (cleared when imported track is default)", audios[0].Disposition["default"])
+	}
 	if def, _ := audios[1].Disposition["default"].(float64); def != 1 {
 		t.Fatalf("imported audio default disposition = %v, want 1", audios[1].Disposition["default"])
 	}
@@ -178,5 +184,19 @@ func TestRemuxAddExternalSubtitleAndAudioWithMetadataAndDefault(t *testing.T) {
 	}
 	if def, _ := subs[0].Disposition["default"].(float64); def != 1 {
 		t.Fatalf("imported subtitle default disposition = %v, want 1", subs[0].Disposition["default"])
+	}
+
+	// Verify -sub_charenc CP1252 actually transcoded the subtitle text to UTF-8.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	subText, stderr, err := execx.New().Run(ctx, execx.Cmd{
+		Name: "ffmpeg",
+		Args: []string{"-v", "error", "-i", out, "-map", "0:s:0", "-f", "srt", "-"},
+	})
+	if err != nil {
+		t.Fatalf("extracting transcoded subtitle failed: %v\n%s", err, stderr)
+	}
+	if !strings.Contains(subText, "Café au lait") {
+		t.Fatalf("expected UTF-8 'Café au lait' in transcoded subtitle, got %q", subText)
 	}
 }

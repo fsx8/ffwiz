@@ -109,11 +109,27 @@ func TargetSizeAudioOutputName(inputPath string, targetMB float64) string {
 	return base + "_" + mb + "mb" + ext
 }
 
-// escapeX265ParamValue escapes characters that -x265-params treats as
-// delimiters (: and \), so a pass-log path containing Windows drive letters
-// (C:\...) or colons survives x265 option parsing on ffmpeg 4.4–8.x.
+// EstimateAudioBitrateKbps sums the probed bitrates (in kb/s) of every audio
+// track, applying the default per-track fallback (128 kb/s) individually to
+// any track whose bitrate is missing, unparseable, or non-positive.
+func EstimateAudioBitrateKbps(trackBitrates []string) int {
+	total := 0
+	for _, raw := range trackBitrates {
+		if br, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && br > 0 {
+			total += int(br / 1000)
+		} else {
+			total += defaultAudioBitrateKbps
+		}
+	}
+	return total
+}
+
+// escapeX265ParamValue escapes characters that -x265-params / av_dict_parse_string
+// treats as delimiters or quoting syntax (\, :, and '), so pass-log paths
+// containing Windows drive letters (C:\...), colons, or apostrophes survive
+// x265 option parsing on ffmpeg 4.4–8.x.
 func escapeX265ParamValue(v string) string {
-	r := strings.NewReplacer(`\`, `\\`, `:`, `\:`)
+	r := strings.NewReplacer(`\`, `\\`, `:`, `\:`, `'`, `\'`)
 	return r.Replace(v)
 }
 

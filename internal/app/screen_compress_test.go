@@ -2,6 +2,7 @@ package app
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -346,6 +347,9 @@ func TestCompressWizard_TargetSizeVideoPushesSeqExec(t *testing.T) {
 	}
 	if pushed.expectedTotal != 20*time.Second {
 		t.Fatalf("expectedTotal = %v, want 20s", pushed.expectedTotal)
+	}
+	if copyScript := pushed.allCommandsText(); !strings.Contains(copyScript, "PASSDIR=$(mktemp -d)") || !strings.Contains(copyScript, `"$PASSDIR"/pass`) {
+		t.Fatalf("copied 2-pass script must be self-contained with mktemp -d, got: %s", copyScript)
 	}
 	// Clean up the temp passlog dir created during run().
 	if pushed.cleanup != nil {

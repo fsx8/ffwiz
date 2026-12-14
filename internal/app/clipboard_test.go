@@ -6,6 +6,7 @@ import (
 	"log"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fsx8/ffwiz/internal/execx"
 )
@@ -40,9 +41,13 @@ func TestCopyCommand_ClipboardSuccessAndFallback(t *testing.T) {
 	}
 }
 
-func TestExecScreen_CopyKeyCopiesCommand(t *testing.T) {
+func TestExecScreen_CopyKeyCopiesCommandAsync(t *testing.T) {
 	orig := clipboardWrite
-	t.Cleanup(func() { clipboardWrite = orig })
+	origTimeout := clipboardTimeout
+	t.Cleanup(func() {
+		clipboardWrite = orig
+		clipboardTimeout = origTimeout
+	})
 
 	var captured string
 	clipboardWrite = func(text string) error {
@@ -51,11 +56,31 @@ func TestExecScreen_CopyKeyCopiesCommand(t *testing.T) {
 	}
 	cmd := execx.Cmd{Name: "ffmpeg", Args: []string{"-i", "my file.mp4", "-c", "copy", "-y", "out.mp4"}}
 	m := newExecScreen(Config{}, "Copying…", cmd)
-	m.Update(keyMsg("y"))
+	_, copyCmd := m.Update(keyMsg("y"))
+	if copyCmd == nil {
+		t.Fatal("y key must return an async tea.Cmd instead of blocking Update")
+	}
+	for _, msg := range msgsOf(copyCmd) {
+		m.Update(msg)
+	}
 	if captured != "ffmpeg -i 'my file.mp4' -c copy -y out.mp4" {
 		t.Fatalf("copied command = %q", captured)
 	}
 	if !strings.Contains(m.View(), "Copied command") {
 		t.Fatalf("exec view must show copy confirmation:\n%s", m.View())
+	}
+
+	// Stalled clipboard backend falls back cleanly after clipboardTimeout.
+	var logBuf bytes.Buffer
+	clipboardTimeout = 50 * time.Millisecond
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	clipboardWrite = func(string) error {
+		<-block
+		return nil
+	}
+	msg := copyCommand(Config{Logger: log.New(&logBuf, "", 0)}, "ffmpeg -i in.mp4 -y out.mp4")
+	if !strings.Contains(msg, "ffmpeg_log.txt") {
+		t.Fatalf("stalled clipboard must fall back to log file, got %q", msg)
 	}
 }

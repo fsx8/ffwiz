@@ -63,10 +63,11 @@ type seqExecModel struct {
 	tracker   ffx.ProgressTracker
 	startedAt time.Time
 
-	running bool
-	done    *execDoneMsg
-	status  string // brief transient status note (e.g. clipboard copy feedback)
-	style   lipgloss.Style
+	running  bool
+	done     *execDoneMsg
+	status   string // brief transient status note (e.g. clipboard copy feedback)
+	copyText string // optional self-contained command override for clipboard export
+	style    lipgloss.Style
 
 	tailBuf     []string
 	outPath     string
@@ -74,7 +75,7 @@ type seqExecModel struct {
 	outModified time.Time
 }
 
-func newSeqExecScreen(cfg Config, steps []seqExecStep, expectedTotal time.Duration, cleanup func()) *seqExecModel {
+func newSeqExecScreen(cfg Config, steps []seqExecStep, expectedTotal time.Duration, cleanup func(), copyText ...string) *seqExecModel {
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
 	ctx, cancel := context.WithCancel(context.Background())
@@ -84,11 +85,16 @@ func newSeqExecScreen(cfg Config, steps []seqExecStep, expectedTotal time.Durati
 		title = steps[0].title
 		cmd = steps[0].cmd
 	}
+	ct := ""
+	if len(copyText) > 0 {
+		ct = copyText[0]
+	}
 	return &seqExecModel{
 		cfg:           cfg,
 		steps:         steps,
 		expectedTotal: expectedTotal,
 		cleanup:       cleanup,
+		copyText:      ct,
 		ctx:           ctx,
 		cancel:        cancel,
 		spin:          sp,
@@ -291,9 +297,11 @@ func (m *seqExecModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, pop()
 			}
 		case "y", "c":
-			m.status = copyCommand(m.cfg, m.allCommandsText())
-			return m, nil
+			return m, copyCommandCmd(m.cfg, m.allCommandsText())
 		}
+	case copyResultMsg:
+		m.status = msg.text
+		return m, nil
 	case spinner.TickMsg:
 		if m.running {
 			var cmd tea.Cmd
@@ -426,8 +434,13 @@ func (m *seqExecModel) renderLog() string {
 	return out
 }
 
-// allCommandsText returns the shell-ready commands for all steps separated by " && ".
+// allCommandsText returns the shell-ready copyable command text. When a
+// self-contained copyText override is provided (e.g. two-pass target-size
+// with mktemp -d setup/cleanup), it is preferred over the deleted temp path.
 func (m *seqExecModel) allCommandsText() string {
+	if m.copyText != "" {
+		return m.copyText
+	}
 	if len(m.steps) == 0 {
 		return ""
 	}

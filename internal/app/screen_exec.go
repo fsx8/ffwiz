@@ -427,9 +427,11 @@ func (m *execModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, pop()
 			}
 		case "y", "c":
-			m.copyStatus = copyCommand(m.cfg, m.cmd.String())
-			return m, nil
+			return m, copyCommandCmd(m.cfg, m.cmd.String())
 		}
+	case copyResultMsg:
+		m.copyStatus = msg.text
+		return m, nil
 	case spinner.TickMsg:
 		if m.running {
 			var cmd tea.Cmd

@@ -312,12 +312,25 @@ func BuildMuteCmd(inputPath, outputPath string) Cmd {
 	return Cmd{Args: args}
 }
 
+// containerSupportsSubtitles reports whether the output container can mux
+// subtitle streams without failing (plain audio-only containers like .mp3,
+// .flac, .wav, .m4a, .ogg, .opus cannot).
+func containerSupportsSubtitles(ext string) bool {
+	switch strings.ToLower(ext) {
+	case ".mkv", ".mka", ".mp4", ".mov", ".m4v", ".webm", ".ts", ".m2ts":
+		return true
+	}
+	return false
+}
+
 // BuildLoudnormCmd applies single-pass dynamic EBU R128 loudness normalization
 // (ffmpeg's loudnorm filter) to every audio track while stream-copying video,
-// subtitles, and (for .mkv) attachments. Single-pass loudnorm runs in dynamic
-// mode (approximate compared to two-pass measured linear mode, which requires
-// an extra full-file analysis pass). When hasVideo is false, the video and
-// subtitle maps are omitted so audio-only files work cleanly.
+// subtitles (when the output container supports them), and Matroska
+// attachments (.mkv/.mka). Direct stream mapping (-map 0:a? with -af) is used
+// rather than -filter_complex so ffmpeg preserves each audio track's language,
+// title, and default disposition automatically. Single-pass loudnorm runs in
+// dynamic mode (approximate compared to two-pass measured linear mode, which
+// requires an extra full-file analysis pass).
 //
 // Zero values for targetI, targetTP, or targetLRA fall back to standard
 // streaming defaults (I=-16 LUFS, TP=-1.5 dBTP, LRA=11 LU). Non-finite values
@@ -337,34 +350,36 @@ func BuildLoudnormCmd(inputPath string, hasVideo bool, audioStreams int, targetI
 	if targetLRA == 0 {
 		targetLRA = 11
 	}
-	n := audioStreamCount(true, audioStreams)
+	_ = audioStreams // -map 0:a? + -af loudnorm normalizes every audio stream and preserves track tags/dispositions
 	filter := fmt.Sprintf("loudnorm=I=%s:TP=%s:LRA=%s",
 		strconv.FormatFloat(targetI, 'f', -1, 64),
 		strconv.FormatFloat(targetTP, 'f', -1, 64),
 		strconv.FormatFloat(targetLRA, 'f', -1, 64),
 	)
+	ext := strings.ToLower(filepath.Ext(outputPath))
 	audioCodec := reencodeAudioCodecFor(outputPath, "aac")
+	keepSubs := containerSupportsSubtitles(ext)
+	keepAttach := ext == ".mkv" || ext == ".mka"
 
-	args := []string{
-		"-i", inputPath,
-		"-filter_complex", audioFilterChains(filter, n),
-	}
+	args := []string{"-i", inputPath}
 	if hasVideo {
 		args = append(args, "-map", "0:V?")
 	}
-	args = appendAudioMaps(args, n)
-	if hasVideo {
+	args = append(args, "-map", "0:a?")
+	if keepSubs {
 		args = append(args, "-map", "0:s?")
-		if strings.EqualFold(filepath.Ext(outputPath), ".mkv") {
-			args = append(args, "-map", "0:t?", "-c:t", "copy")
-		}
+	}
+	if keepAttach {
+		args = append(args, "-map", "0:t?", "-c:t", "copy")
+	}
+	if hasVideo {
 		args = append(args, "-c:v", "copy")
 	}
-	args = append(args, "-c:a", audioCodec)
+	args = append(args, "-af", filter, "-c:a", audioCodec)
 	if audioCodec != "flac" && audioCodec != "pcm_s16le" {
 		args = append(args, "-b:a", "192k")
 	}
-	if hasVideo {
+	if keepSubs {
 		args = append(args, "-c:s", "copy")
 	}
 	return Cmd{Args: append(args, "-y", outputPath)}

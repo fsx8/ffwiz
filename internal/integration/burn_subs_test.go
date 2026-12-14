@@ -42,7 +42,7 @@ func TestBurnSubtitlesExternalWithApostropheAndSpecialChars(t *testing.T) {
 	if got := len(streamsOfType(outRes, "subtitle")); got != 0 {
 		t.Fatalf("burn-in must drop soft subtitle tracks, got %d", got)
 	}
-	assertDuration(t, outRes, 6, 0.5)
+	assertDuration(t, outRes, durationOf(t, inRes), 0.5)
 }
 
 func TestBurnSubtitlesEmbeddedWithApostropheAndHDR(t *testing.T) {
@@ -71,7 +71,7 @@ func TestBurnSubtitlesEmbeddedWithApostropheAndHDR(t *testing.T) {
 	if got := len(streamsOfType(outRes, "subtitle")); got != 0 {
 		t.Fatalf("burn-in must drop soft subtitle tracks, got %d", got)
 	}
-	assertDuration(t, outRes, 6, 0.5)
+	assertDuration(t, outRes, durationOf(t, inRes), 0.5)
 
 	// HDR 10-bit video + external subtitle preserves 10-bit HEVC + HDR10 signaling.
 	hdrIn := fx(t, "hdr_small.mkv")

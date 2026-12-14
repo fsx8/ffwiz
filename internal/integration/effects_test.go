@@ -293,6 +293,8 @@ func TestEffectLoudnormMultiAudioVideoAndAudioOnly(t *testing.T) {
 	}
 	if audios := streamsOfType(res, "audio"); len(audios) != 2 {
 		t.Fatalf("expected 2 normalized audio streams, got %d", len(audios))
+	} else if audios[0].Tags["language"] != "eng" || audios[1].Tags["language"] != "deu" {
+		t.Fatalf("loudnorm must preserve audio language tags, got %q / %q", audios[0].Tags["language"], audios[1].Tags["language"])
 	}
 	assertDuration(t, res, 6, 0.5)
 

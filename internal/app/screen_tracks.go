@@ -93,6 +93,7 @@ type tracksWizard struct {
 	addSeq          int    // increments per add probe; results carry it to be accepted
 	addingPath      string // file being probed, named on the spinner line
 	pendingAdd      []trackView
+	pendingAddIdx   int
 	pendingAddPath  string
 	addLang         textinput.Model
 	addTitle        textinput.Model
@@ -264,6 +265,9 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.spin, cmd = m.spin.Update(msg)
 			return m, cmd
 		}
+	case copyResultMsg:
+		m.copyStatus = msg.text
+		return m, nil
 	case tracksDoneMsg:
 		if msg.owner != nil && msg.owner != m {
 			return m, nil // stale: launched by a popped wizard instance
@@ -376,8 +380,7 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, push(newExecScreen(m.cfg, "Converting…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, m.dur))
 			case "c":
-				m.copyStatus = copyCommand(m.cfg, m.previewCommand())
-				return m, nil
+				return m, copyCommandCmd(m.cfg, m.previewCommand())
 			case "n":
 				m.guard.armedFor = ""
 				m.copyStatus = ""
@@ -672,6 +675,9 @@ func addedTracksFromProbe(res *ffprobe.ProbeResult, path string) []trackView {
 
 // fileLooksNonUTF8 samples up to 64 KiB of a subtitle file and reports whether
 // it contains invalid UTF-8 byte sequences (e.g. Windows-1252/Latin-1 .srt).
+// BOM-marked UTF-16LE / UTF-16BE files return false because ffmpeg's SRT
+// demuxer automatically decodes BOM-marked UTF-16 to UTF-8 (forcing
+// -sub_charenc CP1252 on top would double-decode and corrupt non-ASCII text).
 // Unreadable or empty files return false.
 func fileLooksNonUTF8(path string) bool {
 	f, err := os.Open(path)
@@ -683,29 +689,32 @@ func fileLooksNonUTF8(path string) bool {
 	if err != nil || len(buf) == 0 {
 		return false
 	}
+	if len(buf) >= 2 && ((buf[0] == 0xFF && buf[1] == 0xFE) || (buf[0] == 0xFE && buf[1] == 0xFF)) {
+		return false
+	}
 	return !utf8.Valid(buf)
 }
 
 func (m *tracksWizard) beginAddMeta(added []trackView, path string) (tea.Model, tea.Cmd) {
 	m.pendingAdd = added
+	m.pendingAddIdx = 0
 	m.pendingAddPath = path
-	lang := strings.TrimSpace(added[0].Language)
+	return m.loadAddMetaForCurrent()
+}
+
+func (m *tracksWizard) loadAddMetaForCurrent() (tea.Model, tea.Cmd) {
+	cur := m.pendingAdd[m.pendingAddIdx]
+	lang := strings.TrimSpace(cur.Language)
 	if lang == "" {
 		lang = "und"
 	}
 	m.addLang.SetValue(lang)
 	m.addLang.CursorEnd()
-	m.addTitle.SetValue(strings.TrimSpace(added[0].Title))
+	m.addTitle.SetValue(strings.TrimSpace(cur.Title))
 	m.addTitle.CursorEnd()
 	m.addDefault = false
-	m.addHasSub = false
-	for _, tv := range added {
-		if tv.Track.Type == ffx.TrackSubtitle {
-			m.addHasSub = true
-			break
-		}
-	}
-	m.addNeedsCharenc = m.addHasSub && strings.EqualFold(filepath.Ext(path), ".srt") && fileLooksNonUTF8(path)
+	m.addHasSub = cur.Track.Type == ffx.TrackSubtitle
+	m.addNeedsCharenc = m.addHasSub && strings.EqualFold(filepath.Ext(m.pendingAddPath), ".srt") && fileLooksNonUTF8(m.pendingAddPath)
 	if m.addNeedsCharenc {
 		m.addCharenc.SetValue("CP1252")
 		m.addCharenc.CursorEnd()
@@ -794,15 +803,20 @@ func (m *tracksWizard) commitAddMeta() (tea.Model, tea.Cmd) {
 	if m.addNeedsCharenc {
 		charenc = strings.TrimSpace(m.addCharenc.Value())
 	}
-	for i := range m.pendingAdd {
-		m.pendingAdd[i].Language = lang
-		m.pendingAdd[i].Track.Language = lang
-		m.pendingAdd[i].Title = title
-		m.pendingAdd[i].Track.Title = title
-		if m.pendingAdd[i].Track.Type == ffx.TrackSubtitle {
-			m.pendingAdd[i].Track.Default = m.addDefault
-			m.pendingAdd[i].Track.SubCharenc = charenc
+	idx := m.pendingAddIdx
+	if idx >= 0 && idx < len(m.pendingAdd) {
+		m.pendingAdd[idx].Language = lang
+		m.pendingAdd[idx].Track.Language = lang
+		m.pendingAdd[idx].Title = title
+		m.pendingAdd[idx].Track.Title = title
+		if m.pendingAdd[idx].Track.Type == ffx.TrackSubtitle {
+			m.pendingAdd[idx].Track.Default = m.addDefault
+			m.pendingAdd[idx].Track.SubCharenc = charenc
 		}
+	}
+	if m.pendingAddIdx+1 < len(m.pendingAdd) {
+		m.pendingAddIdx++
+		return m.loadAddMetaForCurrent()
 	}
 	first := len(m.tracks)
 	m.tracks = append(m.tracks, m.pendingAdd...)
@@ -811,6 +825,7 @@ func (m *tracksWizard) commitAddMeta() (tea.Model, tea.Cmd) {
 	}
 	m.cursor = first
 	m.pendingAdd = nil
+	m.pendingAddIdx = 0
 	m.pendingAddPath = ""
 	m.addLang.Blur()
 	m.addTitle.Blur()
@@ -824,8 +839,17 @@ func (m *tracksWizard) addMetaView() string {
 	bold := lipgloss.NewStyle().Bold(true)
 	muted := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
 	var sb strings.Builder
-	sb.WriteString(bold.Render("Imported Track Metadata") + "\n")
-	sb.WriteString(muted.Render("File: "+sanitizeDisplay(filepath.Base(m.pendingAddPath))) + "\n\n")
+	heading := "Imported Track Metadata"
+	if len(m.pendingAdd) > 1 {
+		heading += " (" + strconv.Itoa(m.pendingAddIdx+1) + "/" + strconv.Itoa(len(m.pendingAdd)) + ")"
+	}
+	sb.WriteString(bold.Render(heading) + "\n")
+	sb.WriteString(muted.Render("File: "+sanitizeDisplay(filepath.Base(m.pendingAddPath))) + "\n")
+	if m.pendingAddIdx >= 0 && m.pendingAddIdx < len(m.pendingAdd) {
+		cur := m.pendingAdd[m.pendingAddIdx]
+		sb.WriteString(muted.Render("Track: "+strings.ToUpper(string(cur.Track.Type))+" "+sanitizeDisplay(cur.Track.Codec)) + "\n")
+	}
+	sb.WriteString("\n")
 	sb.WriteString("Language (ISO-639-2, e.g. eng, deu, und):\n" + m.addLang.View() + "\n\n")
 	sb.WriteString("Title (optional):\n" + m.addTitle.View() + "\n")
 	if m.addHasSub {

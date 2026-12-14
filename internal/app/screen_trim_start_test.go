@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -128,5 +129,24 @@ func TestTrimWizard_AccurateModeToggleSkipsKeyframeSnapAndReencodes(t *testing.T
 	}
 	if em.expectedTotal != 3*time.Second {
 		t.Fatalf("expectedTotal = %v, want 3s", em.expectedTotal)
+	}
+
+	// Probe failure in accurate mode must return to the form instead of
+	// silently dropping HDR/stream layout into an 8-bit fallback.
+	mErr := newTrimWizard(Config{Prober: &fakeProber{err: map[string]error{in: errors.New("probe timeout")}}}, in)
+	mErr.start.SetValue("1")
+	mErr.end.SetValue("3")
+	mErr.Update(keyMsg("ctrl+t"))
+	_, pCmd := mErr.Update(keyMsg("enter"))
+	for _, msg := range msgsOf(pCmd) {
+		if p, ok := msg.(trimKeyframesMsg); ok {
+			_, rCmd := mErr.Update(p)
+			if hasMsg[pushMsg](msgsOf(rCmd)) {
+				t.Fatal("accurate trim must not launch when source probe fails")
+			}
+		}
+	}
+	if mErr.step != "form" || !strings.Contains(mErr.err, "probe timeout") {
+		t.Fatalf("expected form with probe error, got step=%q err=%q", mErr.step, mErr.err)
 	}
 }

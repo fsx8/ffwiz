@@ -102,12 +102,11 @@ func runPrint(ctx context.Context, prober ffprobe.Prober, args []string, stdout,
 				return 1
 			}
 			audios := res.StreamsOfType("audio")
-			audioKbps := 0
-			for _, a := range audios {
-				if br, err := strconv.ParseFloat(strings.TrimSpace(a.BitRate), 64); err == nil && br > 0 {
-					audioKbps += int(br / 1000)
-				}
+			bitrates := make([]string, len(audios))
+			for i, a := range audios {
+				bitrates[i] = a.BitRate
 			}
+			audioKbps := ffx.EstimateAudioBitrateKbps(bitrates)
 			plan, err := ffx.ComputeTargetSizePlan(*targetMB, dur, res.HasVideo(), audioKbps, len(audios))
 			if err != nil {
 				fmt.Fprintln(stderr, "error:", err)
@@ -124,10 +123,15 @@ func runPrint(ctx context.Context, prober ffprobe.Prober, args []string, stdout,
 			if !res.HasVideo() {
 				return emit(ffx.BuildAudioTargetSizeCmd(in, plan.AudioBitrateKbps, outPath))
 			}
-			passLog := filepath.Join("/tmp", "ffwiz-pass")
+			const passDirPlaceholder = "__FFWIZ_PASSDIR__"
+			passLog := passDirPlaceholder + "/pass"
 			p1, p2 := ffx.BuildTargetSizeCmds(in, plan.VideoBitrateKbps, *preset, passLog, outPath, layout, color)
-			fmt.Fprintln(stdout, execx.Cmd{Name: "ffmpeg", Args: p1.Args}.String())
-			fmt.Fprintln(stdout, execx.Cmd{Name: "ffmpeg", Args: p2.Args}.String())
+			script := execx.FormatTwoPassScript(
+				execx.Cmd{Name: "ffmpeg", Args: p1.Args},
+				execx.Cmd{Name: "ffmpeg", Args: p2.Args},
+				passDirPlaceholder,
+			)
+			fmt.Fprintln(stdout, script)
 			return 0
 		}
 		if *crf < 0 || *crf > 51 {
@@ -347,7 +351,7 @@ func runPrint(ctx context.Context, prober ffprobe.Prober, args []string, stdout,
 		if outPath == "" {
 			outPath = filepath.Join(filepath.Dir(in), ffx.CropOutputName(in))
 		}
-		return emit(ffx.BuildCropCmd(in, *w, *h, *x, *y, outPath, layout, color))
+		return emit(ffx.BuildCropCmd(in, *x, *y, *w, *h, outPath, layout, color))
 
 	case "speed":
 		fs := flag.NewFlagSet("speed", flag.ContinueOnError)

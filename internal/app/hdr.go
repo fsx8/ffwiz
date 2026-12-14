@@ -80,12 +80,11 @@ func (h *hdrWarner) begin(prober ffprobe.Prober, path string, noteFor func(ffpro
 		}
 		dur, _ := res.Duration()
 		audios := res.StreamsOfType("audio")
-		audioKbps := 0
-		for _, a := range audios {
-			if br, err := strconv.ParseFloat(strings.TrimSpace(a.BitRate), 64); err == nil && br > 0 {
-				audioKbps += int(br / 1000)
-			}
+		bitrates := make([]string, len(audios))
+		for i, a := range audios {
+			bitrates[i] = a.BitRate
 		}
+		audioKbps := ffx.EstimateAudioBitrateKbps(bitrates)
 		msg := hdrProbeMsg{
 			layout:           streamLayout(res),
 			dur:              dur,

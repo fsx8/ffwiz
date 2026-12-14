@@ -21,7 +21,8 @@ type trimKeyframesMsg struct {
 	dur       float64 // container duration in seconds; 0 when unknown
 	layout    ffx.StreamLayout
 	props     ffx.ColorProps
-	err       error
+	err       error       // keyframe probe error (lossless mode)
+	probeErr  error       // full stream/color probe error (required for accurate mode)
 	seq       int         // probe sequence this result belongs to (0 = synthetic)
 	owner     *trimWizard // launching wizard; cross-instance results are dropped
 }
@@ -201,7 +202,11 @@ func (m *trimWizard) probeKeyframesCmd() tea.Cmd {
 	m.probeSeq++
 	seq := m.probeSeq
 	if prober == nil {
-		return func() tea.Msg { return trimKeyframesMsg{seq: seq, owner: m} }
+		var pErr error
+		if accurate {
+			pErr = fmt.Errorf("ffprobe unavailable")
+		}
+		return func() tea.Msg { return trimKeyframesMsg{probeErr: pErr, seq: seq, owner: m} }
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.probeCancel = cancel
@@ -217,7 +222,13 @@ func (m *trimWizard) probeKeyframesCmd() tea.Cmd {
 
 		probeCtx, probeCancel := context.WithTimeout(ctx, probeTimeout)
 		defer probeCancel()
-		if res, err := prober.Probe(probeCtx, path); err == nil && res != nil {
+		res, err := prober.Probe(probeCtx, path)
+		if err != nil || res == nil {
+			if err == nil {
+				err = fmt.Errorf("empty ffprobe result")
+			}
+			msg.probeErr = err
+		} else {
 			msg.dur, _ = res.Duration()
 			msg.layout = streamLayout(res)
 			if v := res.FirstVideo(); v != nil {
@@ -244,6 +255,13 @@ func (m *trimWizard) startTrim(msg trimKeyframesMsg) (tea.Model, tea.Cmd) {
 	var title string
 	var expected time.Duration
 	if p.accurate {
+		if msg.probeErr != nil {
+			m.step = "form"
+			m.pending = trimPending{}
+			m.probeCancel = nil
+			m.err = "could not probe source streams/color format for frame-accurate trim: " + msg.probeErr.Error()
+			return m, nil
+		}
 		title = "Trimming video (frame-accurate)…"
 		cmd = ffx.BuildAccurateTrimCmd(m.filePath, ffx.FormatTimeSpec(p.startSec), ffx.FormatTimeSpec(p.endSec), p.outPath, msg.layout, msg.props)
 		expected = time.Duration((p.endSec - p.startSec) * float64(time.Second))

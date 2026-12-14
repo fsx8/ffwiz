@@ -578,7 +578,7 @@ func TestEffectsWizard_LoudnormHappyPathAndNoAudioReject(t *testing.T) {
 	if got := flagValue(em.cmd.Args, "-c:v"); got != "copy" {
 		t.Fatalf("loudnorm must copy video, got -c:v %q", got)
 	}
-	if !strings.Contains(flagValue(em.cmd.Args, "-filter_complex"), "loudnorm=I=-14:TP=-1.5:LRA=11") {
+	if !strings.Contains(flagValue(em.cmd.Args, "-af"), "loudnorm=I=-14:TP=-1.5:LRA=11") {
 		t.Fatalf("missing -14 LUFS loudnorm filter: %#v", em.cmd.Args)
 	}
 
