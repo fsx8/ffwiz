@@ -13,10 +13,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Check out code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           check-latest: true
@@ -41,10 +41,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Check out code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           check-latest: true
@@ -57,3 +57,66 @@ jobs:
 
       - name: Run unit tests
         run: go test ./...
+
+  # ffmpeg 4.4 (Ubuntu 22.04's apt ffmpeg): the oldest line the trim
+  # output-side seek and the apad whole_dur assumptions must hold on.
+  # The ubuntu-22.04 runner label is deprecated and fully unsupported
+  # after April 2027 — delete this job when GitHub removes the label.
+  test-ffmpeg44:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Show FFmpeg version
+        run: ffmpeg -version | head -1
+
+      - name: Generate test media fixtures
+        run: ./scripts/testmedia.sh
+
+      - name: Run unit tests
+        run: go test ./...
+
+      - name: Run integration tests
+        run: go test -tags=integration ./...
+
+  # ffmpeg 8.x (Ubuntu 26.04's apt ffmpeg): validates the HDR
+  # setparams path on the version line where the -color_* output flags
+  # stopped reaching the muxer (the main job's 24.04 apt ffmpeg is
+  # 6.1.x). The version step makes the exact ffmpeg visible in the log
+  # if the distro package lags a release behind.
+  test-ffmpeg8:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Show FFmpeg version
+        run: ffmpeg -version | head -1
+
+      - name: Generate test media fixtures
+        run: ./scripts/testmedia.sh
+
+      - name: Run unit tests
+        run: go test ./...
+
+      - name: Run integration tests
+        run: go test -tags=integration ./...
