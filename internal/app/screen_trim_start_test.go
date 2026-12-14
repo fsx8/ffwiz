@@ -87,3 +87,46 @@ func TestTrimWizard_FormIsLiveAfterUnsnappedLaunch(t *testing.T) {
 		t.Fatalf("form must be interactive after an unsnapped launch, got %q", m.step)
 	}
 }
+
+func TestTrimWizard_AccurateModeToggleSkipsKeyframeSnapAndReencodes(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "clip.mp4")
+	cfg := Config{Prober: &fakeProber{
+		keyframes: map[string][]float64{in: {0, 2, 4, 6}},
+		results:   map[string]*ffprobe.ProbeResult{in: videoWithAudio("20")},
+	}}
+	m := newTrimWizard(cfg, in)
+	m.start.SetValue("1.5")
+	m.end.SetValue("4.5")
+
+	// Toggle mode via ctrl+t.
+	m.Update(keyMsg("ctrl+t"))
+	if !m.accurate {
+		t.Fatal("ctrl+t must toggle accurate mode on")
+	}
+	if !strings.Contains(m.View(), "Frame-accurate (re-encode)") {
+		t.Fatalf("view must reflect frame-accurate mode:\n%s", m.View())
+	}
+
+	_, cmd := m.Update(keyMsg("enter"))
+	var probe trimKeyframesMsg
+	for _, msg := range msgsOf(cmd) {
+		if p, ok := msg.(trimKeyframesMsg); ok {
+			probe = p
+		}
+	}
+	if len(probe.keyframes) != 0 {
+		t.Fatalf("accurate mode should skip keyframe probing, got %v", probe.keyframes)
+	}
+	_, execCmd := m.Update(probe)
+	em := execOfPush(t, execCmd)
+	if got := flagValue(em.cmd.Args, "-ss"); got != "00:00:01.500" {
+		t.Fatalf("accurate trim must keep exact start 00:00:01.500, got %q", got)
+	}
+	if got := flagValue(em.cmd.Args, "-c:v"); got != "libx264" {
+		t.Fatalf("accurate trim must re-encode video, got -c:v %q", got)
+	}
+	if em.expectedTotal != 3*time.Second {
+		t.Fatalf("expectedTotal = %v, want 3s", em.expectedTotal)
+	}
+}

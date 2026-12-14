@@ -24,7 +24,7 @@ Prints the shell-escaped ffmpeg command(s) without starting the TUI or executing
 
 Supported actions:
   compress       --crf N (23) --preset NAME (medium) --target-mb MB (0) -o OUT <file>
-  trim           --start T --end T [-o OUT] <file>
+  trim           --start T --end T [--accurate] [-o OUT] <file>
   extract-audio  --format mp3|flac|wav|copy (mp3) --track N (0) [-o OUT] <file>
   resize         --width W (-2) --height H (720) [-o OUT] <file>
   rotate         --angle 90|180|270 [-o OUT] <file>
@@ -144,12 +144,13 @@ func runPrint(ctx context.Context, prober ffprobe.Prober, args []string, stdout,
 		fs.SetOutput(stderr)
 		start := fs.String("start", "", "start timestamp (HH:MM:SS or seconds)")
 		end := fs.String("end", "", "end timestamp (HH:MM:SS or seconds)")
+		accurate := fs.Bool("accurate", false, "frame-accurate re-encode instead of lossless copy")
 		out := fs.String("o", "", "output file path")
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
 		if fs.NArg() != 1 || *start == "" || *end == "" {
-			fmt.Fprintln(stderr, "usage: ffwiz --print trim --start T --end T [-o out] <file>")
+			fmt.Fprintln(stderr, "usage: ffwiz --print trim --start T --end T [--accurate] [-o out] <file>")
 			return 2
 		}
 		if err := ffx.ValidateTrim(*start, *end); err != nil {
@@ -159,6 +160,19 @@ func runPrint(ctx context.Context, prober ffprobe.Prober, args []string, stdout,
 		in := fs.Arg(0)
 		startSec, _ := ffx.ParseTimeSpec(*start)
 		endSec, _ := ffx.ParseTimeSpec(*end)
+		if *accurate {
+			res, err := probe(in)
+			if err != nil {
+				fmt.Fprintln(stderr, "probe error:", err)
+				return 1
+			}
+			layout, color := layoutAndColorFromProbe(res)
+			outPath := *out
+			if outPath == "" {
+				outPath = filepath.Join(filepath.Dir(in), ffx.AccurateTrimOutputName(in))
+			}
+			return emit(ffx.BuildAccurateTrimCmd(in, ffx.FormatTimeSpec(startSec), ffx.FormatTimeSpec(endSec), outPath, layout, color))
+		}
 		snapped := startSec
 		if prober != nil {
 			pctx, cancel := context.WithTimeout(ctx, printProbeTimeout)

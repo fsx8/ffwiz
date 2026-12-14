@@ -59,6 +59,43 @@ func TestBuildTrimCmd_SeekFlagsAreOutputSide(t *testing.T) {
 	}
 }
 
+func TestBuildAccurateTrimCmd_SDRAndHDR(t *testing.T) {
+	l := StreamLayout{
+		VideoIndex:     0,
+		AudioCodecs:    []string{"aac"},
+		SubtitleCodecs: []string{"subrip"},
+		Known:          true,
+	}
+	cmd := BuildAccurateTrimCmd("in.mp4", "00:00:01.250", "00:00:04.500", "out.mp4", l)
+	if got := flagValue(cmd.Args, "-c:v"); got != "libx264" {
+		t.Fatalf("-c:v = %q, want libx264", got)
+	}
+	if got := flagValue(cmd.Args, "-crf"); got != "18" {
+		t.Fatalf("-crf = %q, want 18", got)
+	}
+	if got := flagValue(cmd.Args, "-ss"); got != "00:00:01.250" {
+		t.Fatalf("-ss = %q, want 00:00:01.250", got)
+	}
+	if got := flagValue(cmd.Args, "-to"); got != "00:00:04.500" {
+		t.Fatalf("-to = %q, want 00:00:04.500", got)
+	}
+	if got := flagValue(cmd.Args, "-c:s:0"); got != "mov_text" {
+		t.Fatalf("-c:s:0 = %q, want mov_text", got)
+	}
+
+	// HDR branch keeps 10-bit HEVC + setparams + hvc1 for MP4.
+	hdrCmd := BuildAccurateTrimCmd("in.mp4", "00:00:01", "00:00:04", "out.mp4", l, testHDRProps)
+	if got := flagValue(hdrCmd.Args, "-c:v"); got != "libx265" {
+		t.Fatalf("HDR -c:v = %q, want libx265", got)
+	}
+	if got := flagValue(hdrCmd.Args, "-vf"); got != testHDRSuffix {
+		t.Fatalf("HDR -vf = %q, want %q", got, testHDRSuffix)
+	}
+	if got := flagValue(hdrCmd.Args, "-tag:v"); got != "hvc1" {
+		t.Fatalf("HDR -tag:v = %q, want hvc1", got)
+	}
+}
+
 func TestSnapToKeyframe(t *testing.T) {
 	kf := []float64{0, 2, 4, 6, 8, 10}
 	cases := []struct {

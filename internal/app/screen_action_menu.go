@@ -29,7 +29,7 @@ func newActionMenu(cfg Config, filePath string) *actionMenuModel {
 	items := []list.Item{
 		actionItem{title: "Inspect File Details", desc: "Show ffprobe info", kind: "inspect"},
 		actionItem{title: "Modify Tracks", desc: "Keep/remove/convert video/audio/subs", kind: "tracks"},
-		actionItem{title: "Trim Video", desc: "Lossless cut with -c copy", kind: "trim"},
+		actionItem{title: "Trim Video", desc: "Lossless or frame-accurate cut", kind: "trim"},
 		actionItem{title: "Extract Audio", desc: "Rip audio track (copy or mp3/flac/wav)", kind: "audio"},
 		actionItem{title: "Resize Video", desc: "Scale to 480p-2160p or custom size", kind: "resize"},
 		actionItem{title: "Rotate / Flip / Crop", desc: "Rotate 90/180/270, mirror, or crop", kind: "transform"},
