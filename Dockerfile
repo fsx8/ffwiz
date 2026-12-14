@@ -1,7 +1,7 @@
 # ffwiz container image — used by goreleaser dockers_v2.
 # goreleaser copies the prebuilt static binaries into the build context under
 # $TARGETPLATFORM/, so this Dockerfile only provides the runtime (ffmpeg).
-FROM alpine:3
+FROM alpine:3.25
 
 RUN apk add --no-cache ffmpeg ca-certificates tzdata \
     && addgroup -S ffwiz \
