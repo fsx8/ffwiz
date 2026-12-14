@@ -31,7 +31,7 @@ func New(runner execx.Runner) Prober {
 func (p *prober) Probe(ctx context.Context, path string) (*ProbeResult, error) {
 	cmd := execx.Cmd{
 		Name: "ffprobe",
-		Args: []string{"-v", "error", "-print_format", "json", "-show_format", "-show_streams", path},
+		Args: []string{"-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", path},
 	}
 	stdout, stderr, err := p.runner.Run(ctx, cmd)
 	if err != nil {
