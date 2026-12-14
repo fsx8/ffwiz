@@ -4,10 +4,8 @@
 language: "en-US" # pin English reviews (this is also the default)
 
 tone_instructions: >-
-  Be concise and technical; no pleasantries. Flag only merging-blockers:
-  real bugs, data-loss or stream-handling errors, context-cancellation leaks,
-  or nondeterminism in command generation. Skip style, naming and formatting
-  nitpicks — gofmt, go vet and the two-tier test suite own those.
+  Be concise and technical; flag only merging-blockers: real bugs, data loss,
+  cancellation leaks, nondeterministic generation. Skip style nitpicks.
 
 early_access: false
 

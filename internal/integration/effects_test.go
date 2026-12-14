@@ -50,7 +50,11 @@ func TestEffectSpeed2xKeepsAllAudioTracks(t *testing.T) {
 	runFFmpeg(t, 6*time.Minute, cmd.Args)
 
 	res := probeFile(t, out)
-	assertDuration(t, res, 2, 0.5)
+	// Derive the expectation from the probed source duration rather
+	// than assuming the fixture is exactly 4s: fixture generation
+	// (lavfi + -shortest under a slow 4K encode) can legitimately
+	// produce a shorter file on loaded runners (seen on ffmpeg 4.4).
+	assertDuration(t, res, durationOf(t, probeFile(t, fx(t, "hdr4k.mkv")))/2, 0.5)
 	audios := streamsOfType(res, "audio")
 	if len(audios) != 3 {
 		t.Fatalf("all 3 audio layers must survive the speed change, got %d", len(audios))

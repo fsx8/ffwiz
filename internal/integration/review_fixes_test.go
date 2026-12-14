@@ -238,3 +238,34 @@ func TestCompressAACSourceToWebmUsesOpus(t *testing.T) {
 		t.Fatalf("audio codec = %q, want opus (AAC source must convert for WebM)", a.CodecName)
 	}
 }
+
+// A 5.1(side) audio layout is rejected by libopus ("Invalid channel
+// layout"); compressing such a source into .webm must relabel it to
+// plain 5.1 instead of failing the encode.
+func TestCompressSide51ToWebmRelabelsForOpus(t *testing.T) {
+	requireTools(t)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "side.mkv")
+	runFFmpeg(t, 60*time.Second, []string{
+		"-f", "lavfi", "-i", "testsrc=size=128x96:rate=5:duration=1",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=1:sample_rate=48000",
+		"-ac", "6", "-channel_layout", "5.1(side)",
+		"-map", "0:v", "-map", "1:a",
+		"-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le",
+		"-y", src,
+	})
+	res := probeFile(t, src)
+	layout := streamLayoutFromProbe(res)
+	// Matroska does not round-trip the PCM channel layout in this
+	// synthetic source; set it explicitly (as an MP4/MKV source with a
+	// real 5.1(side) track reports it via ffprobe) to exercise the
+	// generator's relabel filter.
+	layout.AudioLayouts = []string{"5.1(side)"}
+	out := filepath.Join(dir, "out.webm")
+	cmd := ffx.BuildCompressCmd(src, 40, "veryfast", out, layout)
+	runFFmpeg(t, 120*time.Second, cmd.Args)
+	got := probeFile(t, out)
+	if a := firstStream(t, got, "audio"); a.CodecName != "opus" {
+		t.Fatalf("audio codec = %q, want opus", a.CodecName)
+	}
+}

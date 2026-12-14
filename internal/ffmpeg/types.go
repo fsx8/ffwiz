@@ -33,6 +33,10 @@ type Track struct {
 	// track is mapped from that input slot instead of 0.
 	SourceFile  string
 	SourceIndex int
+	// ChannelLayout is the probed audio channel layout ("5.1(side)",
+	// "stereo", …; "" = unknown). Only interpreted for audio tracks
+	// converting to libopus, which rejects 5.1(side).
+	ChannelLayout string
 }
 
 type TrackAction string

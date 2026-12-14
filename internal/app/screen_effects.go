@@ -29,7 +29,8 @@ type effectsAudioMsg struct {
 	note         string  // HDR/10-bit note for the re-encoding ops; empty when N/A
 	props        ffx.ColorProps
 	err          error
-	seq          int // probe sequence this result belongs to (0 = synthetic)
+	seq          int            // probe sequence this result belongs to (0 = synthetic)
+	owner        *effectsWizard // launching wizard; cross-instance results are dropped
 }
 
 type effectsWizard struct {
@@ -310,7 +311,7 @@ func (m *effectsWizard) probeCmd() tea.Cmd {
 	m.probeSeq++
 	seq := m.probeSeq
 	if prober == nil {
-		return func() tea.Msg { return effectsAudioMsg{err: errors.New("no prober available"), seq: seq} }
+		return func() tea.Msg { return effectsAudioMsg{err: errors.New("no prober available"), seq: seq, owner: m} }
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	m.probeCancel = cancel
@@ -318,7 +319,7 @@ func (m *effectsWizard) probeCmd() tea.Cmd {
 		defer cancel()
 		res, err := prober.Probe(ctx, path)
 		if err != nil {
-			return effectsAudioMsg{err: err, seq: seq}
+			return effectsAudioMsg{err: err, seq: seq, owner: m}
 		}
 		note := ""
 		props := ffx.ColorProps{}
@@ -355,6 +356,7 @@ func (m *effectsWizard) probeCmd() tea.Cmd {
 			note:         note,
 			props:        props,
 			seq:          seq,
+			owner:        m,
 		}
 	}
 }
@@ -403,6 +405,9 @@ const reverseMemWarnBytes = 4 << 30
 func (m *effectsWizard) applyProbe(msg effectsAudioMsg) (tea.Model, tea.Cmd) {
 	if m.step != "probing" || !m.probing {
 		return m, nil
+	}
+	if msg.owner != nil && msg.owner != m {
+		return m, nil // stale: launched by a popped wizard instance
 	}
 	if msg.seq != 0 && msg.seq != m.probeSeq {
 		return m, nil // stale: a newer probe superseded this result

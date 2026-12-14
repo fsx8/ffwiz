@@ -250,6 +250,10 @@ func appendAudioArgs(args []string, outIndex int, ot outTrack) []string {
 		args = append(args, fmt.Sprintf("-b:a:%d", outIndex), "192k")
 	case "libopus":
 		args = append(args, fmt.Sprintf("-b:a:%d", outIndex), "160k")
+		// libopus rejects 5.1(side); relabel that stream to plain 5.1.
+		if ot.track.ChannelLayout == "5.1(side)" {
+			args = append(args, fmt.Sprintf("-filter:a:%d", outIndex), "aformat=channel_layouts=5.1")
+		}
 	}
 	return args
 }

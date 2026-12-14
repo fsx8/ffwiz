@@ -77,8 +77,8 @@ func TestScreenshotWizard_HappyPathPushesExec(t *testing.T) {
 	_, cmd := m.Update(keyMsg("enter"))
 
 	em := execOfPush(t, cmd)
-	if got := flagValue(em.cmd.Args, "-ss"); got != "00:00:05" {
-		t.Fatalf("-ss = %q, want 00:00:05", got)
+	if got := flagValue(em.cmd.Args, "-ss"); got != "5" {
+		t.Fatalf("-ss = %q, want 5 (canonical plain seconds, full precision)", got)
 	}
 	if got := flagValue(em.cmd.Args, "-frames:v"); got != "1" {
 		t.Fatalf("-frames:v = %q, want 1", got)

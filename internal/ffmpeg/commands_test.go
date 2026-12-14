@@ -112,7 +112,7 @@ func TestExtractAudioOutputName(t *testing.T) {
 }
 
 func TestBuildExtractAudioCmd_MP3UsesLibmp3lame(t *testing.T) {
-	cmd := BuildExtractAudioCmd("in.mp4", "mp3", "out.mp3")
+	cmd := BuildExtractAudioCmd("in.mp4", "mp3", "out.mp3", -1)
 	if got := flagValue(cmd.Args, "-acodec"); got != "libmp3lame" {
 		t.Fatalf("expected libmp3lame, got %q", got)
 	}
@@ -122,7 +122,7 @@ func TestBuildExtractAudioCmd_MP3UsesLibmp3lame(t *testing.T) {
 }
 
 func TestBuildExtractAudioCmd_WavUsesPCM(t *testing.T) {
-	cmd := BuildExtractAudioCmd("in.mp4", "wav", "out.wav")
+	cmd := BuildExtractAudioCmd("in.mp4", "wav", "out.wav", -1)
 	if got := flagValue(cmd.Args, "-acodec"); got != "pcm_s16le" {
 		t.Fatalf("expected pcm_s16le (wav is a container, not an encoder), got %q", got)
 	}
@@ -132,7 +132,7 @@ func TestBuildExtractAudioCmd_WavUsesPCM(t *testing.T) {
 }
 
 func TestBuildExtractAudioCmd_FlacUsesNativeEncoder(t *testing.T) {
-	cmd := BuildExtractAudioCmd("in.mp4", "flac", "out.flac")
+	cmd := BuildExtractAudioCmd("in.mp4", "flac", "out.flac", -1)
 	if got := flagValue(cmd.Args, "-acodec"); got != "flac" {
 		t.Fatalf("expected native flac encoder, got %q", got)
 	}

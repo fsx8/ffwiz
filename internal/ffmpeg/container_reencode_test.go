@@ -223,3 +223,93 @@ func TestAudioOnlyBuilders(t *testing.T) {
 		t.Fatalf("audio reverse into webm must use libopus, got %#v", rev.Args)
 	}
 }
+
+func TestWavCodecForDepth(t *testing.T) {
+	cases := []struct {
+		bits int
+		fmt  string
+		want string
+	}{
+		{0, "flt", "pcm_f32le"},   // packed float PCM: genuine float source even without raw depth
+		{0, "dbl", "pcm_f64le"},   // packed double PCM
+		{0, "fltp", "pcm_s16le"},  // lossy decoder output (aac/mp3): historical 16-bit
+		{32, "fltp", "pcm_f32le"}, // planar float with real 32-bit depth
+		{32, "s32p", "pcm_s32le"},
+		{24, "s32", "pcm_s24le"},
+		{16, "s16", "pcm_s16le"},
+		{0, "", "pcm_s16le"},
+	}
+	for _, c := range cases {
+		if got := WavCodecForDepth(c.bits, c.fmt); got != c.want {
+			t.Errorf("WavCodecForDepth(%d, %q) = %q, want %q", c.bits, c.fmt, got, c.want)
+		}
+	}
+}
+
+func TestLayoutSide51RelabeledForLibopus(t *testing.T) {
+	l := StreamLayout{
+		VideoIndex:     0,
+		Known:          true,
+		AudioCodecs:    []string{"aac", "aac"},
+		AudioLayouts:   []string{"5.1(side)", "stereo"},
+		SubtitleCodecs: nil,
+	}
+	args := appendPreservedStreams(nil, "out.webm", l)
+	if !hasPair(args, "-c:a:1", "libopus") {
+		t.Fatalf("webm layout must resolve AAC to libopus: %#v", args)
+	}
+	found := false
+	for i, a := range args {
+		if a == "-filter:a:0" && i+1 < len(args) && args[i+1] == "aformat=channel_layouts=5.1" {
+			found = true
+		}
+		if a == "-filter:a:1" {
+			t.Fatalf("stereo stream must not get the 5.1 relabel filter: %#v", args)
+		}
+	}
+	if !found {
+		t.Fatalf("5.1(side) stream must get the aformat relabel filter: %#v", args)
+	}
+}
+
+func TestBuildExtractAudioCmdBindsStreamIndex(t *testing.T) {
+	cmd := BuildExtractAudioCmd("in.mkv", "wav", "out.wav", 2, "pcm_s24le")
+	if !hasPair(cmd.Args, "-map", "0:2") {
+		t.Fatalf("indexed extraction must map 0:2: %#v", cmd.Args)
+	}
+	if !hasPair(cmd.Args, "-acodec", "pcm_s24le") {
+		t.Fatalf("indexed extraction must use the codec override: %#v", cmd.Args)
+	}
+	for _, a := range cmd.Args {
+		if a == "-vn" {
+			t.Fatalf("indexed extraction must not carry -vn: %#v", cmd.Args)
+		}
+	}
+	auto := BuildExtractAudioCmd("in.mkv", "wav", "out.wav", -1)
+	if !hasPair(auto.Args, "-vn", "") && !containsStr(auto.Args, "-vn") {
+		t.Fatalf("auto extraction keeps -vn: %#v", auto.Args)
+	}
+}
+
+func containsStr(args []string, s string) bool {
+	for _, a := range args {
+		if a == s {
+			return true
+		}
+	}
+	return false
+}
+
+func TestBuildJoinCmd_FPSNormalization(t *testing.T) {
+	inputs := []JoinInput{{Path: "a.mp4", HasAudio: true, DurationSec: 5}, {Path: "b.mp4", HasAudio: true, DurationSec: 5}}
+	withFPS := BuildJoinCmd(inputs, "out.mp4", JoinTargets{Width: 640, Height: 480, SampleRate: "44100", FPS: "30/1"})
+	joined := strings.Join(withFPS.Args, "\n")
+	if !strings.Contains(joined, "fps=30/1,setpts=PTS-STARTPTS") {
+		t.Fatalf("join with target FPS must fps-normalize each segment: %#v", withFPS.Args)
+	}
+	without := BuildJoinCmd(inputs, "out.mp4", JoinTargets{Width: 640, Height: 480, SampleRate: "44100"})
+	joined = strings.Join(without.Args, "\n")
+	if strings.Contains(joined, "fps=") {
+		t.Fatalf("join without target FPS must not add an fps filter: %#v", without.Args)
+	}
+}

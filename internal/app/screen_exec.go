@@ -253,7 +253,7 @@ func (m *execModel) removePartialOutput() {
 	if err != nil {
 		return
 	}
-	if m.outExisted && !fi.ModTime().After(m.outModified) {
+	if m.outExisted && fi.ModTime().Equal(m.outModified) {
 		return
 	}
 	_ = os.Remove(m.outPath)
@@ -310,10 +310,30 @@ outer:
 	if overlap == 0 && len(lines) > 0 && len(clean) > 0 && lines[len(lines)-1] == clean[len(clean)-1] {
 		// Lines were dropped mid-stream (channel full), so the tail
 		// is not a suffix-extension of what's shown — but both end at
-		// the same final line, meaning the tail adds nothing the
-		// screen doesn't already end with. Appending it would
-		// duplicate the overlap-free middle segment.
-		return lines
+		// the same final line (the authoritative stream end). Replace
+		// the longest displayed suffix segment that also ends the
+		// tail with the full tail: lines the channel dropped (e.g. a
+		// fatal detail before a final "Conversion failed!") are
+		// recovered instead of discarded, without duplicating the
+		// segment both already share.
+		maxSeg := len(lines)
+		if len(clean) < maxSeg {
+			maxSeg = len(clean)
+		}
+		for seg := maxSeg; seg >= 1; seg-- {
+			match := true
+			for i := 0; i < seg; i++ {
+				if lines[len(lines)-seg+i] != clean[len(clean)-seg+i] {
+					match = false
+					break
+				}
+			}
+			if match {
+				out := append([]string{}, lines[:len(lines)-seg]...)
+				return append(out, clean...)
+			}
+		}
+		return lines // unreachable (seg=1 always matches)
 	}
 	return append(lines, clean[overlap:]...)
 }

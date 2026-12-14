@@ -11,6 +11,14 @@ type JoinTargets struct {
 	Width      int
 	Height     int
 	SampleRate string
+	// FPS is the first input's frame rate ("30/1", "30000/1001", …);
+	// when set, every segment is normalized to it with the fps filter
+	// before concat. Concat on older ffmpeg (4.4) hangs in a duplicated-
+	// frame explosion when segments carry different frame rates/
+	// timebases — the fps normalization makes the join work there and
+	// yields a clean CFR output on newer versions too. Empty keeps the
+	// historical per-segment frame rates.
+	FPS string
 }
 
 // JoinInput describes one file selected for a join. HasAudio and
@@ -84,12 +92,17 @@ func BuildJoinCmd(inputs []JoinInput, outputPath string, target JoinTargets) Cmd
 	// filtergraph chain splitter.
 	sarSquare := "scale=w='trunc(iw*if(eq(sar,0),1,sar)/2)*2':h=ih,setsar=1"
 
+	fpsFilter := ""
+	if target.FPS != "" {
+		fpsFilter = ",fps=" + target.FPS
+	}
+
 	var filters []string
 	var concatInputs strings.Builder
 	for i, in := range inputs {
 		filters = append(filters,
-			fmt.Sprintf("[%d:v]%s,scale=w=%d:h=%d:force_original_aspect_ratio=decrease,pad=w=%d:h=%d:x=(ow-iw)/2:y=(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS[v%d]",
-				i, sarSquare, target.Width, target.Height, target.Width, target.Height, i,
+			fmt.Sprintf("[%d:v]%s,scale=w=%d:h=%d:force_original_aspect_ratio=decrease,pad=w=%d:h=%d:x=(ow-iw)/2:y=(oh-ih)/2,setsar=1%s,setpts=PTS-STARTPTS[v%d]",
+				i, sarSquare, target.Width, target.Height, target.Width, target.Height, fpsFilter, i,
 			),
 		)
 		if audioSegments {

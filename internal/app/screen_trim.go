@@ -20,7 +20,8 @@ type trimKeyframesMsg struct {
 	keyframes []float64
 	dur       float64 // container duration in seconds; 0 when unknown
 	err       error
-	seq       int // probe sequence this result belongs to (0 = synthetic)
+	seq       int         // probe sequence this result belongs to (0 = synthetic)
+	owner     *trimWizard // launching wizard; cross-instance results are dropped
 }
 
 type trimPending struct {
@@ -81,6 +82,9 @@ func (m *trimWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// values the user has since changed).
 		if m.step != "snapping" {
 			return m, nil
+		}
+		if msg.owner != nil && msg.owner != m {
+			return m, nil // stale: launched by a popped wizard instance
 		}
 		if msg.seq != 0 && msg.seq != m.probeSeq {
 			return m, nil // stale: a newer submit superseded this probe
@@ -184,13 +188,13 @@ func (m *trimWizard) probeKeyframesCmd() tea.Cmd {
 	m.probeSeq++
 	seq := m.probeSeq
 	if prober == nil {
-		return func() tea.Msg { return trimKeyframesMsg{seq: seq} }
+		return func() tea.Msg { return trimKeyframesMsg{seq: seq, owner: m} }
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.probeCancel = cancel
 	return func() tea.Msg {
 		defer cancel()
-		msg := trimKeyframesMsg{seq: seq}
+		msg := trimKeyframesMsg{seq: seq, owner: m}
 		kfCtx, kfCancel := context.WithTimeout(ctx, probeTimeout)
 		kf, err := prober.Keyframes(kfCtx, path, startSec)
 		kfCancel()

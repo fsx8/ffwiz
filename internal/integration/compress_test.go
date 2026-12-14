@@ -15,12 +15,13 @@ import (
 // streamLayoutFromProbe mirrors the app's streamLayout mapping so this tier
 // feeds the generators exactly what the wizards would.
 func streamLayoutFromProbe(res *ffprobe.ProbeResult) ffx.StreamLayout {
-	l := ffx.StreamLayout{VideoIndex: -1}
+	l := ffx.StreamLayout{VideoIndex: -1, Known: true}
 	if v := res.FirstVideo(); v != nil {
 		l.VideoIndex = v.Index
 	}
 	for _, s := range res.StreamsOfType("audio") {
 		l.AudioCodecs = append(l.AudioCodecs, s.CodecName)
+		l.AudioLayouts = append(l.AudioLayouts, s.ChannelLayout)
 	}
 	for _, s := range res.StreamsOfType("subtitle") {
 		l.SubtitleCodecs = append(l.SubtitleCodecs, s.CodecName)

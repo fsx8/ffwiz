@@ -809,10 +809,11 @@ func tracksFromProbe(res *ffprobe.ProbeResult) []trackView {
 		}
 		tv := trackView{
 			Track: ffx.Track{
-				Index: s.Index,
-				Type:  ffx.TrackType(s.CodecType),
-				Codec: s.CodecName,
-				Color: colorProps(s),
+				Index:         s.Index,
+				Type:          ffx.TrackType(s.CodecType),
+				Codec:         s.CodecName,
+				Color:         colorProps(s),
+				ChannelLayout: s.ChannelLayout,
 			},
 			Width:      s.Width,
 			Height:     s.Height,
