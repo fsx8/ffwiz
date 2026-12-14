@@ -442,11 +442,17 @@ func (m *joinWizard) probeCmd(selected []string) tea.Cmd {
 				if fpsDistinct(fps, s.RFrameRate) {
 					fps = append(fps, s.RFrameRate)
 				}
-				// The join target frame rate is the first input's:
-				// segments are fps-normalized to it before concat
-				// (older ffmpeg hangs otherwise on mixed rates).
-				if target.FPS == "" && parseFPS(s.RFrameRate) > 0 {
-					target.FPS = s.RFrameRate
+				// The join target frame rate is the first input's
+				// AVERAGE rate: segments are fps-normalized to it
+				// before concat (older ffmpeg hangs otherwise on
+				// mixed rates). RFrameRate must not be used here —
+				// for VFR streams it is the least common multiple of
+				// the stream's rates (e.g. 150 for mixed 25/30fps
+				// content) and would multiply frames. Unknown
+				// average (0/0) leaves FPS empty (no normalization)
+				// rather than falling back to RFrameRate.
+				if target.FPS == "" && parseFPS(s.AvgFrameRate) > 0 {
+					target.FPS = s.AvgFrameRate
 				}
 				if !haveResolution {
 					// Rotation only matters for the TARGET choice:

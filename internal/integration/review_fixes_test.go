@@ -6,10 +6,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	ffx "github.com/fsx8/ffwiz/internal/ffmpeg"
+	"github.com/fsx8/ffwiz/internal/ffprobe"
 )
 
 // Regression tests for the confirmed review findings: container-aware
@@ -241,11 +244,13 @@ func TestCompressAACSourceToWebmUsesOpus(t *testing.T) {
 
 // A 5.1(side) audio layout is rejected by libopus ("Invalid channel
 // layout"); compressing such a source into .webm must relabel it to
-// plain 5.1 instead of failing the encode.
+// plain 5.1 instead of failing the encode. The source is a real
+// 5.1(side) MOV (PCM channel mask round-trips the layout through
+// ffprobe), not a mocked-up layout.
 func TestCompressSide51ToWebmRelabelsForOpus(t *testing.T) {
 	requireTools(t)
 	dir := t.TempDir()
-	src := filepath.Join(dir, "side.mkv")
+	src := filepath.Join(dir, "side.mov")
 	runFFmpeg(t, 60*time.Second, []string{
 		"-f", "lavfi", "-i", "testsrc=size=128x96:rate=5:duration=1",
 		"-f", "lavfi", "-i", "sine=frequency=440:duration=1:sample_rate=48000",
@@ -255,17 +260,89 @@ func TestCompressSide51ToWebmRelabelsForOpus(t *testing.T) {
 		"-y", src,
 	})
 	res := probeFile(t, src)
-	layout := streamLayoutFromProbe(res)
-	// Matroska does not round-trip the PCM channel layout in this
-	// synthetic source; set it explicitly (as an MP4/MKV source with a
-	// real 5.1(side) track reports it via ffprobe) to exercise the
-	// generator's relabel filter.
-	layout.AudioLayouts = []string{"5.1(side)"}
+	if a := firstStream(t, res, "audio"); a.ChannelLayout != "5.1(side)" {
+		t.Fatalf("generated source layout = %q, want 5.1(side) (MOV chan chunk must round-trip)", a.ChannelLayout)
+	}
 	out := filepath.Join(dir, "out.webm")
-	cmd := ffx.BuildCompressCmd(src, 40, "veryfast", out, layout)
+	cmd := ffx.BuildCompressCmd(src, 40, "veryfast", out, streamLayoutFromProbe(res))
 	runFFmpeg(t, 120*time.Second, cmd.Args)
 	got := probeFile(t, out)
-	if a := firstStream(t, got, "audio"); a.CodecName != "opus" {
+	a := firstStream(t, got, "audio")
+	if a.CodecName != "opus" {
 		t.Fatalf("audio codec = %q, want opus", a.CodecName)
+	}
+	if a.Channels != 6 {
+		t.Fatalf("audio channels = %d, want 6 preserved through the relabel", a.Channels)
+	}
+}
+
+// WAV extraction depth: a float PCM source (sample_fmt=flt, raw depth
+// reported N/A) must stay float32, while a lossy AAC source (fltp)
+// must fall back to 16-bit — the wizard's WavCodecForDepth choice
+// applied end-to-end through BuildExtractAudioCmd.
+func TestExtractWavDepthFloatAndAAC(t *testing.T) {
+	requireTools(t)
+	extractWav := func(t *testing.T, src string) string {
+		t.Helper()
+		res := probeFile(t, src)
+		var first *ffprobe.Stream
+		for i := range res.Streams {
+			if res.Streams[i].CodecType == "audio" {
+				first = &res.Streams[i]
+				break
+			}
+		}
+		if first == nil {
+			t.Fatalf("no audio stream in %s", src)
+		}
+		bits, _ := strconv.Atoi(strings.TrimSpace(first.BitsPerRawSample))
+		codec := ffx.WavCodecForDepth(bits, first.SampleFmt)
+		out := filepath.Join(t.TempDir(), "out.wav")
+		runFFmpeg(t, 60*time.Second, ffx.BuildExtractAudioCmd(src, "wav", out, first.Index, codec).Args)
+		return firstStream(t, probeFile(t, out), "audio").CodecName
+	}
+
+	dir := t.TempDir()
+	floatSrc := filepath.Join(dir, "float.wav")
+	runFFmpeg(t, 60*time.Second, []string{
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=1:sample_rate=48000",
+		"-c:a", "pcm_f32le", "-y", floatSrc,
+	})
+	if got := extractWav(t, floatSrc); got != "pcm_f32le" {
+		t.Fatalf("float WAV extraction codec = %q, want pcm_f32le", got)
+	}
+	if got := extractWav(t, fx(t, "basic.mp4")); got != "pcm_s16le" {
+		t.Fatalf("AAC extraction codec = %q, want pcm_s16le (16-bit fallback)", got)
+	}
+}
+
+// A video-only MKV (probed layout {0, nil, nil}) must keep its
+// attachments through a re-encode: the probed layout is known, so the
+// explicit attachment map fires instead of auto-selection dropping it.
+func TestCompressVideoOnlyMKVKeepAttachment(t *testing.T) {
+	requireTools(t)
+	dir := t.TempDir()
+	font := filepath.Join(dir, "font.bin")
+	if err := os.WriteFile(font, []byte("fakefontbytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "videoonly.mkv")
+	runFFmpeg(t, 60*time.Second, []string{
+		"-f", "lavfi", "-i", "testsrc=size=128x96:rate=5:duration=1",
+		"-c:v", "libx264", "-pix_fmt", "yuv420p",
+		"-attach", font, "-metadata:s:1", "mimetype=application/octet-stream",
+		"-y", src,
+	})
+	res := probeFile(t, src)
+	if got := len(streamsOfType(res, "audio")); got != 0 {
+		t.Fatalf("generated source must be video-only, got %d audio streams", got)
+	}
+	out := filepath.Join(dir, "out.mkv")
+	cmd := ffx.BuildCompressCmd(src, 40, "veryfast", out, streamLayoutFromProbe(res))
+	runFFmpeg(t, 60*time.Second, cmd.Args)
+	got := probeFile(t, out)
+	_ = firstStream(t, got, "video")
+	if n := len(streamsOfType(got, "attachment")); n != 1 {
+		t.Fatalf("re-encoded attachments = %d, want 1 kept (%+v)", n, got.Streams)
 	}
 }
