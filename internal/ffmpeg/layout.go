@@ -13,15 +13,23 @@ import (
 type StreamLayout struct {
 	VideoIndex     int      // first playable video stream index; <0 = unknown
 	AudioCodecs    []string // audio codec names in stream order
+	AudioLayouts   []string // channel layouts parallel to AudioCodecs ("" = unknown)
 	SubtitleCodecs []string // subtitle codec names in stream order
+	// Known marks a layout that came from an actual probe — including
+	// a video-only file ({0, nil, nil}), which the zero value would
+	// otherwise be indistinguishable from. Probed layouts map
+	// explicitly (attachments included); unprobed ones keep ffmpeg's
+	// implicit selection. Hand-built layouts with any stream info set
+	// also count as known via the field checks in empty().
+	Known bool
 }
 
-// empty reports whether the layout carries no probe information; only the
-// zero value qualifies. A probed video-only file yields {0, nil, nil} too,
-// which is indistinguishable from the zero value — and behaves identically,
-// because the default selection maps that same single video stream.
+// empty reports whether the layout carries no probe information. The
+// zero value qualifies; a probed layout (Known) never does, so a
+// video-only probed file still gets its explicit maps (attachments
+// included) instead of silently falling back to auto-selection.
 func (l StreamLayout) empty() bool {
-	return l.VideoIndex == 0 && len(l.AudioCodecs) == 0 && len(l.SubtitleCodecs) == 0
+	return !l.Known && l.VideoIndex == 0 && len(l.AudioCodecs) == 0 && len(l.SubtitleCodecs) == 0
 }
 
 // appendPreservedStreams maps the probed video stream and every audio and
@@ -51,6 +59,13 @@ func appendPreservedStreams(args []string, outputPath string, l StreamLayout) []
 				c = "copy"
 			}
 			args = append(args, fmt.Sprintf("-c:a:%d", i), c)
+			// libopus rejects the 5.1(side) channel layout ("Invalid
+			// channel layout 5.1(side)"); relabel just that stream to
+			// plain 5.1 (side positions map to rear) without touching
+			// any other stream's layout.
+			if c == "libopus" && i < len(l.AudioLayouts) && l.AudioLayouts[i] == "5.1(side)" {
+				args = append(args, fmt.Sprintf("-filter:a:%d", i), "aformat=channel_layouts=5.1")
+			}
 		}
 	} else if isMP4VideoExt(strings.ToLower(filepath.Ext(outputPath))) {
 		args = append(args, "-c:a", "aac", "-b:a", "192k")

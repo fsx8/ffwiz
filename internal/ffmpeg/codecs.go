@@ -58,6 +58,14 @@ func AudioCodecFor(format string) string {
 // reported depth falls back to the historical pcm_s16le.
 func WavCodecForDepth(bitsPerRawSample int, sampleFmt string) string {
 	switch {
+	case sampleFmt == "flt":
+		// Packed float: only float PCM sources report it (lossy
+		// decoders report the planar "fltp" even with no raw depth,
+		// and some ffmpeg versions omit bits_per_raw_sample for
+		// float decoding, so the format name is the reliable signal).
+		return "pcm_f32le"
+	case sampleFmt == "dbl":
+		return "pcm_f64le"
 	case bitsPerRawSample >= 32 && strings.Contains(sampleFmt, "flt"):
 		return "pcm_f32le"
 	case bitsPerRawSample >= 32:

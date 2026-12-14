@@ -442,6 +442,12 @@ func (m *joinWizard) probeCmd(selected []string) tea.Cmd {
 				if fpsDistinct(fps, s.RFrameRate) {
 					fps = append(fps, s.RFrameRate)
 				}
+				// The join target frame rate is the first input's:
+				// segments are fps-normalized to it before concat
+				// (older ffmpeg hangs otherwise on mixed rates).
+				if target.FPS == "" && parseFPS(s.RFrameRate) > 0 {
+					target.FPS = s.RFrameRate
+				}
 				if !haveResolution {
 					// Rotation only matters for the TARGET choice:
 					// ffmpeg's decoder autorotation already delivers

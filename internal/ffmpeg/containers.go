@@ -36,6 +36,7 @@ var (
 	// comment below).
 	movExtraAudioCopyCodecs = map[string]bool{
 		"pcm_s16le": true, "pcm_s24le": true, "pcm_s32le": true, "pcm_f32le": true,
+		"pcm_s16be": true, "pcm_s24be": true, "pcm_s32be": true, "pcm_f64le": true,
 	}
 
 	// mp4VideoCopyCodecs is the ALLOWLIST of video codecs the MP4 muxer
@@ -59,6 +60,7 @@ var (
 		"h264": true, "hevc": true, "mpeg4": true, "mpeg2video": true,
 		"mpeg1video": true, "mjpeg": true, "vp9": true, "av1": true,
 		"dnxhd": true, "png": true, "prores": true, "qtrle": true,
+		"rawvideo": true,
 	}
 
 	hevcNames = map[string]bool{"hevc": true, "hvc1": true, "hev1": true}
@@ -241,7 +243,10 @@ func reencodeAudioCodecFor(outputPath, def string) string {
 // unmappedAudioArgs is the audio tail for generators that fall back to
 // ffmpeg's implicit stream selection (no probed layout): a blanket
 // stream copy where the container allows it, native re-encodes for
-// WebM/Ogg (where a copied AAC track would kill the mux).
+// WebM/Ogg (where a copied AAC track would kill the mux). A 5.1(side)
+// source cannot be relabeled here — the fallback path has no probed
+// channel layout to condition on (the mapped paths in layout.go and
+// batch.go handle it per stream).
 func unmappedAudioArgs(outputPath string) []string {
 	switch strings.ToLower(filepath.Ext(outputPath)) {
 	case ".webm":

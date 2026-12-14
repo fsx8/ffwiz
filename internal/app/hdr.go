@@ -120,12 +120,13 @@ func (h *hdrWarner) apply(msg hdrProbeMsg) bool {
 // subtitle codec in stream order. A file without playable video reports
 // VideoIndex -1 (map nothing).
 func streamLayout(res *ffprobe.ProbeResult) ffx.StreamLayout {
-	l := ffx.StreamLayout{VideoIndex: -1}
+	l := ffx.StreamLayout{VideoIndex: -1, Known: true}
 	if v := res.FirstVideo(); v != nil {
 		l.VideoIndex = v.Index
 	}
 	for _, s := range res.StreamsOfType("audio") {
 		l.AudioCodecs = append(l.AudioCodecs, s.CodecName)
+		l.AudioLayouts = append(l.AudioLayouts, s.ChannelLayout)
 	}
 	for _, s := range res.StreamsOfType("subtitle") {
 		l.SubtitleCodecs = append(l.SubtitleCodecs, s.CodecName)

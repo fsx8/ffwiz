@@ -21,18 +21,23 @@ type audioCheckDoneMsg struct {
 	hasAudio  bool
 	bits      int // first audio stream's bits per raw sample; 0 = unknown
 	sampleFmt string
-	err       error
+	// streamIndex is the first audio stream's input index, so the
+	// extraction command maps that exact stream (the one bits/fmt
+	// describe) instead of ffmpeg's automatic selection. Nil = auto.
+	streamIndex *int
+	err         error
 }
 
 type extractAudioWizard struct {
 	cfg      Config
 	filePath string
 
-	loading   bool
-	spin      spinner.Model
-	hasAudio  bool
-	audioBits int    // first audio stream's depth, for WAV extraction
-	audioFmt  string // first audio stream's sample format
+	loading     bool
+	spin        spinner.Model
+	hasAudio    bool
+	audioBits   int    // first audio stream's depth, for WAV extraction
+	audioFmt    string // first audio stream's sample format
+	audioStream int    // first audio stream's input index; -1 = auto-select
 
 	formatList list.Model
 	out        textinput.Model
@@ -54,14 +59,15 @@ func newExtractAudioWizard(cfg Config, filePath string) *extractAudioWizard {
 	sp.Spinner = spinner.Dot
 
 	return &extractAudioWizard{
-		cfg:        cfg,
-		filePath:   filePath,
-		loading:    true,
-		spin:       sp,
-		formatList: l,
-		out:        newPathInput(),
-		mode:       "format",
-		style:      lipgloss.NewStyle().Padding(1, 2),
+		cfg:         cfg,
+		filePath:    filePath,
+		loading:     true,
+		spin:        sp,
+		formatList:  l,
+		out:         newPathInput(),
+		mode:        "format",
+		audioStream: -1,
+		style:       lipgloss.NewStyle().Padding(1, 2),
 	}
 }
 
@@ -80,6 +86,8 @@ func (m *extractAudioWizard) Init() tea.Cmd {
 		if audios := res.StreamsOfType("audio"); len(audios) > 0 {
 			msg.bits = atoiOrZero(audios[0].BitsPerRawSample)
 			msg.sampleFmt = audios[0].SampleFmt
+			idx := audios[0].Index
+			msg.streamIndex = &idx
 		}
 		return msg
 	})
@@ -142,7 +150,7 @@ func (m *extractAudioWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if fi.value == "wav" {
 					codec = ffx.WavCodecForDepth(m.audioBits, m.audioFmt)
 				}
-				cmd := ffx.BuildExtractAudioCmd(m.filePath, fi.value, outPath, codec)
+				cmd := ffx.BuildExtractAudioCmd(m.filePath, fi.value, outPath, m.audioStream, codec)
 				return m, push(newExecScreen(m.cfg, "Extracting audio…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 			}
 		}
@@ -164,6 +172,9 @@ func (m *extractAudioWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.hasAudio = msg.hasAudio
 		m.audioBits = msg.bits
 		m.audioFmt = msg.sampleFmt
+		if msg.streamIndex != nil {
+			m.audioStream = *msg.streamIndex
+		}
 		if !m.hasAudio {
 			m.err = "no audio stream found in this file"
 		}

@@ -11,6 +11,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/fsx8/ffwiz/internal/execx"
+	ffx "github.com/fsx8/ffwiz/internal/ffmpeg"
 	ffprobe "github.com/fsx8/ffwiz/internal/ffprobe"
 )
 
@@ -48,7 +49,7 @@ func TestMergeExecTail(t *testing.T) {
 		{nil, []string{"x", "y"}, []string{"x", "y"}},
 		// Middle lines dropped, but both end at the same final line:
 		// the tail must not be appended whole (would duplicate).
-		{[]string{"L20", "L190", "L200"}, []string{"L151", "L190", "L200"}, []string{"L20", "L190", "L200"}},
+		{[]string{"L20", "L190", "L200"}, []string{"L151", "L190", "L200"}, []string{"L20", "L151", "L190", "L200"}},
 	}
 	for _, c := range cases {
 		got := mergeExecTail(c.lines, c.tail)
@@ -347,11 +348,52 @@ func TestBatchCollisionCountsWithinRun(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, "a.mp4")
 	writeFile(t, dir, "a.mkv")
-	if got := countExistingOutputs(dir, "mkv"); got != 0 {
+	if got := countExistingOutputs(dir, "mkv", ffx.QualityHigh); got != 0 {
 		t.Fatalf("countExistingOutputs = %d, want 0 (collision renames to a_2_batch.mkv, nothing on disk yet)", got)
 	}
 	writeFile(t, dir, "a_batch.mkv")
-	if got := countExistingOutputs(dir, "mkv"); got != 1 {
+	if got := countExistingOutputs(dir, "mkv", ffx.QualityHigh); got != 1 {
 		t.Fatalf("countExistingOutputs = %d, want 1 (a_batch.mkv exists)", got)
+	}
+	// QualitySame skips already-MKV inputs in execution, so preflight
+	// must not reserve a name for them either.
+	dir2 := t.TempDir()
+	writeFile(t, dir2, "a.mkv")
+	writeFile(t, dir2, "a_batch.mkv")
+	if got := countExistingOutputs(dir2, "mkv", ffx.QualitySame); got != 0 {
+		t.Fatalf("countExistingOutputs(QualitySame) = %d, want 0 (a.mkv is skipped, reserves nothing)", got)
+	}
+	if got := countExistingOutputs(dir2, "mkv", ffx.QualityHigh); got != 1 {
+		t.Fatalf("countExistingOutputs(QualityHigh) = %d, want 1 (a_batch.mkv exists)", got)
+	}
+}
+
+// An untouched comment whose stored value contains a newline was
+// prefilled sanitized ("line1line2"); saving must not rewrite it
+// stripped, and a newline-only comment must not turn into a deletion.
+func TestMetadataUntouchedSanitizedCommentPreserved(t *testing.T) {
+	m := newMetadataWizard(Config{}, "a.flac")
+	m.op = "edit"
+	m.step = "probing"
+	m.probing = true
+	m.Update(metadataProbeMsg{tags: map[string]string{
+		"TITLE":   "Song",
+		"COMMENT": "line one\nline two",
+	}})
+	tags := m.collectedTags()
+	if _, ok := tags["comment"]; ok {
+		t.Fatalf("untouched sanitized comment must not be rewritten, got %#v", tags)
+	}
+	if tags["title"] != "Song" {
+		t.Fatalf("clean untouched title keeps emit-always contract, got %#v", tags)
+	}
+
+	m2 := newMetadataWizard(Config{}, "a.flac")
+	m2.op = "edit"
+	m2.step = "probing"
+	m2.probing = true
+	m2.Update(metadataProbeMsg{tags: map[string]string{"COMMENT": "\n"}})
+	if _, ok := m2.collectedTags()["comment"]; ok {
+		t.Fatalf("newline-only comment must not become a deletion, got %#v", m2.collectedTags())
 	}
 }

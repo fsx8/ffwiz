@@ -123,7 +123,7 @@ func (p *prober) formatStartTime(ctx context.Context, path string) (float64, err
 
 func hasKeyframeAtOrBefore(kfs []float64, t float64) bool {
 	for _, kf := range kfs {
-		if kf <= t+startShiftEps {
+		if kf <= t {
 			return true
 		}
 	}

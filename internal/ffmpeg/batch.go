@@ -31,6 +31,7 @@ func BatchOutputName(inputPath, format string) string {
 type BatchStreamInfo struct {
 	VideoCodecs    []string
 	AudioCodecs    []string
+	AudioLayouts   []string // channel layouts parallel to AudioCodecs
 	SubtitleCodecs []string
 }
 
@@ -77,6 +78,13 @@ func BuildBatchConvertCmd(inputPath, outputPath, format string, quality BatchVid
 				// cuts encode times measurably at equal quality.
 				args = append(args, "-c:v", "libvpx-vp9", "-crf", webmCRF(quality), "-b:v", "0", "-row-mt", "1")
 				args = appendAudio(args, hasAudio, "libopus", "128k")
+				// libopus rejects 5.1(side): relabel just those streams
+				// to plain 5.1 (side positions map to rear).
+				for i, layout := range streams.AudioLayouts {
+					if layout == "5.1(side)" {
+						args = append(args, fmt.Sprintf("-filter:a:%d", i), "aformat=channel_layouts=5.1")
+					}
+				}
 			} else {
 				args = append(args, "-c:v", "libx264", "-crf", h264CRF(quality), "-pix_fmt", "yuv420p")
 				args = appendAudio(args, hasAudio, "aac", "192k")

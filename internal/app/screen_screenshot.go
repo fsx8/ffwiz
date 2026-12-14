@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -229,10 +230,12 @@ func (m *screenshotWizard) run() (tea.Model, tea.Cmd) {
 	}
 	// Pass the canonical rendering of the parsed timestamp, not the raw
 	// user text: ParseTimeSpec accepts forms ffmpeg's -ss rejects
-	// (scientific notation, hex floats).
+	// (scientific notation, hex floats). Plain seconds with full
+	// precision (no millisecond rounding — that could move the grab
+	// to a neighbouring frame).
 	ts := m.ts
 	if sec, err := ffx.ParseTimeSpec(m.ts); err == nil {
-		ts = ffx.FormatTimeSpec(sec)
+		ts = strconv.FormatFloat(sec, 'f', -1, 64)
 	}
 	cmd := ffx.BuildScreenshotCmd(m.filePath, ts, outPath)
 	// A single-frame grab has no meaningful output length: pin an

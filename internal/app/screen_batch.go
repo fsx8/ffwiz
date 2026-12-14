@@ -341,14 +341,14 @@ func newBatchRun(cfg Config, dir, format string, quality ffx.BatchVideoQuality) 
 		progCh:     make(chan batchProgMsg, 64),
 		exitCh:     make(chan struct{}),
 		probeT:     probeTimeout,
-		overwrites: countExistingOutputs(dir, format),
+		overwrites: countExistingOutputs(dir, format, quality),
 		style:      lipgloss.NewStyle().Padding(1, 2),
 	}
 }
 
 // countExistingOutputs reports how many of the batch outputs the run is
 // about to create already exist (they will be overwritten with -y).
-func countExistingOutputs(dir, format string) int {
+func countExistingOutputs(dir, format string, quality ffx.BatchVideoQuality) int {
 	files, err := media.ListMediaFiles(dir)
 	if err != nil {
 		return 0
@@ -357,6 +357,13 @@ func countExistingOutputs(dir, format string) int {
 	used := map[string]bool{}
 	for _, f := range files {
 		if isOwnBatchOutput(f) {
+			continue
+		}
+		// Mirror the run loop's up-front skips so name reservations
+		// match what execution will claim. (Probe-based skips —
+		// no audio/video — cannot be known before probing and may
+		// still make the count an over-estimate.)
+		if strings.TrimPrefix(strings.ToLower(filepath.Ext(f)), ".") == format && skipsConversion(format, quality) {
 			continue
 		}
 		// Simulate the run's final names (including collision
@@ -407,7 +414,7 @@ func removePartialBatchOutput(path string, existed bool, modTime time.Time) {
 	if err != nil {
 		return
 	}
-	if existed && !fi.ModTime().After(modTime) {
+	if existed && fi.ModTime().Equal(modTime) {
 		return
 	}
 	_ = os.Remove(path)
@@ -851,9 +858,14 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 				}
 				_, onProg = newTracker()
 				args = ffx.AddProgressArgs(ffx.BuildGifFromPaletteCmd(inPath, palette, outPath).Args)
-				if _, err := cfg.Runner.RunStreaming(m.ctx, execx.Cmd{Name: "ffmpeg", Args: args}, onProg, stderrLog); err != nil {
+				if exitCode, err := cfg.Runner.RunStreaming(m.ctx, execx.Cmd{Name: "ffmpeg", Args: args}, onProg, stderrLog); err != nil {
 					removePalette()
-					removePartialBatchOutput(outPath, outExisted, outModTime)
+					// Exit 0 with an error is ErrWaitDelay (a
+					// grandchild held the pipes): the output is
+					// complete and must survive, as in finishRun.
+					if exitCode != 0 {
+						removePartialBatchOutput(outPath, outExisted, outModTime)
+					}
 					failCount++
 					last = "failed gif for " + f
 					m.logf("batch: gif conversion failed for %s: %v", inPath, err)
@@ -876,8 +888,10 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 			cmd := ffx.BuildBatchConvertCmd(inPath, outPath, format, quality, hasAudio, info)
 			_, onProg := newTracker()
 			args := ffx.AddProgressArgs(cmd.Args)
-			if _, err := cfg.Runner.RunStreaming(m.ctx, execx.Cmd{Name: "ffmpeg", Args: args}, onProg, stderrLog); err != nil {
-				removePartialBatchOutput(outPath, outExisted, outModTime)
+			if exitCode, err := cfg.Runner.RunStreaming(m.ctx, execx.Cmd{Name: "ffmpeg", Args: args}, onProg, stderrLog); err != nil {
+				if exitCode != 0 {
+					removePartialBatchOutput(outPath, outExisted, outModTime)
+				}
 				failCount++
 				last = "failed " + f
 				m.logf("batch: conversion failed for %s: %v", inPath, err)
@@ -915,6 +929,7 @@ func batchStreamInfo(res *ffprobe.ProbeResult) ffx.BatchStreamInfo {
 	}
 	for _, s := range res.StreamsOfType("audio") {
 		info.AudioCodecs = append(info.AudioCodecs, s.CodecName)
+		info.AudioLayouts = append(info.AudioLayouts, s.ChannelLayout)
 	}
 	for _, s := range res.StreamsOfType("subtitle") {
 		info.SubtitleCodecs = append(info.SubtitleCodecs, s.CodecName)

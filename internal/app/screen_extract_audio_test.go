@@ -59,7 +59,7 @@ func TestExtractAudio_HappyPathRunsExtractCmd(t *testing.T) {
 
 	_, cmd := m.Update(keyMsg("enter")) // output -> exec
 	em := execOfPush(t, cmd)
-	wantCmd := ffx.BuildExtractAudioCmd(in, "mp3", filepath.Join(dir, "clip_audio.mp3"))
+	wantCmd := ffx.BuildExtractAudioCmd(in, "mp3", filepath.Join(dir, "clip_audio.mp3"), 1)
 	if !sameArgs(em.cmd.Args, wantCmd.Args) {
 		t.Fatalf("exec args:\ngot  %#v\nwant %#v", em.cmd.Args, wantCmd.Args)
 	}

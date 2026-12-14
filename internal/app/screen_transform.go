@@ -25,7 +25,8 @@ type transformProbeMsg struct {
 	stream *ffprobe.Stream  // nil when no playable video stream was found
 	layout ffx.StreamLayout // probed stream layout for the explicit mapping
 	err    error
-	seq    int // probe sequence this result belongs to (0 = synthetic)
+	seq    int              // probe sequence this result belongs to (0 = synthetic)
+	owner  *transformWizard // launching wizard; cross-instance results are dropped
 }
 
 type transformWizard struct {
@@ -253,7 +254,7 @@ func (m *transformWizard) probeCmd() tea.Cmd {
 	m.probeSeq++
 	seq := m.probeSeq
 	if prober == nil {
-		return func() tea.Msg { return transformProbeMsg{err: errors.New("no prober available"), seq: seq} }
+		return func() tea.Msg { return transformProbeMsg{err: errors.New("no prober available"), seq: seq, owner: m} }
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	m.probeCancel = cancel
@@ -261,16 +262,16 @@ func (m *transformWizard) probeCmd() tea.Cmd {
 		defer cancel()
 		res, err := prober.Probe(ctx, path)
 		if err != nil {
-			return transformProbeMsg{err: err, seq: seq}
+			return transformProbeMsg{err: err, seq: seq, owner: m}
 		}
 		if s := res.FirstVideo(); s != nil {
 			// ffprobe reports coded dimensions; ffmpeg autorotates before
 			// filters run, so the crop prefill/validation must use the
 			// displayed frame size.
 			w, h := s.DisplayDims()
-			return transformProbeMsg{width: w, height: h, stream: s, layout: streamLayout(res), seq: seq}
+			return transformProbeMsg{width: w, height: h, stream: s, layout: streamLayout(res), seq: seq, owner: m}
 		}
-		return transformProbeMsg{err: errors.New("no video stream"), seq: seq}
+		return transformProbeMsg{err: errors.New("no video stream"), seq: seq, owner: m}
 	}
 }
 
@@ -285,6 +286,9 @@ func (m *transformWizard) probeCmd() tea.Cmd {
 func (m *transformWizard) applyProbe(msg transformProbeMsg) (tea.Model, tea.Cmd) {
 	if m.step != "probing" || !m.probing {
 		return m, nil
+	}
+	if msg.owner != nil && msg.owner != m {
+		return m, nil // stale: launched by a popped wizard instance
 	}
 	if msg.seq != 0 && msg.seq != m.probeSeq {
 		return m, nil // stale: a newer probe superseded this result

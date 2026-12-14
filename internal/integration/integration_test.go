@@ -401,7 +401,7 @@ func TestExtractAudioFormats(t *testing.T) {
 	for format, codec := range cases {
 		t.Run(format, func(t *testing.T) {
 			out := filepath.Join(t.TempDir(), "audio."+format)
-			cmd := ffx.BuildExtractAudioCmd(fx(t, "basic.mp4"), format, out)
+			cmd := ffx.BuildExtractAudioCmd(fx(t, "basic.mp4"), format, out, -1)
 			runFFmpeg(t, 2*time.Minute, cmd.Args)
 			res := probeFile(t, out)
 			if got := len(streamsOfType(res, "video")); got != 0 {
@@ -427,7 +427,7 @@ func joinTargetFromFirst(t *testing.T, path string) ffx.JoinTargets {
 	t.Helper()
 	res := probeFile(t, path)
 	v := firstStream(t, res, "video")
-	target := ffx.JoinTargets{Width: v.Width, Height: v.Height}
+	target := ffx.JoinTargets{Width: v.Width, Height: v.Height, FPS: v.RFrameRate}
 	if a := streamsOfType(res, "audio"); len(a) > 0 {
 		target.SampleRate = a[0].SampleRate
 	}
