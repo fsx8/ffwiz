@@ -11,13 +11,15 @@ type JoinTargets struct {
 	Width      int
 	Height     int
 	SampleRate string
-	// FPS is the first input's frame rate ("30/1", "30000/1001", …);
-	// when set, every segment is normalized to it with the fps filter
-	// before concat. Concat on older ffmpeg (4.4) hangs in a duplicated-
+	// FPS is the first input's AVERAGE frame rate ("30/1",
+	// "30000/1001", … — never RFrameRate, which for VFR streams is an
+	// LCM of the stream's rates and would multiply frames); when set,
+	// every segment is normalized to it with the fps filter before
+	// concat. Concat on older ffmpeg (4.4) hangs in a duplicated-
 	// frame explosion when segments carry different frame rates/
 	// timebases — the fps normalization makes the join work there and
-	// yields a clean CFR output on newer versions too. Empty keeps the
-	// historical per-segment frame rates.
+	// yields a clean CFR output on newer versions too. Empty (unknown
+	// average rate) keeps the historical per-segment frame rates.
 	FPS string
 }
 

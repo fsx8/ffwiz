@@ -397,3 +397,27 @@ func TestMetadataUntouchedSanitizedCommentPreserved(t *testing.T) {
 		t.Fatalf("newline-only comment must not become a deletion, got %#v", m2.collectedTags())
 	}
 }
+
+// The join fps target must be the first input's AVERAGE frame rate:
+// RFrameRate on a VFR stream is an LCM of its rates (e.g. 150 for
+// 25/30fps content) and would multiply frames through the fps filter.
+// Unknown average (0/0) leaves the target unset (no normalization).
+func TestJoinProbeTargetUsesAverageFrameRate(t *testing.T) {
+	probe := func(avg string) string {
+		t.Helper()
+		res := &ffprobe.ProbeResult{Streams: []ffprobe.Stream{
+			{Index: 0, CodecType: "video", CodecName: "h264", Width: 640, Height: 480, RFrameRate: "150/1", AvgFrameRate: avg, SampleAspectRatio: "1:1"},
+			{Index: 1, CodecType: "audio", CodecName: "aac", SampleRate: "48000"},
+		}}
+		cfg := Config{Prober: &fakeProber{results: map[string]*ffprobe.ProbeResult{"a.mp4": res}}}
+		m := newJoinWizard(cfg, ".")
+		msg, _ := m.probeCmd([]string{"a.mp4"})().(joinProbeMsg)
+		return msg.target.FPS
+	}
+	if got := probe("30/1"); got != "30/1" {
+		t.Fatalf("target FPS = %q, want 30/1 (average, not the 150 LCM)", got)
+	}
+	if got := probe("0/0"); got != "" {
+		t.Fatalf("target FPS = %q, want empty for unknown average (no RFrameRate fallback)", got)
+	}
+}
