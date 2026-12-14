@@ -34,7 +34,7 @@ func newActionMenu(cfg Config, filePath string) *actionMenuModel {
 		actionItem{title: "Resize Video", desc: "Scale to 480p-2160p or custom size", kind: "resize"},
 		actionItem{title: "Rotate / Flip / Crop", desc: "Rotate 90/180/270, mirror, or crop", kind: "transform"},
 		actionItem{title: "Compress Video", desc: "Shrink with a CRF quality preset", kind: "compress"},
-		actionItem{title: "Speed / Reverse / Mute", desc: "Change speed, play backwards, or remove audio", kind: "effects"},
+		actionItem{title: "Speed / Reverse / Mute / Loudness", desc: "Change speed, reverse, mute, or normalize loudness", kind: "effects"},
 		actionItem{title: "Take Screenshot", desc: "Grab a single frame as png/jpg", kind: "screenshot"},
 		actionItem{title: "Edit Metadata", desc: "Edit title/artist/comment or strip all tags", kind: "metadata"},
 		actionItem{title: "Back", kind: "back"},

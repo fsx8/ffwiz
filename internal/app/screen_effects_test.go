@@ -542,3 +542,56 @@ func TestEffectsWizard_SpeedShowsHDRNote(t *testing.T) {
 		t.Fatal("the output view should render the HDR note")
 	}
 }
+
+func TestEffectsWizard_LoudnormHappyPathAndNoAudioReject(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "clip.mkv")
+	cfg := Config{Prober: &fakeProber{results: map[string]*ffprobe.ProbeResult{in: multiAudioResult(2)}}}
+	m := newEffectsWizard(cfg, in)
+
+	// Select "Normalize Loudness…" (index 3).
+	for i := 0; i < 3; i++ {
+		m.Update(keyMsg("down"))
+	}
+	m.Update(keyMsg("enter")) // -> loudnorm preset list
+	if m.step != "loudnorm" {
+		t.Fatalf("expected loudnorm step, got %q", m.step)
+	}
+	m.Update(keyMsg("down")) // -14 LUFS
+	_, cmd := m.Update(keyMsg("enter"))
+	if m.step != "probing" {
+		t.Fatalf("expected probing step, got %q", m.step)
+	}
+	m.Update(effectsProbeOf(t, cmd))
+	if m.step != "output" {
+		t.Fatalf("expected output step, got %q", m.step)
+	}
+	if got, want := m.out.Value(), "clip_normalized.mkv"; got != want {
+		t.Fatalf("output prefill = %q, want %q", got, want)
+	}
+	if !strings.Contains(m.View(), "single-pass dynamic loudnorm") {
+		t.Fatalf("output view must note dynamic single-pass mode:\n%s", m.View())
+	}
+
+	_, runCmd := m.Update(keyMsg("enter"))
+	em := execOfPush(t, runCmd)
+	if got := flagValue(em.cmd.Args, "-c:v"); got != "copy" {
+		t.Fatalf("loudnorm must copy video, got -c:v %q", got)
+	}
+	if !strings.Contains(flagValue(em.cmd.Args, "-filter_complex"), "loudnorm=I=-14:TP=-1.5:LRA=11") {
+		t.Fatalf("missing -14 LUFS loudnorm filter: %#v", em.cmd.Args)
+	}
+
+	// Video-only file without audio is rejected cleanly.
+	noAudio := &ffprobe.ProbeResult{Streams: []ffprobe.Stream{{Index: 0, CodecType: "video", CodecName: "h264"}}}
+	m2 := newEffectsWizard(Config{Prober: &fakeProber{results: map[string]*ffprobe.ProbeResult{in: noAudio}}}, in)
+	for i := 0; i < 3; i++ {
+		m2.Update(keyMsg("down"))
+	}
+	m2.Update(keyMsg("enter"))
+	_, cmd2 := m2.Update(keyMsg("enter"))
+	m2.Update(effectsProbeOf(t, cmd2))
+	if m2.step != "loudnorm" || !strings.Contains(m2.err, "no audio") {
+		t.Fatalf("video-only file must be rejected on loudnorm, got step=%q err=%q", m2.step, m2.err)
+	}
+}

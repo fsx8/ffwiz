@@ -27,6 +27,12 @@ func MuteOutputName(inputPath string) string {
 	return transformOutputName(inputPath, "muted")
 }
 
+// LoudnormOutputName derives the default output name for a loudness-normalized
+// copy: <base>_normalized<ext>, e.g. clip.mp4 -> clip_normalized.mp4.
+func LoudnormOutputName(inputPath string) string {
+	return transformOutputName(inputPath, "normalized")
+}
+
 // formatTempo renders an atempo value with at least one decimal, matching
 // the canonical filter spelling (2 -> "2.0", 0.5 -> "0.5").
 func formatTempo(v float64) string {
@@ -304,4 +310,62 @@ func BuildMuteCmd(inputPath, outputPath string) Cmd {
 		"-y", outputPath,
 	)
 	return Cmd{Args: args}
+}
+
+// BuildLoudnormCmd applies single-pass dynamic EBU R128 loudness normalization
+// (ffmpeg's loudnorm filter) to every audio track while stream-copying video,
+// subtitles, and (for .mkv) attachments. Single-pass loudnorm runs in dynamic
+// mode (approximate compared to two-pass measured linear mode, which requires
+// an extra full-file analysis pass). When hasVideo is false, the video and
+// subtitle maps are omitted so audio-only files work cleanly.
+//
+// Zero values for targetI, targetTP, or targetLRA fall back to standard
+// streaming defaults (I=-16 LUFS, TP=-1.5 dBTP, LRA=11 LU). Non-finite values
+// return a zero Cmd.
+func BuildLoudnormCmd(inputPath string, hasVideo bool, audioStreams int, targetI, targetTP, targetLRA float64, outputPath string) Cmd {
+	if math.IsNaN(targetI) || math.IsInf(targetI, 0) ||
+		math.IsNaN(targetTP) || math.IsInf(targetTP, 0) ||
+		math.IsNaN(targetLRA) || math.IsInf(targetLRA, 0) {
+		return Cmd{}
+	}
+	if targetI == 0 {
+		targetI = -16
+	}
+	if targetTP == 0 {
+		targetTP = -1.5
+	}
+	if targetLRA == 0 {
+		targetLRA = 11
+	}
+	n := audioStreamCount(true, audioStreams)
+	filter := fmt.Sprintf("loudnorm=I=%s:TP=%s:LRA=%s",
+		strconv.FormatFloat(targetI, 'f', -1, 64),
+		strconv.FormatFloat(targetTP, 'f', -1, 64),
+		strconv.FormatFloat(targetLRA, 'f', -1, 64),
+	)
+	audioCodec := reencodeAudioCodecFor(outputPath, "aac")
+
+	args := []string{
+		"-i", inputPath,
+		"-filter_complex", audioFilterChains(filter, n),
+	}
+	if hasVideo {
+		args = append(args, "-map", "0:V?")
+	}
+	args = appendAudioMaps(args, n)
+	if hasVideo {
+		args = append(args, "-map", "0:s?")
+		if strings.EqualFold(filepath.Ext(outputPath), ".mkv") {
+			args = append(args, "-map", "0:t?", "-c:t", "copy")
+		}
+		args = append(args, "-c:v", "copy")
+	}
+	args = append(args, "-c:a", audioCodec)
+	if audioCodec != "flac" && audioCodec != "pcm_s16le" {
+		args = append(args, "-b:a", "192k")
+	}
+	if hasVideo {
+		args = append(args, "-c:s", "copy")
+	}
+	return Cmd{Args: append(args, "-y", outputPath)}
 }
