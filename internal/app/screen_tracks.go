@@ -101,6 +101,7 @@ type tracksWizard struct {
 	addHasSub       bool
 	addNeedsCharenc bool
 	addMetaFocus    int
+	copyStatus      string
 
 	style lipgloss.Style
 	w, h  int
@@ -209,6 +210,7 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch m.step {
 			case "confirm":
 				m.guard.armedFor = ""
+				m.copyStatus = ""
 				m.err = ""
 				m.step = "output"
 				m.out.Focus()
@@ -373,8 +375,12 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 				return m, push(newExecScreen(m.cfg, "Converting…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, m.dur))
+			case "c":
+				m.copyStatus = copyCommand(m.cfg, m.previewCommand())
+				return m, nil
 			case "n":
 				m.guard.armedFor = ""
+				m.copyStatus = ""
 				m.step = "tracks"
 				return m, nil
 			}
@@ -911,7 +917,11 @@ func (m *tracksWizard) View() string {
 		cmdStr := m.previewCommand()
 		errLine := renderErrLine(m.err)
 		warnLine := renderWarnLine(m.guard)
-		return m.style.Render("Generated command:\n\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(cmdStr) + errLine + warnLine + "\n\nEnter/Y to run • N to cancel • Esc to go back • q to quit")
+		copyLine := ""
+		if m.copyStatus != "" {
+			copyLine = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Render(sanitizeDisplay(m.copyStatus))
+		}
+		return m.style.Render("Generated command:\n\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(sanitizeDisplay(cmdStr)) + errLine + warnLine + copyLine + "\n\nEnter/Y to run • C copy cmd • N to cancel • Esc to go back • q to quit")
 	default:
 		return m.style.Render(m.tracksView())
 	}
@@ -1123,5 +1133,5 @@ func (m *tracksWizard) previewCommand() string {
 	if cmd == nil {
 		return "ffmpeg (no output; all tracks removed)"
 	}
-	return strings.Join(cmd.FullArgs(), " ")
+	return execx.Cmd{Name: "ffmpeg", Args: cmd.Args}.String()
 }

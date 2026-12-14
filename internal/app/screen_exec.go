@@ -81,9 +81,10 @@ type execModel struct {
 	probing   bool
 	startedAt time.Time
 
-	running bool
-	done    *execDoneMsg
-	style   lipgloss.Style
+	running    bool
+	done       *execDoneMsg
+	copyStatus string
+	style      lipgloss.Style
 
 	// expectedTotal pins the progress-bar total when the caller knows it
 	// better than flag parsing can (output-side -ss/-to, side inputs).
@@ -425,6 +426,9 @@ func (m *execModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.done != nil {
 				return m, pop()
 			}
+		case "y", "c":
+			m.copyStatus = copyCommand(m.cfg, m.cmd.String())
+			return m, nil
 		}
 	case spinner.TickMsg:
 		if m.running {
@@ -499,15 +503,18 @@ func (m *execModel) View() string {
 	footer := ""
 	switch {
 	case m.running:
-		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(m.spin.View()+" Running… (Esc cancels • ↑/↓ scroll • q quits)")
+		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(m.spin.View()+" Running… (Esc cancels • ↑/↓ scroll • c/y copy cmd • q quits)")
 	case m.done == nil:
 		footer = ""
 	case m.done.err != nil && m.wasCancelled():
-		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("Cancelled.\nEnter to go back • q to quit")
+		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("Cancelled.\nEnter to go back • c/y copy cmd • q to quit")
 	case m.done.err != nil:
-		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Failed: "+m.done.err.Error()+"\nEnter to go back • q to quit")
+		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Failed: "+m.done.err.Error()+"\nEnter to go back • c/y copy cmd • q to quit")
 	default:
-		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render("Done.\nEnter to go back • q to quit")
+		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render("Done.\nEnter to go back • c/y copy cmd • q to quit")
+	}
+	if m.copyStatus != "" {
+		footer += "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Render(sanitizeDisplay(m.copyStatus))
 	}
 
 	return m.style.Render(header + m.vp.View() + footer)

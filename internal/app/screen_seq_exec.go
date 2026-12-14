@@ -290,6 +290,9 @@ func (m *seqExecModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.done != nil {
 				return m, pop()
 			}
+		case "y", "c":
+			m.status = copyCommand(m.cfg, m.allCommandsText())
+			return m, nil
 		}
 	case spinner.TickMsg:
 		if m.running {
@@ -365,15 +368,15 @@ func (m *seqExecModel) View() string {
 	footer := ""
 	switch {
 	case m.running:
-		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(m.spin.View()+" Running… (Esc cancels • ↑/↓ scroll • q quits)")
+		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(m.spin.View()+" Running… (Esc cancels • ↑/↓ scroll • c/y copy cmd • q quits)")
 	case m.done == nil:
 		footer = ""
 	case m.done.err != nil && m.wasCancelled():
-		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("Cancelled.\nEnter to go back • q to quit")
+		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("Cancelled.\nEnter to go back • c/y copy cmd • q to quit")
 	case m.done.err != nil:
-		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Failed: "+sanitizeDisplay(m.done.err.Error())+"\nEnter to go back • q to quit")
+		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Failed: "+sanitizeDisplay(m.done.err.Error())+"\nEnter to go back • c/y copy cmd • q to quit")
 	default:
-		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render("Done.\nEnter to go back • q to quit")
+		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render("Done.\nEnter to go back • c/y copy cmd • q to quit")
 	}
 	if m.status != "" {
 		footer += "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Render(sanitizeDisplay(m.status))

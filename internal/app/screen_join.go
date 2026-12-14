@@ -65,8 +65,9 @@ type joinWizard struct {
 	guard       overwriteGuard
 	probeCancel context.CancelFunc // cancels an in-flight join probe on Esc
 
-	step string // "select" | "output" | "probing" | "confirm"
-	err  string
+	step       string // "select" | "output" | "probing" | "confirm"
+	err        string
+	copyStatus string
 
 	inputs   []ffx.JoinInput
 	target   ffx.JoinTargets
@@ -169,6 +170,11 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.step = "confirm"
 		return m, nil
 	case tea.KeyMsg:
+		if m.step == "confirm" && msg.String() == "c" {
+			cmd := ffx.BuildJoinCmd(m.inputs, m.outputPath(), m.target)
+			m.copyStatus = copyCommand(m.cfg, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}.String())
+			return m, nil
+		}
 		filtering := m.step == "select" && filterActive(m.list)
 		typing := m.step == "output" && textInputFocused(m.out)
 
@@ -195,6 +201,7 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch m.step {
 			case "confirm":
 				m.guard.armedFor = ""
+				m.copyStatus = ""
 				m.step = "output"
 				m.out.Focus()
 				return m, textinput.Blink
@@ -340,12 +347,15 @@ func (m *joinWizard) confirmView() string {
 
 	cmd := ffx.BuildJoinCmd(m.inputs, m.outputPath(), m.target)
 	sb.WriteString("\n" + lipgloss.NewStyle().Bold(true).Render("Command:") + "\n")
-	sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(strings.Join(cmd.FullArgs(), " ")) + "\n")
+	sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(sanitizeDisplay(execx.Cmd{Name: "ffmpeg", Args: cmd.Args}.String())) + "\n")
 
 	if p := m.guard.armedFor; p != "" {
 		sb.WriteString(renderWarnLine(m.guard))
 	}
-	sb.WriteString("\n\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("Enter to run • Esc to go back • q to quit"))
+	if m.copyStatus != "" {
+		sb.WriteString("\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Render(sanitizeDisplay(m.copyStatus)))
+	}
+	sb.WriteString("\n\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("Enter to run • c copy cmd • Esc to go back • q to quit"))
 	return sb.String()
 }
 

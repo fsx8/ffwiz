@@ -16,12 +16,51 @@ type Cmd struct {
 	Args []string
 }
 
+// ShellQuote quotes a single argument for copy-paste into POSIX shells.
+// Simple tokens containing only [A-Za-z0-9_@%+=:,./-] pass through unquoted;
+// empty strings and tokens containing spaces, quotes, brackets, globs, or
+// shell metacharacters are single-quoted with embedded single quotes escaped.
+func ShellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isSafe := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '_' || c == '@' || c == '%' || c == '+' ||
+			c == '=' || c == ':' || c == ',' || c == '.' ||
+			c == '/' || c == '-'
+		if !isSafe {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	var b bytes.Buffer
+	b.Grow(len(s) + 2)
+	b.WriteByte('\'')
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\'' {
+			b.WriteString(`'\''`)
+		} else {
+			b.WriteByte(s[i])
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
 func (c Cmd) String() string {
 	var b bytes.Buffer
-	b.WriteString(c.Name)
+	b.WriteString(ShellQuote(c.Name))
 	for _, a := range c.Args {
 		b.WriteByte(' ')
-		b.WriteString(a)
+		b.WriteString(ShellQuote(a))
 	}
 	return b.String()
 }
