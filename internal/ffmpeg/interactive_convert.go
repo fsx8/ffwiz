@@ -107,9 +107,15 @@ func BuildInteractiveConvertCmd(inputPath, outputPath string, tracks []Track, ac
 	// was removed or dropped never get a needless -i.
 	inputs := []string{inputPath}
 	slots := map[string]int{}
+	inputCharenc := map[string]string{}
 	for _, ot := range kept {
 		if !ot.external(inputPath) {
 			continue
+		}
+		if ot.track.SubCharenc != "" {
+			if _, ok := inputCharenc[ot.track.SourceFile]; !ok {
+				inputCharenc[ot.track.SourceFile] = ot.track.SubCharenc
+			}
 		}
 		if _, seen := slots[ot.track.SourceFile]; seen {
 			continue
@@ -119,7 +125,12 @@ func BuildInteractiveConvertCmd(inputPath, outputPath string, tracks []Track, ac
 	}
 
 	var args []string
-	for _, in := range inputs {
+	for idx, in := range inputs {
+		if idx > 0 {
+			if enc := inputCharenc[in]; enc != "" {
+				args = append(args, "-sub_charenc", enc)
+			}
+		}
 		args = append(args, "-i", in)
 	}
 	for _, group := range [][]outTrack{videos, audios, subs} {
@@ -242,27 +253,46 @@ func appendVideoArgs(args []string, outIndex int, ot outTrack, tagHVC1 bool) []s
 
 func appendAudioArgs(args []string, outIndex int, ot outTrack) []string {
 	if !ot.convert {
-		return append(args, fmt.Sprintf("-c:a:%d", outIndex), "copy")
-	}
-	args = append(args, fmt.Sprintf("-c:a:%d", outIndex), ot.final)
-	switch ot.final {
-	case "aac", "libmp3lame", "libvorbis":
-		args = append(args, fmt.Sprintf("-b:a:%d", outIndex), "192k")
-	case "libopus":
-		args = append(args, fmt.Sprintf("-b:a:%d", outIndex), "160k")
-		// libopus rejects 5.1(side); relabel that stream to plain 5.1.
-		if ot.track.ChannelLayout == "5.1(side)" {
-			args = append(args, fmt.Sprintf("-filter:a:%d", outIndex), "aformat=channel_layouts=5.1")
+		args = append(args, fmt.Sprintf("-c:a:%d", outIndex), "copy")
+	} else {
+		args = append(args, fmt.Sprintf("-c:a:%d", outIndex), ot.final)
+		switch ot.final {
+		case "aac", "libmp3lame", "libvorbis":
+			args = append(args, fmt.Sprintf("-b:a:%d", outIndex), "192k")
+		case "libopus":
+			args = append(args, fmt.Sprintf("-b:a:%d", outIndex), "160k")
+			// libopus rejects 5.1(side); relabel that stream to plain 5.1.
+			if ot.track.ChannelLayout == "5.1(side)" {
+				args = append(args, fmt.Sprintf("-filter:a:%d", outIndex), "aformat=channel_layouts=5.1")
+			}
 		}
 	}
-	return args
+	return appendStreamMetadataArgs(args, "a", outIndex, ot.track)
 }
 
 func appendSubtitleArgs(args []string, outIndex int, ot outTrack) []string {
 	if !ot.convert {
-		return append(args, fmt.Sprintf("-c:s:%d", outIndex), "copy")
+		args = append(args, fmt.Sprintf("-c:s:%d", outIndex), "copy")
+	} else {
+		// ot.final is already a clean codec name: CleanCodecChoice resolves the
+		// user-facing labels and NormalizeCodecForContainer adapts the result.
+		args = append(args, fmt.Sprintf("-c:s:%d", outIndex), ot.final)
 	}
-	// ot.final is already a clean codec name: CleanCodecChoice resolves the
-	// user-facing labels and NormalizeCodecForContainer adapts the result.
-	return append(args, fmt.Sprintf("-c:s:%d", outIndex), ot.final)
+	return appendStreamMetadataArgs(args, "s", outIndex, ot.track)
+}
+
+// appendStreamMetadataArgs emits deterministic per-stream metadata and
+// disposition flags for tracks carrying explicit language/title/default
+// settings (populated when importing external tracks).
+func appendStreamMetadataArgs(args []string, typeSpec string, outIndex int, t Track) []string {
+	if lang := strings.TrimSpace(t.Language); lang != "" {
+		args = append(args, fmt.Sprintf("-metadata:s:%s:%d", typeSpec, outIndex), "language="+lang)
+	}
+	if title := strings.TrimSpace(t.Title); title != "" {
+		args = append(args, fmt.Sprintf("-metadata:s:%s:%d", typeSpec, outIndex), "title="+title)
+	}
+	if t.Default {
+		args = append(args, fmt.Sprintf("-disposition:%s:%d", typeSpec, outIndex), "default")
+	}
+	return args
 }

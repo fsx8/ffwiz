@@ -3,11 +3,14 @@ package app
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/spinner"
@@ -79,16 +82,25 @@ type tracksWizard struct {
 	vp            viewport.Model // scrolls the track list; keys stay with Update
 
 	// Add-track browser (step "add"): browses for external subtitle/audio
-	// files and probes the picked one asynchronously before appending its
-	// streams as new tracks.
-	addDir     string
-	addList    list.Model
-	addListW   int // kept across refreshes so navigation preserves the size
-	addListH   int
-	probing    bool // an add probe is in flight; later results are stale
-	addCancel  context.CancelFunc
-	addSeq     int    // increments per add probe; results carry it to be accepted
-	addingPath string // file being probed, named on the spinner line
+	// files and probes the picked one asynchronously before prompting for
+	// language/title/default metadata (step "add_meta").
+	addDir          string
+	addList         list.Model
+	addListW        int // kept across refreshes so navigation preserves the size
+	addListH        int
+	probing         bool // an add probe is in flight; later results are stale
+	addCancel       context.CancelFunc
+	addSeq          int    // increments per add probe; results carry it to be accepted
+	addingPath      string // file being probed, named on the spinner line
+	pendingAdd      []trackView
+	pendingAddPath  string
+	addLang         textinput.Model
+	addTitle        textinput.Model
+	addCharenc      textinput.Model
+	addDefault      bool
+	addHasSub       bool
+	addNeedsCharenc bool
+	addMetaFocus    int
 
 	style lipgloss.Style
 	w, h  int
@@ -101,15 +113,18 @@ func newTracksWizard(cfg Config, filePath string) *tracksWizard {
 	out := newPathInput()
 
 	return &tracksWizard{
-		cfg:      cfg,
-		filePath: filePath,
-		loading:  true,
-		spin:     sp,
-		actions:  map[int]ffx.TrackActionInfo{},
-		step:     "tracks",
-		out:      out,
-		addList:  newAddList(),
-		style:    lipgloss.NewStyle().Padding(1, 2),
+		cfg:        cfg,
+		filePath:   filePath,
+		loading:    true,
+		spin:       sp,
+		actions:    map[int]ffx.TrackActionInfo{},
+		step:       "tracks",
+		out:        out,
+		addList:    newAddList(),
+		addLang:    newShortInput("ISO-639-2, e.g. eng"),
+		addTitle:   newPathInput(),
+		addCharenc: newShortInput("e.g. CP1252 (blank = auto)"),
+		style:      lipgloss.NewStyle().Padding(1, 2),
 	}
 }
 
@@ -169,7 +184,8 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.addList.SetSize(m.addListW, m.addListH)
 		m.resizeViewport()
 	case tea.KeyMsg:
-		typing := m.step == "output" && textInputFocused(m.out)
+		typing := (m.step == "output" && textInputFocused(m.out)) ||
+			(m.step == "add_meta" && (textInputFocused(m.addLang) || textInputFocused(m.addTitle) || textInputFocused(m.addCharenc)))
 		switch msg.String() {
 		case "q":
 			if typing {
@@ -189,7 +205,7 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		case "esc":
 			// Esc walks exactly one step back along the flow
-			// (tracks -> output -> confirm; codec/add branch off tracks).
+			// (tracks -> output -> confirm; codec/add -> add_meta branch off tracks).
 			switch m.step {
 			case "confirm":
 				m.guard.armedFor = ""
@@ -207,6 +223,15 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.err = ""
 				m.codecBulk = false
 				m.step = "tracks"
+				return m, nil
+			case "add_meta":
+				m.pendingAdd = nil
+				m.pendingAddPath = ""
+				m.addLang.Blur()
+				m.addTitle.Blur()
+				m.addCharenc.Blur()
+				m.err = ""
+				m.step = "add"
 				return m, nil
 			case "add":
 				if filterActive(m.addList) {
@@ -275,17 +300,7 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.err = ""
-		first := len(m.tracks)
-		m.tracks = append(m.tracks, added...)
-		for i := first; i < len(m.tracks); i++ {
-			m.actions[i] = ffx.TrackActionInfo{Action: ffx.ActionKeep}
-		}
-		m.cursor = first // land on the first newly added entry
-		// Back to the tracks step so the NEW lines and the cursor
-		// landing are visible; `a` reopens the browser at the same
-		// directory for the next import.
-		m.step = "tracks"
-		return m, nil
+		return m.beginAddMeta(added, msg.path)
 	}
 
 	if m.loading {
@@ -297,6 +312,8 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateTracksStep(msg)
 	case "add":
 		return m.updateAddStep(msg)
+	case "add_meta":
+		return m.updateAddMetaStep(msg)
 	case "codec":
 		var cmd tea.Cmd
 		m.codecList, cmd = m.codecList.Update(msg)
@@ -629,11 +646,14 @@ func addedTracksFromProbe(res *ffprobe.ProbeResult, path string) []trackView {
 		}
 		out = append(out, trackView{
 			Track: ffx.Track{
-				Index:       s.Index,
-				Type:        ffx.TrackType(s.CodecType),
-				Codec:       s.CodecName,
-				SourceFile:  path,
-				SourceIndex: s.Index,
+				Index:         s.Index,
+				Type:          ffx.TrackType(s.CodecType),
+				Codec:         s.CodecName,
+				SourceFile:    path,
+				SourceIndex:   s.Index,
+				ChannelLayout: s.ChannelLayout,
+				Language:      s.Tags["language"],
+				Title:         s.Tags["title"],
 			},
 			SampleRate: s.SampleRate,
 			Channels:   s.Channels,
@@ -642,6 +662,186 @@ func addedTracksFromProbe(res *ffprobe.ProbeResult, path string) []trackView {
 		})
 	}
 	return out
+}
+
+// fileLooksNonUTF8 samples up to 64 KiB of a subtitle file and reports whether
+// it contains invalid UTF-8 byte sequences (e.g. Windows-1252/Latin-1 .srt).
+// Unreadable or empty files return false.
+func fileLooksNonUTF8(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf, err := io.ReadAll(io.LimitReader(f, 64*1024))
+	if err != nil || len(buf) == 0 {
+		return false
+	}
+	return !utf8.Valid(buf)
+}
+
+func (m *tracksWizard) beginAddMeta(added []trackView, path string) (tea.Model, tea.Cmd) {
+	m.pendingAdd = added
+	m.pendingAddPath = path
+	lang := strings.TrimSpace(added[0].Language)
+	if lang == "" {
+		lang = "und"
+	}
+	m.addLang.SetValue(lang)
+	m.addLang.CursorEnd()
+	m.addTitle.SetValue(strings.TrimSpace(added[0].Title))
+	m.addTitle.CursorEnd()
+	m.addDefault = false
+	m.addHasSub = false
+	for _, tv := range added {
+		if tv.Track.Type == ffx.TrackSubtitle {
+			m.addHasSub = true
+			break
+		}
+	}
+	m.addNeedsCharenc = m.addHasSub && strings.EqualFold(filepath.Ext(path), ".srt") && fileLooksNonUTF8(path)
+	if m.addNeedsCharenc {
+		m.addCharenc.SetValue("CP1252")
+		m.addCharenc.CursorEnd()
+	} else {
+		m.addCharenc.SetValue("")
+	}
+	m.addMetaFocus = 0
+	m.updateAddMetaFocus()
+	m.step = "add_meta"
+	return m, textinput.Blink
+}
+
+func (m *tracksWizard) addMetaFields() []string {
+	fields := []string{"lang", "title"}
+	if m.addHasSub {
+		fields = append(fields, "default")
+	}
+	if m.addNeedsCharenc {
+		fields = append(fields, "charenc")
+	}
+	return fields
+}
+
+func (m *tracksWizard) currentAddMetaField() string {
+	fields := m.addMetaFields()
+	if m.addMetaFocus < 0 || m.addMetaFocus >= len(fields) {
+		return "lang"
+	}
+	return fields[m.addMetaFocus]
+}
+
+func (m *tracksWizard) updateAddMetaFocus() {
+	m.addLang.Blur()
+	m.addTitle.Blur()
+	m.addCharenc.Blur()
+	switch m.currentAddMetaField() {
+	case "lang":
+		m.addLang.Focus()
+	case "title":
+		m.addTitle.Focus()
+	case "charenc":
+		m.addCharenc.Focus()
+	}
+}
+
+func (m *tracksWizard) updateAddMetaStep(msg tea.Msg) (tea.Model, tea.Cmd) {
+	fields := m.addMetaFields()
+	if km, ok := msg.(tea.KeyMsg); ok {
+		switch km.String() {
+		case "tab", "down":
+			m.addMetaFocus = focusStep(m.addMetaFocus, len(fields), 1)
+			m.updateAddMetaFocus()
+			return m, textinput.Blink
+		case "shift+tab", "up":
+			m.addMetaFocus = focusStep(m.addMetaFocus, len(fields), -1)
+			m.updateAddMetaFocus()
+			return m, textinput.Blink
+		case " ", "left", "right":
+			if m.currentAddMetaField() == "default" {
+				m.addDefault = !m.addDefault
+				return m, nil
+			}
+		case "enter":
+			return m.commitAddMeta()
+		}
+	}
+	var cmd tea.Cmd
+	switch m.currentAddMetaField() {
+	case "lang":
+		m.addLang, cmd = m.addLang.Update(msg)
+	case "title":
+		m.addTitle, cmd = m.addTitle.Update(msg)
+	case "charenc":
+		m.addCharenc, cmd = m.addCharenc.Update(msg)
+	}
+	return m, cmd
+}
+
+func (m *tracksWizard) commitAddMeta() (tea.Model, tea.Cmd) {
+	lang := strings.TrimSpace(m.addLang.Value())
+	if lang == "" {
+		lang = "und"
+	}
+	title := strings.TrimSpace(m.addTitle.Value())
+	charenc := ""
+	if m.addNeedsCharenc {
+		charenc = strings.TrimSpace(m.addCharenc.Value())
+	}
+	for i := range m.pendingAdd {
+		m.pendingAdd[i].Language = lang
+		m.pendingAdd[i].Track.Language = lang
+		m.pendingAdd[i].Title = title
+		m.pendingAdd[i].Track.Title = title
+		if m.pendingAdd[i].Track.Type == ffx.TrackSubtitle {
+			m.pendingAdd[i].Track.Default = m.addDefault
+			m.pendingAdd[i].Track.SubCharenc = charenc
+		}
+	}
+	first := len(m.tracks)
+	m.tracks = append(m.tracks, m.pendingAdd...)
+	for i := first; i < len(m.tracks); i++ {
+		m.actions[i] = ffx.TrackActionInfo{Action: ffx.ActionKeep}
+	}
+	m.cursor = first
+	m.pendingAdd = nil
+	m.pendingAddPath = ""
+	m.addLang.Blur()
+	m.addTitle.Blur()
+	m.addCharenc.Blur()
+	m.err = ""
+	m.step = "tracks"
+	return m, nil
+}
+
+func (m *tracksWizard) addMetaView() string {
+	bold := lipgloss.NewStyle().Bold(true)
+	muted := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	var sb strings.Builder
+	sb.WriteString(bold.Render("Imported Track Metadata") + "\n")
+	sb.WriteString(muted.Render("File: "+sanitizeDisplay(filepath.Base(m.pendingAddPath))) + "\n\n")
+	sb.WriteString("Language (ISO-639-2, e.g. eng, deu, und):\n" + m.addLang.View() + "\n\n")
+	sb.WriteString("Title (optional):\n" + m.addTitle.View() + "\n")
+	if m.addHasSub {
+		box := "[ ]"
+		if m.addDefault {
+			box = "[x]"
+		}
+		line := box + " Set as default subtitle track"
+		if m.currentAddMetaField() == "default" {
+			line = bold.Render("> " + line)
+		} else {
+			line = "  " + line
+		}
+		sb.WriteString("\n" + line + "\n")
+	}
+	if m.addNeedsCharenc {
+		sb.WriteString("\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("Note: subtitle file is not valid UTF-8.") + "\n")
+		sb.WriteString("Character encoding (-sub_charenc):\n" + m.addCharenc.View() + "\n")
+	}
+	sb.WriteString(renderErrLine(m.err))
+	sb.WriteString("\n" + muted.Render("Tab/↑/↓ switch field • Space toggles default • Enter adds track • Esc back"))
+	return sb.String()
 }
 
 // deleteAddedTrack removes an imported track from the list — the command
@@ -702,6 +902,8 @@ func (m *tracksWizard) View() string {
 				"/ to filter • Enter adds the file's subtitle/audio tracks • Esc back to tracks • q to quit")
 		errLine := renderErrLine(m.err)
 		return m.style.Render(m.addList.View() + "\n" + info + errLine)
+	case "add_meta":
+		return m.style.Render(m.addMetaView())
 	case "output":
 		errLine := renderErrLine(m.err)
 		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + "\n\nEnter to continue • Esc to go back • q to quit")
@@ -882,15 +1084,19 @@ func externalTrackLine(i int, tv trackView) string {
 		lang = "und"
 	}
 	file := "file=" + truncateBudget(sanitizeDisplay(filepath.Base(tv.Track.SourceFile)), trackTitleBudget)
+	defSuffix := ""
+	if tv.Track.Default {
+		defSuffix = "  (default)"
+	}
 	switch tv.Track.Type {
 	case ffx.TrackAudio:
-		return "[" + strconv.Itoa(i) + "] AUDIO  " + file + "  " + tv.Track.Codec + "  " + tv.SampleRate + "Hz  " + strconv.Itoa(tv.Channels) + "ch  " + lang + titleSuffix(tv.Title)
+		return "[" + strconv.Itoa(i) + "] AUDIO  " + file + "  " + tv.Track.Codec + "  " + tv.SampleRate + "Hz  " + strconv.Itoa(tv.Channels) + "ch  " + lang + titleSuffix(tv.Title) + defSuffix
 	case ffx.TrackSubtitle:
-		return "[" + strconv.Itoa(i) + "] SUBS   " + file + "  " + tv.Track.Codec + "  " + lang + titleSuffix(tv.Title)
+		return "[" + strconv.Itoa(i) + "] SUBS   " + file + "  " + tv.Track.Codec + "  " + lang + titleSuffix(tv.Title) + defSuffix
 	case ffx.TrackVideo:
-		return "[" + strconv.Itoa(i) + "] VIDEO  " + file + "  " + tv.Track.Codec + titleSuffix(tv.Title)
+		return "[" + strconv.Itoa(i) + "] VIDEO  " + file + "  " + tv.Track.Codec + titleSuffix(tv.Title) + defSuffix
 	default:
-		return "[" + strconv.Itoa(i) + "] " + string(tv.Track.Type) + " " + file + titleSuffix(tv.Title)
+		return "[" + strconv.Itoa(i) + "] " + string(tv.Track.Type) + " " + file + titleSuffix(tv.Title) + defSuffix
 	}
 }
 

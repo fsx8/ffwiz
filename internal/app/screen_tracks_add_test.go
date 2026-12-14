@@ -119,6 +119,13 @@ func TestTracksWizard_AddProbeAppendsTracks(t *testing.T) {
 	if m.probing {
 		t.Fatal("a completed probe must clear the probing flag")
 	}
+	if m.step != "add_meta" {
+		t.Fatalf("after probe succeeds must open metadata prompt, got %q", m.step)
+	}
+	if got := m.addLang.Value(); got != "eng" {
+		t.Fatalf("language prefill = %q, want eng from probe", got)
+	}
+	m.Update(keyMsg("enter")) // accept prefilled metadata -> tracks
 	if len(m.tracks) != 3 {
 		t.Fatalf("the added subtitle must be appended, got %d tracks", len(m.tracks))
 	}
@@ -127,8 +134,8 @@ func TestTracksWizard_AddProbeAppendsTracks(t *testing.T) {
 		added.Track.Type != ffx.TrackSubtitle || added.Track.Codec != "subrip" {
 		t.Fatalf("added track = %+v, want subs.srt stream 0", added.Track)
 	}
-	if added.Language != "eng" {
-		t.Fatalf("added track must carry its probed language, got %q", added.Language)
+	if added.Language != "eng" || added.Track.Language != "eng" {
+		t.Fatalf("added track must carry its probed language, got view=%q track=%q", added.Language, added.Track.Language)
 	}
 	if m.actions[2].Action != ffx.ActionKeep {
 		t.Fatalf("added tracks must default to keep, got %s", m.actions[2].Action)
@@ -154,6 +161,10 @@ func TestTracksWizard_AddProbeAppendsTracks(t *testing.T) {
 	m.Update(keyMsg("down")) // song.flac (".." is first)
 	_, cmd = m.Update(keyMsg("enter"))
 	m.Update(probeMsgOf(t, cmd))
+	if m.step != "add_meta" || m.addLang.Value() != "und" {
+		t.Fatalf("untagged audio probe must prefill und on add_meta, got step=%q lang=%q", m.step, m.addLang.Value())
+	}
+	m.Update(keyMsg("enter")) // accept metadata -> tracks
 	if len(m.tracks) != 4 {
 		t.Fatalf("the added audio must be appended, got %d tracks", len(m.tracks))
 	}
@@ -280,8 +291,58 @@ func TestTracksWizard_SupersededAddProbeResultIgnored(t *testing.T) {
 		t.Fatalf("a superseded probe result must be ignored, got %d tracks", len(m.tracks))
 	}
 	m.Update(msgB) // the probe the user actually asked for lands
+	if m.step != "add_meta" {
+		t.Fatalf("expected add_meta after valid probe, got %q", m.step)
+	}
+	m.Update(keyMsg("enter"))
 	if len(m.tracks) != 2 || m.tracks[1].Track.SourceFile != b {
 		t.Fatalf("the picked probe must append its file, tracks=%d tracks[1]=%+v", len(m.tracks), m.tracks[1].Track)
+	}
+}
+
+func TestTracksWizard_AddMetaSetsLanguageTitleDefaultAndCharenc(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "movie.mkv")
+	// Write a non-UTF-8 (Windows-1252) .srt containing 0xe9 ('é' in CP1252).
+	srt := filepath.Join(dir, "fr.srt")
+	if err := os.WriteFile(srt, []byte("1\n00:00:00,500 --> 00:00:02,000\nCaf\xe9\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Prober: &fakeProber{results: map[string]*ffprobe.ProbeResult{
+		srt: {Streams: []ffprobe.Stream{{Index: 0, CodecType: "subtitle", CodecName: "subrip"}}},
+	}}}
+	m := newTracksWizard(cfg, filepath.Join(dir, "movie.mkv"))
+	m.loading = false
+	m.tracks = []trackView{{Track: ffx.Track{Index: 0, Type: ffx.TrackVideo, Codec: "h264"}}}
+	m.actions[0] = ffx.TrackActionInfo{Action: ffx.ActionKeep}
+
+	m.Update(keyMsg("a"))
+	m.Update(keyMsg("down")) // fr.srt
+	_, cmd := m.Update(keyMsg("enter"))
+	m.Update(probeMsgOf(t, cmd))
+
+	if m.step != "add_meta" {
+		t.Fatalf("expected add_meta step, got %q", m.step)
+	}
+	if !m.addNeedsCharenc || m.addCharenc.Value() != "CP1252" {
+		t.Fatalf("non-UTF-8 srt must prefill CP1252 charenc, got needs=%v val=%q", m.addNeedsCharenc, m.addCharenc.Value())
+	}
+	m.addLang.SetValue("fra")
+	m.Update(keyMsg("tab")) // -> title
+	m.addTitle.SetValue("French SDH")
+	m.Update(keyMsg("tab")) // -> default toggle
+	m.Update(keyMsg(" "))   // toggle default on
+	m.Update(keyMsg("enter"))
+
+	if m.step != "tracks" || len(m.tracks) != 2 {
+		t.Fatalf("expected commit to tracks, got step=%q len=%d", m.step, len(m.tracks))
+	}
+	got := m.tracks[1].Track
+	if got.Language != "fra" || got.Title != "French SDH" || !got.Default || got.SubCharenc != "CP1252" {
+		t.Fatalf("committed track metadata = %+v", got)
+	}
+	if !strings.Contains(trackLine(1, m.tracks[1]), "(default)") {
+		t.Fatalf("default subtitle track must show (default), got %q", trackLine(1, m.tracks[1]))
 	}
 }
 

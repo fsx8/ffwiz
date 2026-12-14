@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -111,4 +112,71 @@ func TestRemuxAddExternalAudio(t *testing.T) {
 		t.Fatalf("subtitles must survive untouched, got %d", got)
 	}
 	assertDuration(t, res, 6, 0.5)
+}
+
+func TestRemuxAddExternalSubtitleAndAudioWithMetadataAndDefault(t *testing.T) {
+	requireTools(t)
+	in := fx(t, "basic.mp4")
+	inRes := probeFile(t, in)
+	tracks := tracksFromProbe(inRes)
+
+	// Add a non-UTF-8 (CP1252) .srt subtitle with language, title, and default flag.
+	tmp := t.TempDir()
+	cp1252Srt := filepath.Join(tmp, "french.srt")
+	if err := os.WriteFile(cp1252Srt, []byte("1\n00:00:00,500 --> 00:00:02,000\nCaf\xe9 au lait\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tracks = append(tracks,
+		ffx.Track{
+			Index:       0,
+			Type:        ffx.TrackAudio,
+			Codec:       "mp3",
+			SourceFile:  fx(t, "audio_only.mp3"),
+			SourceIndex: 0,
+			Language:    "jpn",
+			Title:       "Commentary",
+			Default:     true,
+		},
+		ffx.Track{
+			Index:       0,
+			Type:        ffx.TrackSubtitle,
+			Codec:       "subrip",
+			SourceFile:  cp1252Srt,
+			SourceIndex: 0,
+			Language:    "fra",
+			Title:       "French SDH",
+			Default:     true,
+			SubCharenc:  "CP1252",
+		},
+	)
+
+	out := filepath.Join(tmp, "tagged.mkv")
+	cmd := ffx.BuildInteractiveConvertCmd(in, out, tracks, nil)
+	if cmd == nil {
+		t.Fatal("expected cmd")
+	}
+	runFFmpeg(t, 2*time.Minute, cmd.Args)
+
+	outRes := probeFile(t, out)
+	audios := streamsOfType(outRes, "audio")
+	if len(audios) != 2 {
+		t.Fatalf("expected 2 audio streams, got %d", len(audios))
+	}
+	if audios[1].Tags["language"] != "jpn" || audios[1].Tags["title"] != "Commentary" {
+		t.Fatalf("imported audio tags = %#v, want jpn / Commentary", audios[1].Tags)
+	}
+	if def, _ := audios[1].Disposition["default"].(float64); def != 1 {
+		t.Fatalf("imported audio default disposition = %v, want 1", audios[1].Disposition["default"])
+	}
+
+	subs := streamsOfType(outRes, "subtitle")
+	if len(subs) != 1 {
+		t.Fatalf("expected 1 subtitle stream, got %d", len(subs))
+	}
+	if subs[0].Tags["language"] != "fra" || subs[0].Tags["title"] != "French SDH" {
+		t.Fatalf("imported subtitle tags = %#v, want fra / French SDH", subs[0].Tags)
+	}
+	if def, _ := subs[0].Disposition["default"].(float64); def != 1 {
+		t.Fatalf("imported subtitle default disposition = %v, want 1", subs[0].Disposition["default"])
+	}
 }
