@@ -128,6 +128,15 @@ echo "  chapters.mkv          basic.mp4 + 2 chapters (metadata strip)"
 # The HDR signaling is laid in via the setparams filter, NOT the -color_*
 # output flags: since ffmpeg 7.1 those no longer reach the muxer, while
 # filter side data is muxed on every version (6.1 included).
+# Generation is two-step (video-only encode, then mux): a single
+# multi-input encode DROPS video frames when the 4K x265 encode lags
+# the lavfi interleave on slow runners, truncating the generated A/V
+# streams to ~2.9s while the subtitle tracks still claim 3.92s —
+# fixtures must not depend on runner speed. The mux step deliberately
+# has no -shortest: with lavfi sine inputs it ends the encode when the
+# first lavfi source EOFs, which arrives far ahead of the copied video
+# timeline and truncates the fixture to a fraction of its length
+# (verified: 16 vs 96 frames). All inputs are finite 4s anyway.
 cat > "$OUT/hdr4k_en.srt" <<'EOF'
 1
 00:00:00,500 --> 00:00:02,000
@@ -169,14 +178,17 @@ Dialogue: 0,0:00:00.50,0:00:02.00,Default,,0,0,0,,ASS styled subtitle
 Dialogue: 0,0:00:02.50,0:00:03.90,Default,,0,0,0,,Second styled line
 EOF
 $FF -f lavfi -i "testsrc2=size=3840x2160:rate=24:duration=4" \
+    -vf "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,format=yuv420p10le" \
+    -c:v libx265 -preset ultrafast -crf 40 -g 48 \
+    -x265-params "profile=main10:log-level=error" \
+    "$OUT/.hdr4k_video.mkv"
+$FF -i "$OUT/.hdr4k_video.mkv" \
     -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=4" \
     -f lavfi -i "sine=frequency=880:sample_rate=48000:duration=4" \
     -f lavfi -i "sine=frequency=220:sample_rate=48000:duration=4" \
     -i "$OUT/hdr4k_en.srt" -i "$OUT/hdr4k_de.srt" -i "$OUT/hdr4k_es.srt" -i "$OUT/hdr4k_en.ass" \
     -map 0:v -map 1:a -map 2:a -map 3:a -map 4:s -map 5:s -map 6:s -map 7:s \
-    -vf "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,format=yuv420p10le" \
-    -c:v libx265 -preset ultrafast -crf 40 -g 48 \
-    -x265-params "profile=main10:log-level=error" \
+    -c:v copy \
     -filter:a:0 "aformat=channel_layouts=5.1" -c:a:0 dts -strict -2 -b:a:0 768k \
     -filter:a:1 "aformat=channel_layouts=5.1" -c:a:1 eac3 -b:a:1 384k \
     -filter:a:2 "aformat=channel_layouts=stereo" -c:a:2 aac -b:a:2 128k \
@@ -188,7 +200,8 @@ $FF -f lavfi -i "testsrc2=size=3840x2160:rate=24:duration=4" \
     -metadata:s:s:1 language=deu \
     -metadata:s:s:2 language=spa \
     -metadata:s:s:3 language=eng \
-    -shortest "$OUT/hdr4k.mkv"
+    "$OUT/hdr4k.mkv"
+rm -f "$OUT/.hdr4k_video.mkv"
 echo "  hdr4k.mkv (+4 subtitle files)  3840x2160 HEVC HDR10, dts+eac3+aac, 4 subs"
 
 # ------------------------------------------------------- small hdr fixture
