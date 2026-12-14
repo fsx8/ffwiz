@@ -277,3 +277,114 @@ func TestCompressWizard_EscFromOutputRestoresCustomCRF(t *testing.T) {
 		t.Fatalf("preset esc from output must return to speed, got step=%q fromCustom=%v", m2.step, m2.fromCustom)
 	}
 }
+
+func TestCompressWizard_TargetSizeVideoPushesSeqExec(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "clip.mp4")
+	m := newCompressWizard(Config{}, in)
+
+	for i := 0; i < 6; i++ {
+		m.Update(keyMsg("down"))
+	}
+	m.Update(keyMsg("enter")) // Target size (MB)… -> target
+	if m.step != "target" {
+		t.Fatalf("expected target step, got %q", m.step)
+	}
+
+	// Reject invalid target sizes.
+	for _, bad := range []string{"", "0", "-5", "abc", "NaN"} {
+		m.target.SetValue(bad)
+		m.Update(keyMsg("enter"))
+		if m.err == "" || m.step != "target" {
+			t.Fatalf("expected error staying on target for %q, got step=%q err=%q", bad, m.step, m.err)
+		}
+	}
+
+	m.target.SetValue("10")
+	m.Update(keyMsg("enter")) // -> speed
+	if m.step != "speed" {
+		t.Fatalf("expected speed step, got %q", m.step)
+	}
+	m.Update(keyMsg("enter")) // medium -> probing
+	if m.step != "probing" {
+		t.Fatalf("expected probing step, got %q", m.step)
+	}
+	m.Update(hdrProbeMsg{
+		dur:              20,
+		hasVideo:         true,
+		hasAudio:         true,
+		audioStreams:     1,
+		audioBitrateKbps: 128,
+		layout:           ffx.StreamLayout{VideoIndex: 0, AudioCodecs: []string{"aac"}, Known: true},
+	})
+	if m.step != "output" {
+		t.Fatalf("expected output step, got %q (err=%q)", m.step, m.err)
+	}
+	if got, want := m.out.Value(), "clip_10mb.mp4"; got != want {
+		t.Fatalf("output prefill = %q, want %q", got, want)
+	}
+	_, cmd := m.Update(keyMsg("enter"))
+	var pushed *seqExecModel
+	for _, msg := range msgsOf(cmd) {
+		if pm, ok := msg.(pushMsg); ok {
+			if sm, ok := pm.m.(*seqExecModel); ok {
+				pushed = sm
+			}
+		}
+	}
+	if pushed == nil {
+		t.Fatal("expected a pushed seqExecModel for 2-pass target size")
+	}
+	if len(pushed.steps) != 2 {
+		t.Fatalf("expected 2 steps, got %d", len(pushed.steps))
+	}
+	if got := flagValue(pushed.steps[0].cmd.Args, "-pass"); got != "1" {
+		t.Fatalf("step 0 -pass = %q, want 1", got)
+	}
+	if got := flagValue(pushed.steps[1].cmd.Args, "-pass"); got != "2" {
+		t.Fatalf("step 1 -pass = %q, want 2", got)
+	}
+	if pushed.expectedTotal != 20*time.Second {
+		t.Fatalf("expectedTotal = %v, want 20s", pushed.expectedTotal)
+	}
+	// Clean up the temp passlog dir created during run().
+	if pushed.cleanup != nil {
+		pushed.cleanup()
+	}
+}
+
+func TestCompressWizard_TargetSizeAudioOnlyPushesExec(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "song.flac")
+	m := newCompressWizard(Config{}, in)
+	for i := 0; i < 6; i++ {
+		m.Update(keyMsg("down"))
+	}
+	m.Update(keyMsg("enter")) // target
+	m.target.SetValue("2")
+	m.Update(keyMsg("enter")) // speed
+	m.Update(keyMsg("enter")) // probing
+	m.Update(hdrProbeMsg{
+		dur:          120,
+		hasVideo:     false,
+		hasAudio:     true,
+		audioStreams: 1,
+	})
+	if m.step != "output" {
+		t.Fatalf("expected output step, got %q (err=%q)", m.step, m.err)
+	}
+	if got, want := m.out.Value(), "song_2mb.m4a"; got != want {
+		t.Fatalf("audio-only prefill = %q, want %q", got, want)
+	}
+	_, cmd := m.Update(keyMsg("enter"))
+	em := execOfPush(t, cmd)
+	if got := flagValue(em.cmd.Args, "-c:a"); got != "aac" {
+		t.Fatalf("-c:a = %q, want aac", got)
+	}
+	if got := flagValue(em.cmd.Args, "-b:a"); got != "125k" {
+		t.Fatalf("-b:a = %q, want 125k", got)
+	}
+	if em.expectedTotal != 120*time.Second {
+		t.Fatalf("expectedTotal = %v, want 120s", em.expectedTotal)
+	}
+}
