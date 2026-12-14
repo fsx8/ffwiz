@@ -97,3 +97,73 @@ func TestExtractAudio_NoAudioSurfacesWarningAndBlocks(t *testing.T) {
 		t.Fatal("enter must not run an extract on a file without audio")
 	}
 }
+
+func TestExtractAudio_MultiTrackPickerAndCopyMode(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "movie.mkv")
+	in := filepath.Join(dir, "movie.mkv")
+	multi := &ffprobe.ProbeResult{
+		Format: ffprobe.Format{Duration: "10"},
+		Streams: []ffprobe.Stream{
+			{Index: 0, CodecType: "video", CodecName: "hevc"},
+			{Index: 1, CodecType: "audio", CodecName: "dts", SampleRate: "48000", Channels: 6, Tags: map[string]string{"language": "eng", "title": "DTS 5.1"}},
+			{Index: 2, CodecType: "audio", CodecName: "eac3", SampleRate: "48000", Channels: 6, Tags: map[string]string{"language": "deu", "title": "EAC3 5.1"}},
+		},
+	}
+	cfg := Config{Prober: &fakeProber{results: map[string]*ffprobe.ProbeResult{in: multi}}}
+	m := newExtractAudioWizard(cfg, in)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+
+	m.Update(audioCheckOf(t, m.Init()))
+	if m.mode != "track" {
+		t.Fatalf("multi-audio file must open track picker first, got mode=%q", m.mode)
+	}
+	if !strings.Contains(m.View(), "EAC3 5.1") {
+		t.Fatalf("track picker must display track titles:\n%s", m.View())
+	}
+
+	// Pick second audio track (index 2, eac3).
+	m.Update(keyMsg("down"))
+	m.Update(keyMsg("enter")) // track -> format
+	if m.mode != "format" {
+		t.Fatalf("expected format mode after picking track, got %q", m.mode)
+	}
+
+	// Esc from format returns to track picker.
+	m.Update(keyMsg("esc"))
+	if m.mode != "track" {
+		t.Fatalf("esc from format on multi-track file must return to track picker, got %q", m.mode)
+	}
+	m.Update(keyMsg("enter")) // back to format
+
+	// Select copy (index 3: mp3, flac, wav, copy).
+	m.Update(keyMsg("down"))
+	m.Update(keyMsg("down"))
+	m.Update(keyMsg("down"))
+	m.Update(keyMsg("enter")) // format -> output
+	if m.mode != "output" {
+		t.Fatalf("expected output mode, got %q", m.mode)
+	}
+	if got, want := m.out.Value(), "movie_audio.eac3"; got != want {
+		t.Fatalf("copy default output = %q, want %q", got, want)
+	}
+
+	// Incompatible extension in copy mode is refused with a clear message.
+	m.out.SetValue("movie_audio.mp3")
+	_, badCmd := m.Update(keyMsg("enter"))
+	if hasMsg[pushMsg](msgsOf(badCmd)) {
+		t.Fatal("copy mode must refuse incompatible container extension")
+	}
+	if !strings.Contains(m.err, "cannot stream-copy") {
+		t.Fatalf("expected clear refusal message, got %q", m.err)
+	}
+
+	// Valid native extension succeeds with -map 0:2 -c:a copy.
+	m.out.SetValue("movie_audio.eac3")
+	_, cmd := m.Update(keyMsg("enter"))
+	em := execOfPush(t, cmd)
+	wantCmd := ffx.BuildExtractAudioCmd(in, "copy", filepath.Join(dir, "movie_audio.eac3"), 2)
+	if !sameArgs(em.cmd.Args, wantCmd.Args) {
+		t.Fatalf("exec args:\ngot  %#v\nwant %#v", em.cmd.Args, wantCmd.Args)
+	}
+}
