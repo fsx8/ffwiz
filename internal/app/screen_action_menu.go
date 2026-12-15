@@ -29,14 +29,15 @@ func newActionMenu(cfg Config, filePath string) *actionMenuModel {
 	items := []list.Item{
 		actionItem{title: "Inspect File Details", desc: "Show ffprobe info", kind: "inspect"},
 		actionItem{title: "Modify Tracks", desc: "Keep/remove/convert video/audio/subs", kind: "tracks"},
-		actionItem{title: "Trim Video", desc: "Lossless cut with -c copy", kind: "trim"},
-		actionItem{title: "Extract Audio", desc: "Rip audio to mp3/flac/wav", kind: "audio"},
+		actionItem{title: "Trim Video", desc: "Lossless or frame-accurate cut", kind: "trim"},
+		actionItem{title: "Extract Audio", desc: "Rip audio track (copy or mp3/flac/wav)", kind: "audio"},
 		actionItem{title: "Resize Video", desc: "Scale to 480p-2160p or custom size", kind: "resize"},
 		actionItem{title: "Rotate / Flip / Crop", desc: "Rotate 90/180/270, mirror, or crop", kind: "transform"},
 		actionItem{title: "Compress Video", desc: "Shrink with a CRF quality preset", kind: "compress"},
-		actionItem{title: "Speed / Reverse / Mute", desc: "Change speed, play backwards, or remove audio", kind: "effects"},
+		actionItem{title: "Speed / Reverse / Mute / Loudness", desc: "Change speed, reverse, mute, or normalize loudness", kind: "effects"},
 		actionItem{title: "Take Screenshot", desc: "Grab a single frame as png/jpg", kind: "screenshot"},
 		actionItem{title: "Edit Metadata", desc: "Edit title/artist/comment or strip all tags", kind: "metadata"},
+		actionItem{title: "Burn-in Subtitles", desc: "Hardcode a subtitle track into video", kind: "burn_subs"},
 		actionItem{title: "Back", kind: "back"},
 	}
 	l := list.New(items, list.NewDefaultDelegate(), 0, 0)
@@ -86,6 +87,8 @@ func (m *actionMenuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, push(newScreenshotWizard(m.cfg, m.filePath))
 				case "metadata":
 					return m, push(newMetadataWizard(m.cfg, m.filePath))
+				case "burn_subs":
+					return m, push(newBurnSubsWizard(m.cfg, m.filePath))
 				case "back":
 					return m, pop()
 				}

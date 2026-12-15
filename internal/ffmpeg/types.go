@@ -37,6 +37,15 @@ type Track struct {
 	// "stereo", …; "" = unknown). Only interpreted for audio tracks
 	// converting to libopus, which rejects 5.1(side).
 	ChannelLayout string
+	// Language, Title, and Default emit stream-level metadata and default
+	// disposition in BuildInteractiveConvertCmd when set (primarily for
+	// imported external tracks; empty/false emit nothing).
+	Language string
+	Title    string
+	Default  bool
+	// SubCharenc, when non-empty on an imported subtitle track, emits
+	// -sub_charenc <enc> immediately before that track's -i input.
+	SubCharenc string
 }
 
 type TrackAction string

@@ -37,15 +37,19 @@ type effectsWizard struct {
 	cfg      Config
 	filePath string
 
-	opList      list.Model
-	factorList  list.Model
-	factorInput textinput.Model
-	out         textinput.Model
-	guard       overwriteGuard
+	opList       list.Model
+	factorList   list.Model
+	loudnormList list.Model
+	factorInput  textinput.Model
+	out          textinput.Model
+	guard        overwriteGuard
 
-	op           string // "speed" | "reverse" | "mute"
-	step         string // "op" | "factor" | "custom" | "probing" | "output"
+	op           string // "speed" | "reverse" | "mute" | "loudnorm"
+	step         string // "op" | "factor" | "custom" | "loudnorm" | "probing" | "output"
 	factor       float64
+	loudnormI    float64
+	loudnormTP   float64
+	loudnormLRA  float64
 	hasAudio     bool
 	hasVideo     bool
 	audioStreams int
@@ -71,12 +75,31 @@ var effectsOps = []list.Item{
 	simpleItem{value: "Change Speed…"},
 	simpleItem{value: "Reverse Video"},
 	simpleItem{value: "Mute Audio"},
+	simpleItem{value: "Normalize Loudness…"},
 }
 
 var effectsOpKeys = map[string]string{
-	"Change Speed…": "speed",
-	"Reverse Video": "reverse",
-	"Mute Audio":    "mute",
+	"Change Speed…":       "speed",
+	"Reverse Video":       "reverse",
+	"Mute Audio":          "mute",
+	"Normalize Loudness…": "loudnorm",
+}
+
+type loudnormPresetItem struct {
+	label string
+	i     float64
+	tp    float64
+	lra   float64
+}
+
+func (p loudnormPresetItem) Title() string       { return p.label }
+func (p loudnormPresetItem) Description() string { return "" }
+func (p loudnormPresetItem) FilterValue() string { return p.label }
+
+var loudnormPresets = []list.Item{
+	loudnormPresetItem{label: "Streaming / Podcast (-16 LUFS)", i: -16, tp: -1.5, lra: 11},
+	loudnormPresetItem{label: "Loud / Music (-14 LUFS)", i: -14, tp: -1.5, lra: 11},
+	loudnormPresetItem{label: "Broadcast / EBU R128 (-23 LUFS)", i: -23, tp: -1.5, lra: 11},
 }
 
 var effectsFactors = []list.Item{
@@ -91,7 +114,7 @@ var effectsFactors = []list.Item{
 
 func newEffectsWizard(cfg Config, filePath string) *effectsWizard {
 	ol := list.New(effectsOps, list.NewDefaultDelegate(), 0, 0)
-	ol.Title = "Change speed, reverse, or mute"
+	ol.Title = "Speed, reverse, mute, or loudness"
 	ol.SetFilteringEnabled(false)
 	ol.DisableQuitKeybindings()
 
@@ -100,19 +123,28 @@ func newEffectsWizard(cfg Config, filePath string) *effectsWizard {
 	fl.SetFilteringEnabled(false)
 	fl.DisableQuitKeybindings()
 
+	ll := list.New(loudnormPresets, list.NewDefaultDelegate(), 0, 0)
+	ll.Title = "Select target loudness"
+	ll.SetFilteringEnabled(false)
+	ll.DisableQuitKeybindings()
+
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
 
 	return &effectsWizard{
-		cfg:         cfg,
-		filePath:    filePath,
-		opList:      ol,
-		factorList:  fl,
-		factorInput: newShortInput("0.25-4.0"),
-		out:         newPathInput(),
-		step:        "op",
-		spin:        sp,
-		style:       lipgloss.NewStyle().Padding(1, 2),
+		cfg:          cfg,
+		filePath:     filePath,
+		opList:       ol,
+		factorList:   fl,
+		loudnormList: ll,
+		factorInput:  newShortInput("0.25-4.0"),
+		out:          newPathInput(),
+		step:         "op",
+		loudnormI:    -16,
+		loudnormTP:   -1.5,
+		loudnormLRA:  11,
+		spin:         sp,
+		style:        lipgloss.NewStyle().Padding(1, 2),
 	}
 }
 
@@ -123,6 +155,7 @@ func (m *effectsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.opList.SetSize(dim(msg.Width, 4), dim(msg.Height, 6))
 		m.factorList.SetSize(dim(msg.Width, 4), dim(msg.Height, 6))
+		m.loudnormList.SetSize(dim(msg.Width, 4), dim(msg.Height, 6))
 	case effectsAudioMsg:
 		return m.applyProbe(msg)
 	case spinner.TickMsg:
@@ -165,6 +198,10 @@ func (m *effectsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.step = "factor"
 					return m, nil
 				}
+				if m.op == "loudnorm" {
+					m.step = "loudnorm"
+					return m, nil
+				}
 				m.step = "op"
 				return m, nil
 			case "custom":
@@ -181,13 +218,16 @@ func (m *effectsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				m.probing = false
 				m.err = ""
-				if m.op == "speed" {
+				switch m.op {
+				case "speed":
 					m.step = "factor"
-				} else {
+				case "loudnorm":
+					m.step = "loudnorm"
+				default:
 					m.step = "op"
 				}
 				return m, nil
-			case "factor":
+			case "factor", "loudnorm":
 				m.err = ""
 				m.step = "op"
 				return m, nil
@@ -207,6 +247,8 @@ func (m *effectsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m.selectFactor()
 			case "custom":
 				return m.applyCustom()
+			case "loudnorm":
+				return m.selectLoudnorm()
 			case "output":
 				return m.run()
 			}
@@ -224,6 +266,8 @@ func (m *effectsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.out, cmd = m.out.Update(msg)
 	case "factor":
 		m.factorList, cmd = m.factorList.Update(msg)
+	case "loudnorm":
+		m.loudnormList, cmd = m.loudnormList.Update(msg)
 	default:
 		m.opList, cmd = m.opList.Update(msg)
 	}
@@ -244,6 +288,9 @@ func (m *effectsWizard) selectOp() (tea.Model, tea.Cmd) {
 	case "speed":
 		m.step = "factor"
 		return m, nil
+	case "loudnorm":
+		m.step = "loudnorm"
+		return m, nil
 	case "reverse":
 		// reverse re-encodes, so it needs the audio flag and color warning.
 		m.step = "probing"
@@ -253,6 +300,20 @@ func (m *effectsWizard) selectOp() (tea.Model, tea.Cmd) {
 		// Mute is a lossless stream copy: no probe needed at all.
 		return m.beginOutput()
 	}
+}
+
+func (m *effectsWizard) selectLoudnorm() (tea.Model, tea.Cmd) {
+	p, ok := m.loudnormList.SelectedItem().(loudnormPresetItem)
+	if !ok {
+		return m, nil
+	}
+	m.loudnormI = p.i
+	m.loudnormTP = p.tp
+	m.loudnormLRA = p.lra
+	m.err = ""
+	m.step = "probing"
+	m.probing = true
+	return m, tea.Batch(m.spin.Tick, m.probeCmd())
 }
 
 func (m *effectsWizard) selectFactor() (tea.Model, tea.Cmd) {
@@ -415,9 +476,12 @@ func (m *effectsWizard) applyProbe(msg effectsAudioMsg) (tea.Model, tea.Cmd) {
 	m.probing = false
 	if msg.err != nil {
 		m.err = msg.err.Error()
-		if m.op == "speed" {
+		switch m.op {
+		case "speed":
 			m.step = "factor"
-		} else {
+		case "loudnorm":
+			m.step = "loudnorm"
+		default:
 			m.step = "op"
 		}
 		return m, nil
@@ -431,16 +495,24 @@ func (m *effectsWizard) applyProbe(msg effectsAudioMsg) (tea.Model, tea.Cmd) {
 	m.fps = msg.fps
 	m.hdrNote = msg.note
 	m.props = msg.props
-	// An audio-only file takes the audio-only speed/reverse branches;
+	// An audio-only file takes the audio-only speed/reverse/loudnorm branches;
 	// mute keeps the video stream, so with none it would produce an
 	// empty file — refuse it up front instead of failing in ffmpeg.
 	if !m.hasVideo && !m.hasAudio {
 		m.err = "no audio or video stream found in this file"
-		if m.op == "speed" {
+		switch m.op {
+		case "speed":
 			m.step = "factor"
-		} else {
+		case "loudnorm":
+			m.step = "loudnorm"
+		default:
 			m.step = "op"
 		}
+		return m, nil
+	}
+	if m.op == "loudnorm" && !m.hasAudio {
+		m.err = "no audio stream found to normalize"
+		m.step = "loudnorm"
 		return m, nil
 	}
 	if m.op == "mute" && !m.hasVideo {
@@ -458,6 +530,8 @@ func (m *effectsWizard) beginOutput() (tea.Model, tea.Cmd) {
 		m.out.SetValue(ffx.SpeedOutputName(m.filePath, m.factor))
 	case "reverse":
 		m.out.SetValue(ffx.ReverseOutputName(m.filePath))
+	case "loudnorm":
+		m.out.SetValue(ffx.LoudnormOutputName(m.filePath))
 	default:
 		m.out.SetValue(ffx.MuteOutputName(m.filePath))
 	}
@@ -510,6 +584,9 @@ func (m *effectsWizard) run() (tea.Model, tea.Cmd) {
 			cmd = ffx.BuildReverseCmd(m.filePath, m.hasAudio, m.audioStreams, m.videoDur, 0, outPath, m.props)
 			title = "Reversing video…"
 		}
+	case "loudnorm":
+		cmd = ffx.BuildLoudnormCmd(m.filePath, m.hasVideo, m.audioStreams, m.loudnormI, m.loudnormTP, m.loudnormLRA, outPath)
+		title = "Normalizing loudness…"
 	default:
 		cmd = ffx.BuildMuteCmd(m.filePath, outPath)
 		title = "Muting audio…"
@@ -532,10 +609,19 @@ func (m *effectsWizard) View() string {
 	case "output":
 		warnLine := renderWarnLine(m.guard)
 		noteLine := ""
-		if m.hdrNote != "" {
+		if m.op == "loudnorm" {
+			msg := "Note: single-pass dynamic loudnorm (approximate vs two-pass linear)."
+			if m.hasVideo {
+				msg += " Video and subtitles are stream-copied."
+			}
+			noteLine = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(msg)
+		} else if m.hdrNote != "" {
 			noteLine = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(m.hdrNote)
 		}
 		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + noteLine + "\n\nEnter to run • Esc to go back • q to quit")
+	case "loudnorm":
+		return m.style.Render(m.loudnormList.View() + errLine + "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
+			"Enter to select • Esc to go back • q to quit"))
 	case "factor":
 		return m.style.Render(m.factorList.View() + "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
 			"Enter to select • Esc to go back • q to quit"))

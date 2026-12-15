@@ -16,12 +16,97 @@ type Cmd struct {
 	Args []string
 }
 
+// ShellQuote quotes a single argument for copy-paste into POSIX shells.
+// Simple tokens containing only [A-Za-z0-9_@%+=:,./-] pass through unquoted;
+// empty strings and tokens containing spaces, quotes, brackets, globs, or
+// shell metacharacters are single-quoted with embedded single quotes escaped.
+func ShellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isSafe := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '_' || c == '@' || c == '%' || c == '+' ||
+			c == '=' || c == ':' || c == ',' || c == '.' ||
+			c == '/' || c == '-'
+		if !isSafe {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	var b bytes.Buffer
+	b.Grow(len(s) + 2)
+	b.WriteByte('\'')
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\'' {
+			b.WriteString(`'\''`)
+		} else {
+			b.WriteByte(s[i])
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
 func (c Cmd) String() string {
 	var b bytes.Buffer
-	b.WriteString(c.Name)
+	b.WriteString(ShellQuote(c.Name))
 	for _, a := range c.Args {
 		b.WriteByte(' ')
-		b.WriteString(a)
+		b.WriteString(ShellQuote(a))
+	}
+	return b.String()
+}
+
+// FormatTwoPassScript renders a self-contained POSIX shell snippet for a
+// two-pass ffmpeg command pair whose passlog paths start with passDir. It
+// creates a private temporary directory at execution time (via mktemp -d) and
+// removes it on subshell exit, so printed or copied commands never collide or
+// reference an already-deleted directory.
+func FormatTwoPassScript(p1, p2 Cmd, passDir string) string {
+	render := func(c Cmd) string {
+		var b bytes.Buffer
+		b.WriteString(ShellQuote(c.Name))
+		for _, a := range c.Args {
+			b.WriteByte(' ')
+			b.WriteString(shellQuoteWithVar(a, passDir, "$PASSDIR"))
+		}
+		return b.String()
+	}
+	return `PASSDIR=$(mktemp -d) && (trap 'rm -rf "$PASSDIR"' EXIT; ` + render(p1) + ` && ` + render(p2) + `)`
+}
+
+// shellQuoteWithVar shell-quotes arg while replacing every occurrence of
+// literal needle with an unquoted double-quoted shell variable expansion
+// (e.g. `"$PASSDIR"`).
+func shellQuoteWithVar(arg, needle, shellVar string) string {
+	if needle == "" || !bytes.Contains([]byte(arg), []byte(needle)) {
+		return ShellQuote(arg)
+	}
+	var b bytes.Buffer
+	rest := arg
+	for {
+		idx := bytes.Index([]byte(rest), []byte(needle))
+		if idx < 0 {
+			if rest != "" {
+				b.WriteString(ShellQuote(rest))
+			}
+			break
+		}
+		if idx > 0 {
+			b.WriteString(ShellQuote(rest[:idx]))
+		}
+		b.WriteByte('"')
+		b.WriteString(shellVar)
+		b.WriteByte('"')
+		rest = rest[idx+len(needle):]
 	}
 	return b.String()
 }

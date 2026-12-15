@@ -19,7 +19,10 @@ import (
 type trimKeyframesMsg struct {
 	keyframes []float64
 	dur       float64 // container duration in seconds; 0 when unknown
-	err       error
+	layout    ffx.StreamLayout
+	props     ffx.ColorProps
+	err       error       // keyframe probe error (lossless mode)
+	probeErr  error       // full stream/color probe error (required for accurate mode)
 	seq       int         // probe sequence this result belongs to (0 = synthetic)
 	owner     *trimWizard // launching wizard; cross-instance results are dropped
 }
@@ -28,17 +31,19 @@ type trimPending struct {
 	startSec float64
 	endSec   float64
 	outPath  string
+	accurate bool
 }
 
 type trimWizard struct {
 	cfg      Config
 	filePath string
 
-	start textinput.Model
-	end   textinput.Model
-	out   textinput.Model
+	start    textinput.Model
+	end      textinput.Model
+	out      textinput.Model
+	accurate bool // false = lossless (-c copy), true = frame-accurate (re-encode)
 
-	focus int
+	focus int // 0=start, 1=end, 2=out, 3=mode toggle
 	err   string
 	guard overwriteGuard
 
@@ -116,13 +121,21 @@ func (m *trimWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch msg.String() {
 		case "tab", "down":
-			m.focus = focusStep(m.focus, 3, 1)
+			m.focus = focusStep(m.focus, 4, 1)
 			m.updateFocus()
 			return m, textinput.Blink
 		case "shift+tab", "up":
-			m.focus = focusStep(m.focus, 3, -1)
+			m.focus = focusStep(m.focus, 4, -1)
 			m.updateFocus()
 			return m, textinput.Blink
+		case "ctrl+t":
+			m.toggleMode()
+			return m, nil
+		case " ", "left", "right":
+			if m.focus == 3 {
+				m.toggleMode()
+				return m, nil
+			}
 		case "enter":
 			start := strings.TrimSpace(m.start.Value())
 			end := strings.TrimSpace(m.end.Value())
@@ -144,7 +157,7 @@ func (m *trimWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			startSec, _ := ffx.ParseTimeSpec(start)
 			endSec, _ := ffx.ParseTimeSpec(end)
-			m.pending = trimPending{startSec: startSec, endSec: endSec, outPath: outPath}
+			m.pending = trimPending{startSec: startSec, endSec: endSec, outPath: outPath, accurate: m.accurate}
 			m.step = "snapping"
 			return m, tea.Batch(m.spin.Tick, m.probeKeyframesCmd())
 		}
@@ -182,28 +195,45 @@ func (m *trimWizard) probeKeyframesCmd() tea.Cmd {
 	prober := m.cfg.Prober
 	path := m.filePath
 	startSec := m.pending.startSec
+	accurate := m.pending.accurate
 	if m.probeCancel != nil {
 		m.probeCancel() // never leave a superseded probe running
 	}
 	m.probeSeq++
 	seq := m.probeSeq
 	if prober == nil {
-		return func() tea.Msg { return trimKeyframesMsg{seq: seq, owner: m} }
+		var pErr error
+		if accurate {
+			pErr = fmt.Errorf("ffprobe unavailable")
+		}
+		return func() tea.Msg { return trimKeyframesMsg{probeErr: pErr, seq: seq, owner: m} }
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.probeCancel = cancel
 	return func() tea.Msg {
 		defer cancel()
 		msg := trimKeyframesMsg{seq: seq, owner: m}
-		kfCtx, kfCancel := context.WithTimeout(ctx, probeTimeout)
-		kf, err := prober.Keyframes(kfCtx, path, startSec)
-		kfCancel()
-		msg.keyframes, msg.err = kf, err
+		if !accurate {
+			kfCtx, kfCancel := context.WithTimeout(ctx, probeTimeout)
+			kf, err := prober.Keyframes(kfCtx, path, startSec)
+			kfCancel()
+			msg.keyframes, msg.err = kf, err
+		}
 
 		probeCtx, probeCancel := context.WithTimeout(ctx, probeTimeout)
 		defer probeCancel()
-		if res, err := prober.Probe(probeCtx, path); err == nil && res != nil {
+		res, err := prober.Probe(probeCtx, path)
+		if err != nil || res == nil {
+			if err == nil {
+				err = fmt.Errorf("empty ffprobe result")
+			}
+			msg.probeErr = err
+		} else {
 			msg.dur, _ = res.Duration()
+			msg.layout = streamLayout(res)
+			if v := res.FirstVideo(); v != nil {
+				msg.props = colorProps(*v)
+			}
 		}
 		return msg
 	}
@@ -220,34 +250,56 @@ func (m *trimWizard) startTrim(msg trimKeyframesMsg) (tea.Model, tea.Cmd) {
 			ffx.FormatTimeSpec(p.startSec), formatDur(time.Duration(msg.dur*float64(time.Second))))
 		return m, nil
 	}
-	snapped := ffx.SnapToKeyframe(p.startSec, msg.keyframes)
-	// Snapping can move the start forward (when it precedes the first
-	// keyframe). Refuse cuts that would end up empty instead of handing
-	// ffmpeg a start beyond its end.
-	if snapped >= p.endSec {
-		m.step = "form"
-		m.err = fmt.Sprintf("keyframe snapping moves the cut start to %s, which is not before the end %s — choose a later end time",
-			ffx.FormatTimeSpec(snapped), ffx.FormatTimeSpec(p.endSec))
-		return m, nil
-	}
-	title := "Trimming video…"
-	if msg.err != nil && len(msg.keyframes) == 0 {
-		// The probe failed (timeout, unreadable file): the cut runs
-		// unsnapped, which can drop video up to the next keyframe.
-		// Say so on the exec screen instead of silently degrading.
-		title = "Trimming video… (keyframe probe failed — cut may start late)"
-		if m.cfg.Logger != nil {
-			m.cfg.Logger.Printf("trim: keyframe probe failed, cutting unsnapped: %v", msg.err)
+
+	var cmd ffx.Cmd
+	var title string
+	var expected time.Duration
+	if p.accurate {
+		if msg.probeErr != nil {
+			m.step = "form"
+			m.pending = trimPending{}
+			m.probeCancel = nil
+			m.err = "could not probe source streams/color format for frame-accurate trim: " + msg.probeErr.Error()
+			return m, nil
 		}
-	}
-	if snapped < p.startSec-0.05 {
-		title = fmt.Sprintf("Trimming video… (lossless cut starts at %s)", ffx.FormatTimeSpec(snapped))
-		if m.cfg.Logger != nil {
-			m.cfg.Logger.Printf("trim: start %s snapped to keyframe %s",
-				ffx.FormatTimeSpec(p.startSec), ffx.FormatTimeSpec(snapped))
+		title = "Trimming video (frame-accurate)…"
+		cmd = ffx.BuildAccurateTrimCmd(m.filePath, ffx.FormatTimeSpec(p.startSec), ffx.FormatTimeSpec(p.endSec), p.outPath, msg.layout, msg.props)
+		expected = time.Duration((p.endSec - p.startSec) * float64(time.Second))
+	} else {
+		snapped := ffx.SnapToKeyframe(p.startSec, msg.keyframes)
+		// Snapping can move the start forward (when it precedes the first
+		// keyframe). Refuse cuts that would end up empty instead of handing
+		// ffmpeg a start beyond its end.
+		if snapped >= p.endSec {
+			m.step = "form"
+			m.err = fmt.Sprintf("keyframe snapping moves the cut start to %s, which is not before the end %s — choose a later end time",
+				ffx.FormatTimeSpec(snapped), ffx.FormatTimeSpec(p.endSec))
+			return m, nil
 		}
+		title = "Trimming video…"
+		if msg.err != nil && len(msg.keyframes) == 0 {
+			// The probe failed (timeout, unreadable file): the cut runs
+			// unsnapped, which can drop video up to the next keyframe.
+			// Say so on the exec screen instead of silently degrading.
+			title = "Trimming video… (keyframe probe failed — cut may start late)"
+			if m.cfg.Logger != nil {
+				m.cfg.Logger.Printf("trim: keyframe probe failed, cutting unsnapped: %v", msg.err)
+			}
+		}
+		if snapped < p.startSec-0.05 {
+			title = fmt.Sprintf("Trimming video… (lossless cut starts at %s)", ffx.FormatTimeSpec(snapped))
+			if m.cfg.Logger != nil {
+				m.cfg.Logger.Printf("trim: start %s snapped to keyframe %s",
+					ffx.FormatTimeSpec(p.startSec), ffx.FormatTimeSpec(snapped))
+			}
+		}
+		cmd = ffx.BuildTrimCmd(m.filePath, ffx.FormatTimeSpec(snapped), ffx.FormatTimeSpec(p.endSec), p.outPath)
+		// Pin the progress-bar total to the actual cut length: the exec
+		// screen's flag heuristic cannot know that output-side -ss/-to bound
+		// the output duration, and the snapped start is what will really run.
+		expected = time.Duration((p.endSec - snapped) * float64(time.Second))
 	}
-	cmd := ffx.BuildTrimCmd(m.filePath, ffx.FormatTimeSpec(snapped), ffx.FormatTimeSpec(p.endSec), p.outPath)
+
 	// The trim is launched, so the wizard's work is done: leave the
 	// snapping step and clear the consumed pending cut. Staying in
 	// "snapping" meant returning from a finished trim landed on a
@@ -256,28 +308,52 @@ func (m *trimWizard) startTrim(msg trimKeyframesMsg) (tea.Model, tea.Cmd) {
 	m.step = "form"
 	m.pending = trimPending{}
 	m.probeCancel = nil // the probe closure already deferred its own cancel
-	// Pin the progress-bar total to the actual cut length: the exec
-	// screen's flag heuristic cannot know that output-side -ss/-to bound
-	// the output duration, and the snapped start is what will really run.
-	expected := time.Duration((p.endSec - snapped) * float64(time.Second))
 	return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
 }
 
+func (m *trimWizard) toggleMode() {
+	m.accurate = !m.accurate
+	// Keep default output extension safe when switching modes on .ogv/.gif.
+	cur := strings.TrimSpace(m.out.Value())
+	if m.accurate && cur == ffx.TrimOutputName(m.filePath) {
+		m.out.SetValue(ffx.AccurateTrimOutputName(m.filePath))
+	} else if !m.accurate && cur == ffx.AccurateTrimOutputName(m.filePath) {
+		m.out.SetValue(ffx.TrimOutputName(m.filePath))
+	}
+}
+
 func (m *trimWizard) View() string {
+	muted := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
 	if m.step == "snapping" {
+		if m.pending.accurate {
+			return m.style.Render("Trim Video (frame-accurate)\n\n" +
+				m.spin.View() + " Checking source streams and color format…\n\n" +
+				muted.Render("Esc to go back"))
+		}
 		return m.style.Render("Trim Video (lossless)\n\n" +
 			m.spin.View() + " Finding keyframes for a lossless cut…\n\n" +
-			lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("Esc to go back"))
+			muted.Render("Esc to go back"))
 	}
 	errLine := renderErrLine(m.err)
 	warnLine := renderWarnLine(m.guard)
-	s := "Trim Video (lossless)\n\n" +
+	modeLabel := "Lossless (keyframe)"
+	tradeoff := "Lossless (-c copy): instant & zero quality loss; start snaps to previous keyframe."
+	if m.accurate {
+		modeLabel = "Frame-accurate (re-encode)"
+		tradeoff = "Frame-accurate (re-encode, CRF 18): exact cut, slower; HDR preserved in 10-bit HEVC."
+	}
+	modeLine := "  Mode: [ " + modeLabel + " ]"
+	if m.focus == 3 {
+		modeLine = lipgloss.NewStyle().Bold(true).Render("> Mode: [ " + modeLabel + " ]")
+	}
+	s := "Trim Video\n\n" +
 		"Start time:\n" + m.start.View() + "\n\n" +
 		"End time:\n" + m.end.View() + "\n\n" +
-		"Output file:\n" + m.out.View() + "\n" +
+		"Output file:\n" + m.out.View() + "\n\n" +
+		modeLine + "\n" +
+		muted.Render("  "+tradeoff) + "\n" +
 		errLine + warnLine + "\n\n" +
-		lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
-			"Tab to switch fields • Enter to run • Esc to go back • Ctrl+C to quit\nNote: with -c copy the start is snapped to the previous keyframe, so the\ncut may begin slightly earlier than requested (lossless, audio in sync).")
+		muted.Render("Tab to switch fields • Space/Ctrl+T toggles mode • Enter to run • Esc to go back • Ctrl+C to quit")
 	return m.style.Render(s)
 }
 

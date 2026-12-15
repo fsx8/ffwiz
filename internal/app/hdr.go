@@ -12,10 +12,15 @@ import (
 )
 
 type hdrProbeMsg struct {
-	note   string
-	props  ffx.ColorProps   // generator input for the HDR-preserving branch
-	w, h   int              // displayed frame size (after autorotation)
-	layout ffx.StreamLayout // probed stream layout for the explicit mapping
+	note             string
+	props            ffx.ColorProps   // generator input for the HDR-preserving branch
+	w, h             int              // displayed frame size (after autorotation)
+	layout           ffx.StreamLayout // probed stream layout for the explicit mapping
+	dur              float64          // container duration in seconds; 0 = unknown
+	hasVideo         bool
+	hasAudio         bool
+	audioStreams     int
+	audioBitrateKbps int // summed probed audio bitrates in kb/s; 0 = unknown
 	// owner+seq bind the result to the probe that started it: a result
 	// from a superseded begin (same wizard) or from a popped wizard
 	// landing on another wizard's screen (Bubble Tea delivers to the
@@ -31,13 +36,18 @@ type hdrProbeMsg struct {
 // generators' HDR-preserving 10-bit branch plus their explicit stream
 // mapping; an unreadable file simply produces neither.
 type hdrWarner struct {
-	note   string
-	props  ffx.ColorProps
-	layout ffx.StreamLayout
-	dispW  int // displayed frame width (after autorotation); 0 = unknown
-	dispH  int
-	cancel context.CancelFunc // aborts the in-flight probe (set by begin)
-	seq    int                // increments per begin; results carry it (see hdrProbeMsg)
+	note             string
+	props            ffx.ColorProps
+	layout           ffx.StreamLayout
+	dispW            int // displayed frame width (after autorotation); 0 = unknown
+	dispH            int
+	dur              float64
+	hasVideo         bool
+	hasAudio         bool
+	audioStreams     int
+	audioBitrateKbps int
+	cancel           context.CancelFunc // aborts the in-flight probe (set by begin)
+	seq              int                // increments per begin; results carry it (see hdrProbeMsg)
 }
 
 // begin starts the off-UI-thread probe; it never fails the wizard — an
@@ -52,6 +62,9 @@ func (h *hdrWarner) begin(prober ffprobe.Prober, path string, noteFor func(ffpro
 	h.props = ffx.ColorProps{}
 	h.layout = ffx.StreamLayout{}
 	h.dispW, h.dispH = 0, 0
+	h.dur = 0
+	h.hasVideo, h.hasAudio = false, false
+	h.audioStreams, h.audioBitrateKbps = 0, 0
 	h.seq++
 	seq := h.seq
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
@@ -65,19 +78,29 @@ func (h *hdrWarner) begin(prober ffprobe.Prober, path string, noteFor func(ffpro
 		if err != nil || res == nil {
 			return hdrProbeMsg{owner: h, seq: seq}
 		}
-		if s := res.FirstVideo(); s != nil {
-			w, hgt := s.DisplayDims()
-			return hdrProbeMsg{
-				note:   noteFor(*s),
-				props:  colorProps(*s),
-				w:      w,
-				h:      hgt,
-				layout: streamLayout(res),
-				owner:  h,
-				seq:    seq,
-			}
+		dur, _ := res.Duration()
+		audios := res.StreamsOfType("audio")
+		bitrates := make([]string, len(audios))
+		for i, a := range audios {
+			bitrates[i] = a.BitRate
 		}
-		return hdrProbeMsg{owner: h, seq: seq}
+		audioKbps := ffx.EstimateAudioBitrateKbps(bitrates)
+		msg := hdrProbeMsg{
+			layout:           streamLayout(res),
+			dur:              dur,
+			hasVideo:         res.HasVideo(),
+			hasAudio:         len(audios) > 0,
+			audioStreams:     len(audios),
+			audioBitrateKbps: audioKbps,
+			owner:            h,
+			seq:              seq,
+		}
+		if s := res.FirstVideo(); s != nil {
+			msg.w, msg.h = s.DisplayDims()
+			msg.note = noteFor(*s)
+			msg.props = colorProps(*s)
+		}
+		return msg
 	}
 }
 
@@ -112,6 +135,11 @@ func (h *hdrWarner) apply(msg hdrProbeMsg) bool {
 	h.layout = msg.layout
 	h.dispW = msg.w
 	h.dispH = msg.h
+	h.dur = msg.dur
+	h.hasVideo = msg.hasVideo
+	h.hasAudio = msg.hasAudio
+	h.audioStreams = msg.audioStreams
+	h.audioBitrateKbps = msg.audioBitrateKbps
 	return h.note != ""
 }
 

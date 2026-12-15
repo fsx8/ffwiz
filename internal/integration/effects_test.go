@@ -279,3 +279,39 @@ func TestEffectMuteKeepsSubtitlesAndVideo(t *testing.T) {
 	}
 	assertDuration(t, res, 4, 0.5)
 }
+
+func TestEffectLoudnormMultiAudioVideoAndAudioOnly(t *testing.T) {
+	requireTools(t)
+
+	// Multi-audio video with subtitles: video & subtitles stream-copied, all audio normalized.
+	outVid := filepath.Join(t.TempDir(), "multi_norm.mkv")
+	cmd := ffx.BuildLoudnormCmd(fx(t, "multiaudio.mkv"), true, 2, -16, -1.5, 11, outVid)
+	runFFmpeg(t, 2*time.Minute, cmd.Args)
+	res := probeFile(t, outVid)
+	if v := firstStream(t, res, "video"); v.CodecName != "h264" {
+		t.Fatalf("video codec = %s, want h264", v.CodecName)
+	}
+	if audios := streamsOfType(res, "audio"); len(audios) != 2 {
+		t.Fatalf("expected 2 normalized audio streams, got %d", len(audios))
+	} else if audios[0].Tags["language"] != "eng" || audios[1].Tags["language"] != "deu" {
+		t.Fatalf("loudnorm must preserve audio language tags, got %q / %q", audios[0].Tags["language"], audios[1].Tags["language"])
+	}
+	assertDuration(t, res, 6, 0.5)
+
+	// Video + subtitle track: subtitle survives loudnorm.
+	outSub := filepath.Join(t.TempDir(), "subs_norm.mkv")
+	runFFmpeg(t, 2*time.Minute, ffx.BuildLoudnormCmd(fx(t, "subs.mkv"), true, 1, -14, -1.5, 11, outSub).Args)
+	subRes := probeFile(t, outSub)
+	if got := len(streamsOfType(subRes, "subtitle")); got != 1 {
+		t.Fatalf("subtitle must survive loudnorm, got %d", got)
+	}
+
+	// Audio-only file (flac).
+	outAudio := filepath.Join(t.TempDir(), "audio_norm.flac")
+	runFFmpeg(t, 2*time.Minute, ffx.BuildLoudnormCmd(fx(t, "audio_only.flac"), false, 1, -23, -1.5, 11, outAudio).Args)
+	aRes := probeFile(t, outAudio)
+	if a := firstStream(t, aRes, "audio"); a.CodecName != "flac" {
+		t.Fatalf("audio-only flac loudnorm codec = %s, want flac", a.CodecName)
+	}
+	assertDuration(t, aRes, 6, 0.5)
+}

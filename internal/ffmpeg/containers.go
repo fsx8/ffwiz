@@ -236,6 +236,8 @@ func reencodeAudioCodecFor(outputPath, def string) string {
 		return "flac"
 	case ".wav":
 		return "pcm_s16le"
+	case ".mpg", ".mpeg":
+		return "mp2"
 	}
 	return def
 }

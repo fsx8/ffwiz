@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/viewport"
@@ -170,7 +172,19 @@ func formatProbe(res *ffprobe.ProbeResult) string {
 	sb.WriteString(fmt.Sprintf("%s %s\n", muted.Render("Format:"), sanitizeDisplay(res.Format.FormatLongName)))
 	sb.WriteString(fmt.Sprintf("%s %s\n", muted.Render("Bitrate:"), bitrateStr))
 
-	writeStreams := func(kind string) {
+	if len(res.Format.Tags) > 0 {
+		keys := make([]string, 0, len(res.Format.Tags))
+		for k := range res.Format.Tags {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		sb.WriteString("\n" + bold.Render("Format Tags") + "\n")
+		for _, k := range keys {
+			sb.WriteString(fmt.Sprintf("  %s %s\n", muted.Render(sanitizeDisplay(k)+":"), sanitizeDisplay(res.Format.Tags[k])))
+		}
+	}
+
+	writeStreams := func(kind, heading string) {
 		var ss []ffprobe.Stream
 		for _, s := range res.Streams {
 			if s.CodecType == kind {
@@ -180,49 +194,142 @@ func formatProbe(res *ffprobe.ProbeResult) string {
 		if len(ss) == 0 {
 			return
 		}
-		sb.WriteString("\n" + bold.Render(strings.ToUpper(kind)+" Streams") + "\n")
+		sb.WriteString("\n" + bold.Render(heading) + "\n")
 		for _, s := range ss {
 			var parts []string
 			switch kind {
 			case "video":
 				parts = []string{
 					fmt.Sprintf("#%d", s.Index),
-					s.CodecName,
+					sanitizeDisplay(s.CodecName),
 					fmt.Sprintf("%dx%d", s.Width, s.Height),
-					s.RFrameRate + " fps",
+				}
+				if rot := s.RotationDeg(); rot != 0 {
+					dw, dh := s.DisplayDims()
+					parts = append(parts, fmt.Sprintf("display %dx%d (rot %d°)", dw, dh, rot))
+				}
+				if sar := validAspect(s.SampleAspectRatio); sar != "" {
+					parts = append(parts, "SAR "+sanitizeDisplay(sar))
+				}
+				if dar := validAspect(s.DisplayAspectRatio); dar != "" {
+					parts = append(parts, "DAR "+sanitizeDisplay(dar))
+				}
+				if s.RFrameRate != "" {
+					parts = append(parts, sanitizeDisplay(s.RFrameRate)+" fps")
 				}
 				if s.PixFmt != "" {
-					parts = append(parts, s.PixFmt)
+					parts = append(parts, sanitizeDisplay(s.PixFmt))
 				}
 				if s.Profile != "" {
-					parts = append(parts, s.Profile)
+					parts = append(parts, sanitizeDisplay(s.Profile))
 				}
 				if hdr := hdrLabel(s); hdr != "" {
 					parts = append(parts, hdr)
 				}
 			case "audio":
-				parts = []string{fmt.Sprintf("#%d", s.Index), s.CodecName}
+				parts = []string{fmt.Sprintf("#%d", s.Index), sanitizeDisplay(s.CodecName)}
 				if s.SampleRate != "" {
-					parts = append(parts, s.SampleRate+" Hz")
+					parts = append(parts, sanitizeDisplay(s.SampleRate)+" Hz")
 				}
 				if s.Channels > 0 {
-					parts = append(parts, fmt.Sprintf("%dch", s.Channels))
+					ch := fmt.Sprintf("%dch", s.Channels)
+					if s.ChannelLayout != "" {
+						ch += " (" + sanitizeDisplay(s.ChannelLayout) + ")"
+					}
+					parts = append(parts, ch)
+				}
+			case "attachment":
+				parts = []string{fmt.Sprintf("#%d", s.Index)}
+				if s.CodecName != "" {
+					parts = append(parts, sanitizeDisplay(s.CodecName))
+				}
+				if fn := s.Tags["filename"]; fn != "" {
+					parts = append(parts, sanitizeDisplay(fn))
+				}
+				if mt := s.Tags["mimetype"]; mt != "" {
+					parts = append(parts, sanitizeDisplay(mt))
+				}
+			case "data":
+				name := s.CodecName
+				if name == "" {
+					name = "data"
+				}
+				parts = []string{fmt.Sprintf("#%d", s.Index), sanitizeDisplay(name)}
+				if h := s.Tags["handler_name"]; h != "" {
+					parts = append(parts, sanitizeDisplay(h))
 				}
 			default:
-				parts = []string{fmt.Sprintf("#%d", s.Index), s.CodecName}
+				parts = []string{fmt.Sprintf("#%d", s.Index), sanitizeDisplay(s.CodecName)}
 			}
 			if lang := s.Tags["language"]; lang != "" {
 				parts = append(parts, sanitizeDisplay(lang))
+			}
+			if title := s.Tags["title"]; title != "" {
+				parts = append(parts, fmt.Sprintf("%q", sanitizeDisplay(title)))
 			}
 			if br := bitrateLabel(s.BitRate); br != "" {
 				parts = append(parts, br)
 			}
 			sb.WriteString(strings.Join(parts, "  ") + "\n")
+			if kind == "video" {
+				if hdrMeta := formatHDRSideData(s); hdrMeta != "" {
+					sb.WriteString("  " + muted.Render(hdrMeta) + "\n")
+				}
+			}
 		}
 	}
 
-	writeStreams("video")
-	writeStreams("audio")
-	writeStreams("subtitle")
+	writeStreams("video", "VIDEO Streams")
+	writeStreams("audio", "AUDIO Streams")
+	writeStreams("subtitle", "SUBTITLE Streams")
+	writeStreams("attachment", "ATTACHMENT Streams")
+	writeStreams("data", "DATA Streams")
+
+	if len(res.Chapters) > 0 {
+		sb.WriteString("\n" + bold.Render(fmt.Sprintf("Chapters (%d)", len(res.Chapters))) + "\n")
+		for i, ch := range res.Chapters {
+			start := formatChapterTime(ch.StartTime)
+			end := formatChapterTime(ch.EndTime)
+			line := fmt.Sprintf("  %d. %s – %s", i+1, start, end)
+			if title := ch.Tags["title"]; title != "" {
+				line += "  " + sanitizeDisplay(title)
+			}
+			sb.WriteString(line + "\n")
+		}
+	}
 	return sb.String()
+}
+
+func validAspect(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" || v == "0:1" || v == "N/A" {
+		return ""
+	}
+	return v
+}
+
+func formatChapterTime(secStr string) string {
+	if secs, err := strconv.ParseFloat(strings.TrimSpace(secStr), 64); err == nil && secs >= 0 {
+		return formatDur(time.Duration(secs * float64(time.Second)))
+	}
+	return sanitizeDisplay(secStr)
+}
+
+func formatHDRSideData(s ffprobe.Stream) string {
+	var parts []string
+	if md, ok := s.MasteringDisplay(); ok {
+		maxNits := float64(md.MaxLuminance.Scaled(10000)) / 10000.0
+		minNits := float64(md.MinLuminance.Scaled(10000)) / 10000.0
+		if maxNits > 0 || minNits > 0 {
+			parts = append(parts, fmt.Sprintf("Mastering Display: %.4g–%.0f cd/m²", minNits, maxNits))
+		}
+	}
+	if cl, ok := s.ContentLight(); ok {
+		maxCLL := cl.MaxContent.Scaled(1)
+		maxFALL := cl.MaxAverage.Scaled(1)
+		if maxCLL > 0 || maxFALL > 0 {
+			parts = append(parts, fmt.Sprintf("MaxCLL %d cd/m², MaxFALL %d cd/m²", maxCLL, maxFALL))
+		}
+	}
+	return strings.Join(parts, " • ")
 }

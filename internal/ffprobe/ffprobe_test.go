@@ -54,6 +54,7 @@ func TestProber_ProbeBuildsJSONReportArgs(t *testing.T) {
 		"-print_format", "json",
 		"-show_format",
 		"-show_streams",
+		"-show_chapters",
 		"clip.mp4",
 	}
 	if got := runner.lastCmd.Args; !reflect.DeepEqual(got, wantArgs) {

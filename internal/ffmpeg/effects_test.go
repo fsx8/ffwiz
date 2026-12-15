@@ -443,3 +443,61 @@ func TestBuildMuteCmd_KeepsVideoAndSubtitleStreams(t *testing.T) {
 		t.Fatalf("subtitle streams must be stream-copied: %s", joined)
 	}
 }
+
+func TestLoudnormOutputName(t *testing.T) {
+	if got, want := LoudnormOutputName("/a/clip.mkv"), "clip_normalized.mkv"; got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+	if got, want := LoudnormOutputName("/a/song.mp3"), "song_normalized.mp3"; got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
+func TestBuildLoudnormCmd_VideoMultiAudioMKV(t *testing.T) {
+	cmd := BuildLoudnormCmd("in.mkv", true, 2, -16, -1.5, 11, "out.mkv")
+	want := []string{
+		"-i", "in.mkv",
+		"-map", "0:V?",
+		"-map", "0:a?",
+		"-map", "0:s?",
+		"-map", "0:t?", "-c:t", "copy",
+		"-c:v", "copy",
+		"-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
+		"-c:a", "aac", "-b:a", "192k",
+		"-c:s", "copy",
+		"-y", "out.mkv",
+	}
+	if !reflect.DeepEqual(cmd.Args, want) {
+		t.Fatalf("got  %#v\nwant %#v", cmd.Args, want)
+	}
+}
+
+func TestBuildLoudnormCmd_AudioOnlyContainersAndMPEG(t *testing.T) {
+	cmd := BuildLoudnormCmd("song.flac", false, 1, 0, 0, 0, "song_normalized.flac")
+	want := []string{
+		"-i", "song.flac",
+		"-map", "0:a?",
+		"-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
+		"-c:a", "flac",
+		"-y", "song_normalized.flac",
+	}
+	if !reflect.DeepEqual(cmd.Args, want) {
+		t.Fatalf("got  %#v\nwant %#v", cmd.Args, want)
+	}
+
+	// Audio-only MKV still retains subtitles and attachments.
+	mkvAudio := BuildLoudnormCmd("audio_subs.mkv", false, 1, -16, -1.5, 11, "out.mkv")
+	if !hasArg(mkvAudio.Args, "0:s?") || !hasArg(mkvAudio.Args, "0:t?") {
+		t.Fatalf("audio-only MKV loudnorm must keep subtitles and attachments: %#v", mkvAudio.Args)
+	}
+
+	// .mpg/.mpeg uses mp2 instead of AAC (rejected by MPEG-PS muxer).
+	mpg := BuildLoudnormCmd("clip.mpg", true, 1, -16, -1.5, 11, "clip_normalized.mpg")
+	if got := flagValue(mpg.Args, "-c:a"); got != "mp2" {
+		t.Fatalf(".mpg loudnorm -c:a = %q, want mp2", got)
+	}
+
+	if bad := BuildLoudnormCmd("in.mp4", true, 1, math.NaN(), -1.5, 11, "out.mp4"); len(bad.Args) != 0 {
+		t.Fatalf("NaN targetI must return zero Cmd, got %#v", bad.Args)
+	}
+}

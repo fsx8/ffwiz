@@ -61,12 +61,15 @@ Hello from ffwiz test fixtures
 00:00:02,500 --> 00:00:05,500
 A subtitle track for testing
 EOF
+# No -shortest: all inputs are finite (6s lavfi A/V, 5.5s srt); with -shortest
+# ffmpeg 4.4 ends the A/V streams at ~2.6s when the lavfi interleave finishes
+# early while the subtitle track still reports 5.5s.
 $FF -f lavfi -i testsrc2=size=640x360:rate=24:duration=6 \
     -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=6" \
     -i "$OUT/subs.srt" \
     -map 0:v -map 1:a -map 2:s \
     -c:v $X264 -c:a aac -b:a 96k -c:s srt \
-    -shortest "$OUT/subs.mkv"
+    "$OUT/subs.mkv"
 echo "  subs.mkv (+subs.srt)  1 video + 1 audio + 1 srt subtitle"
 
 # ------------------------------------------------------------ codec variety

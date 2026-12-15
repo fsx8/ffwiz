@@ -817,3 +817,47 @@ func TestInteractiveConvert_ExternalSourceEqualsInputStaysSlotZero(t *testing.T)
 		t.Fatalf("maps mismatch\ngot:  %#v\nwant: %#v", got, want)
 	}
 }
+
+func TestInteractiveConvert_ImportedMetadataAndDispositionOutputOrder(t *testing.T) {
+	tracks := []Track{
+		{Index: 0, Type: TrackVideo, Codec: "h264"},
+		{Index: 1, Type: TrackAudio, Codec: "aac"}, // removed -> shifts audio outIndex!
+		{Index: 2, Type: TrackAudio, Codec: "aac"}, // output a:0
+		{SourceFile: "comm.mp3", Index: 0, SourceIndex: 0, Type: TrackAudio, Codec: "mp3", Language: "jpn", Title: "Commentary", Default: true}, // output a:1
+		{Index: 3, Type: TrackSubtitle, Codec: "subrip"}, // output s:0
+		{SourceFile: "fr.srt", Index: 0, SourceIndex: 0, Type: TrackSubtitle, Codec: "subrip", Language: "fra", Title: "French SDH", Default: true, SubCharenc: "CP1252"}, // output s:1
+	}
+	actions := map[int]TrackActionInfo{1: {Action: ActionRemove}}
+	cmd := BuildInteractiveConvertCmd("in.mkv", "out.mkv", tracks, actions)
+	if cmd == nil {
+		t.Fatal("expected cmd")
+	}
+	want := []string{
+		"-i", "in.mkv",
+		"-i", "comm.mp3",
+		"-sub_charenc", "CP1252",
+		"-i", "fr.srt",
+		"-map", "0:0",
+		"-map", "0:2",
+		"-map", "1:0",
+		"-map", "0:3",
+		"-map", "2:0",
+		"-c:v:0", "copy",
+		"-disposition:a", "0",
+		"-c:a:0", "copy",
+		"-c:a:1", "copy",
+		"-metadata:s:a:1", "language=jpn",
+		"-metadata:s:a:1", "title=Commentary",
+		"-disposition:a:1", "default",
+		"-disposition:s", "0",
+		"-c:s:0", "copy",
+		"-c:s:1", "srt",
+		"-metadata:s:s:1", "language=fra",
+		"-metadata:s:s:1", "title=French SDH",
+		"-disposition:s:1", "default",
+		"-y", "out.mkv",
+	}
+	if !equalStrings(cmd.Args, want) {
+		t.Fatalf("args mismatch\ngot:  %#v\nwant: %#v", cmd.Args, want)
+	}
+}

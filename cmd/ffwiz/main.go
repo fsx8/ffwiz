@@ -79,6 +79,15 @@ func openLogFile() *os.File {
 }
 
 func main() {
+	// Non-interactive dry-run print mode: handled before top-level flag.Parse
+	// so action-specific flags (e.g. --crf, --start, --end) parse cleanly and
+	// no TUI or log file is touched.
+	if len(os.Args) > 1 && (os.Args[1] == "--print" || os.Args[1] == "-print") {
+		runner := execx.New()
+		prober := ffprobe.New(runner)
+		os.Exit(runPrint(context.Background(), prober, os.Args[2:], os.Stdout, os.Stderr))
+	}
+
 	var initialPath string
 	var showVersion bool
 	flag.StringVar(&initialPath, "path", "", "optional file or directory to open directly")
