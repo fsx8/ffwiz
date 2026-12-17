@@ -84,6 +84,20 @@ func FormatTwoPassScript(p1, p2 Cmd, passDir string) string {
 	return `PASSDIR=$(mktemp -d) && (trap 'rm -rf "$PASSDIR"' EXIT; ` + render(p1) + ` && ` + render(p2) + `)`
 }
 
+// FormatConcatScript renders a self-contained POSIX shell snippet for a
+// lossless concat-demuxer ffmpeg command whose list path contains placeholder.
+// It writes concatList into a private temp file via mktemp and removes it on
+// subshell exit so copied commands never reference a missing or deleted file.
+func FormatConcatScript(concatList string, cmd Cmd, listPlaceholder string) string {
+	var b strings.Builder
+	b.WriteString(ShellQuote(cmd.Name))
+	for _, a := range cmd.Args {
+		b.WriteByte(' ')
+		b.WriteString(shellQuoteWithVar(a, listPlaceholder, "$CONCATLIST"))
+	}
+	return `CONCATLIST=$(mktemp) && (trap 'rm -f "$CONCATLIST"' EXIT; printf '%s' ` + ShellQuote(concatList) + ` > "$CONCATLIST" && ` + b.String() + `)`
+}
+
 // shellQuoteWithVar shell-quotes arg while replacing every occurrence of
 // literal needle with an unquoted double-quoted shell variable expansion
 // (e.g. `"$PASSDIR"`).

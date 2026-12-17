@@ -38,7 +38,7 @@ func TestLosslessJoinProducesSummedDuration(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := filepath.Join(t.TempDir(), "joined_lossless.mp4")
-	cmd := ffx.BuildLosslessJoinCmd(listPath, out)
+	cmd := ffx.BuildLosslessJoinCmd(listPath, out, true)
 	runFFmpeg(t, 2*time.Minute, cmd.Args)
 
 	res := probeFile(t, out)

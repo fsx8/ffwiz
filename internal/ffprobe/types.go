@@ -47,6 +47,7 @@ type Stream struct {
 	Height             int               `json:"height"`
 	RFrameRate         string            `json:"r_frame_rate"`
 	AvgFrameRate       string            `json:"avg_frame_rate"`
+	TimeBase           string            `json:"time_base"`
 	SampleRate         string            `json:"sample_rate"`
 	BitsPerRawSample   string            `json:"bits_per_raw_sample"`
 	SampleFmt          string            `json:"sample_fmt"`

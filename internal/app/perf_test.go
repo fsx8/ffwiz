@@ -141,3 +141,25 @@ func TestBatchRun_GifUsesSinglePassForShortClipsAndTwoPassForLongClips(t *testin
 		t.Fatal("expected single-pass split GIF command for short clip")
 	}
 }
+
+func TestJoinWizard_LosslessPreviewCommandIsSelfContained(t *testing.T) {
+	dir := t.TempDir()
+	a := ffx.JoinInput{
+		Path: filepath.Join(dir, "a.mp4"), HasAudio: true, Width: 1920, Height: 1080,
+		CodedWidth: 1920, CodedHeight: 1080, SAR: "1:1",
+		VideoCodec: "h264", PixFmt: "yuv420p", FPS: "30/1", VideoTimeBase: "1/15360",
+		AudioCodec: "aac", SampleRate: "48000", Channels: 2, AudioTimeBase: "1/48000",
+	}
+	b := a
+	b.Path = filepath.Join(dir, "b.mp4")
+
+	m := newJoinWizard(Config{}, dir)
+	m.inputs = []ffx.JoinInput{a, b}
+	cmdStr := m.previewCommand(filepath.Join(dir, "out.mp4"))
+	if !strings.Contains(cmdStr, "mktemp") || !strings.Contains(cmdStr, "trap 'rm -f") {
+		t.Fatalf("lossless preview command must be self-contained with mktemp+trap, got: %s", cmdStr)
+	}
+	if strings.Contains(cmdStr, "concat_list.txt") {
+		t.Fatalf("lossless preview must not reference nonexistent concat_list.txt, got: %s", cmdStr)
+	}
+}

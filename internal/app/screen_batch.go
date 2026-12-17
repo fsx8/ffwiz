@@ -346,7 +346,7 @@ func newBatchRun(cfg Config, dir, format string, quality ffx.BatchVideoQuality) 
 		progCh:     make(chan batchProgMsg, 64),
 		exitCh:     make(chan struct{}),
 		probeT:     probeTimeout,
-		overwrites: countExistingOutputsFrom(files, existingNames, format, quality),
+		overwrites: countExistingOutputsFrom(dir, files, existingNames, format, quality),
 		style:      lipgloss.NewStyle().Padding(1, 2),
 	}
 }
@@ -358,10 +358,18 @@ func countExistingOutputs(dir, format string, quality ffx.BatchVideoQuality) int
 	if err != nil {
 		return 0
 	}
-	return countExistingOutputsFrom(files, existingNames, format, quality)
+	return countExistingOutputsFrom(dir, files, existingNames, format, quality)
 }
 
-func countExistingOutputsFrom(files []string, existingNames map[string]struct{}, format string, quality ffx.BatchVideoQuality) int {
+func countExistingOutputsFrom(dir string, files []string, existingNames map[string]struct{}, format string, quality ffx.BatchVideoQuality) int {
+	// Build a lowercase index so case-insensitive filesystems (macOS/Windows)
+	// fall back to a filesystem os.Stat check only when a case-folded match
+	// exists, avoiding false positives on case-sensitive filesystems and
+	// avoiding per-file stat syscalls in the common no-collision case.
+	lowerNames := make(map[string]struct{}, len(existingNames))
+	for name := range existingNames {
+		lowerNames[strings.ToLower(name)] = struct{}{}
+	}
 	n := 0
 	used := map[string]bool{}
 	for _, f := range files {
@@ -380,6 +388,8 @@ func countExistingOutputsFrom(files []string, existingNames map[string]struct{},
 		out := dedupeBatchOutputName(ffx.BatchOutputName(f, format), used)
 		used[out] = true
 		if _, exists := existingNames[out]; exists {
+			n++
+		} else if _, ciExists := lowerNames[strings.ToLower(out)]; ciExists && dir != "" && outputExists(filepath.Join(dir, out)) {
 			n++
 		}
 	}

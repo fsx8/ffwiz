@@ -177,15 +177,7 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.KeyMsg:
 		if m.step == "confirm" && msg.String() == "c" {
-			outPath := m.outputPath()
-			var cmdText string
-			if ffx.CanLosslessJoin(m.inputs, outPath) {
-				cmdText = execx.Cmd{Name: "ffmpeg", Args: ffx.BuildLosslessJoinCmd("concat_list.txt", outPath).Args}.String()
-			} else {
-				cmd := ffx.BuildJoinCmd(m.inputs, outPath, m.target)
-				cmdText = execx.Cmd{Name: "ffmpeg", Args: cmd.Args}.String()
-			}
-			return m, copyCommandCmd(m.cfg, cmdText)
+			return m, copyCommandCmd(m.cfg, m.previewCommand(m.outputPath()))
 		}
 		filtering := m.step == "select" && filterActive(m.list)
 		typing := m.step == "output" && textInputFocused(m.out)
@@ -306,24 +298,19 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if ffx.CanLosslessJoin(m.inputs, outPath) {
 					listFile, err := os.CreateTemp("", "ffwiz-concat-*.txt")
 					if err == nil {
-						paths := make([]string, len(m.inputs))
-						for i, in := range m.inputs {
-							p := in.Path
-							if abs, aerr := filepath.Abs(p); aerr == nil {
-								p = abs
-							}
-							paths[i] = p
-						}
-						_, werr := listFile.WriteString(ffx.FormatConcatList(paths))
+						concatContent := ffx.FormatConcatList(m.absInputPaths())
+						_, werr := listFile.WriteString(concatContent)
 						cerr := listFile.Close()
 						if werr == nil && cerr == nil {
 							listPath := listFile.Name()
-							cmd := ffx.BuildLosslessJoinCmd(listPath, outPath)
+							hasAudio := len(m.inputs) > 0 && m.inputs[0].HasAudio
+							cmd := ffx.BuildLosslessJoinCmd(listPath, outPath, hasAudio)
+							copyScript := m.previewCommand(outPath)
 							steps := []seqExecStep{
 								{title: "Joining videos (lossless copy)…", cmd: execx.Cmd{Name: "ffmpeg", Args: cmd.Args}},
 							}
 							cleanup := func() { _ = os.Remove(listPath) }
-							return m, push(newSeqExecScreen(m.cfg, steps, expected, cleanup))
+							return m, push(newSeqExecScreen(m.cfg, steps, expected, cleanup, copyScript))
 						}
 						_ = os.Remove(listFile.Name())
 					}
@@ -390,14 +377,8 @@ func (m *joinWizard) confirmView() string {
 		}
 	}
 
-	var cmd ffx.Cmd
-	if lossless {
-		cmd = ffx.BuildLosslessJoinCmd("concat_list.txt", outPath)
-	} else {
-		cmd = ffx.BuildJoinCmd(m.inputs, outPath, m.target)
-	}
 	sb.WriteString("\n" + lipgloss.NewStyle().Bold(true).Render("Command:") + "\n")
-	sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(sanitizeDisplay(execx.Cmd{Name: "ffmpeg", Args: cmd.Args}.String())) + "\n")
+	sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(sanitizeDisplay(m.previewCommand(outPath))) + "\n")
 
 	if p := m.guard.armedFor; p != "" {
 		sb.WriteString(renderWarnLine(m.guard))
@@ -431,6 +412,37 @@ func (m *joinWizard) selectedPaths() []string {
 		}
 	}
 	return selected
+}
+
+func (m *joinWizard) absInputPaths() []string {
+	paths := make([]string, len(m.inputs))
+	for i, in := range m.inputs {
+		p := in.Path
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		paths[i] = p
+	}
+	return paths
+}
+
+// previewCommand returns the copy-pasteable shell command for confirmView,
+// pressing `c`, and seqExecScreen's clipboard export. For lossless concat
+// joins it emits a self-contained mktemp script that creates and cleans up
+// the concat list file instead of referencing a nonexistent or deleted file.
+func (m *joinWizard) previewCommand(outPath string) string {
+	if ffx.CanLosslessJoin(m.inputs, outPath) {
+		const placeholder = "__FFWIZ_CONCATLIST__"
+		hasAudio := len(m.inputs) > 0 && m.inputs[0].HasAudio
+		cmd := ffx.BuildLosslessJoinCmd(placeholder, outPath, hasAudio)
+		return execx.FormatConcatScript(
+			ffx.FormatConcatList(m.absInputPaths()),
+			execx.Cmd{Name: "ffmpeg", Args: cmd.Args},
+			placeholder,
+		)
+	}
+	cmd := ffx.BuildJoinCmd(m.inputs, outPath, m.target)
+	return execx.Cmd{Name: "ffmpeg", Args: cmd.Args}.String()
 }
 
 func (m *joinWizard) outputPath() string {
@@ -522,6 +534,7 @@ func (m *joinWizard) probeCmd(selected []string) tea.Cmd {
 					in.AudioCodec = s.CodecName
 					in.SampleRate = s.SampleRate
 					in.Channels = s.Channels
+					in.AudioTimeBase = s.TimeBase
 				}
 				in.HasAudio = true
 				if target.SampleRate == "" {
@@ -561,10 +574,14 @@ func (m *joinWizard) probeCmd(selected []string) tea.Cmd {
 				w, h := v.DisplayDims()
 				in.Width = w
 				in.Height = h
+				in.CodedWidth = v.Width
+				in.CodedHeight = v.Height
+				in.Rotation = v.RotationDeg()
 				in.SAR = normalizeSAR(v.SampleAspectRatio)
 				in.VideoCodec = v.CodecName
 				in.PixFmt = v.PixFmt
 				in.FPS = v.AvgFrameRate
+				in.VideoTimeBase = v.TimeBase
 				if !haveColor {
 					transfer, pixFmt = v.ColorTransfer, v.PixFmt
 					haveColor = true

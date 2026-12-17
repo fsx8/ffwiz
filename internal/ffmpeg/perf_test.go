@@ -75,9 +75,10 @@ func TestJoin_SkipsRedundantScaleForSquarePixels(t *testing.T) {
 
 func TestCanLosslessJoinAndBuildLosslessJoinCmd(t *testing.T) {
 	a := JoinInput{
-		Path: "a.mp4", HasAudio: true, Width: 1920, Height: 1080, SAR: "1:1",
-		VideoCodec: "h264", PixFmt: "yuv420p", FPS: "30/1",
-		AudioCodec: "aac", SampleRate: "48000", Channels: 2,
+		Path: "a.mp4", HasAudio: true, Width: 1920, Height: 1080,
+		CodedWidth: 1920, CodedHeight: 1080, Rotation: 0, SAR: "1:1",
+		VideoCodec: "h264", PixFmt: "yuv420p", FPS: "30/1", VideoTimeBase: "1/15360",
+		AudioCodec: "aac", SampleRate: "48000", Channels: 2, AudioTimeBase: "1/48000",
 	}
 	b := a
 	b.Path = "b.mp4"
@@ -88,8 +89,37 @@ func TestCanLosslessJoinAndBuildLosslessJoinCmd(t *testing.T) {
 	if CanLosslessJoin([]JoinInput{a, b}, "out.webm") {
 		t.Fatal("H.264/AAC inputs must not allow lossless join into .webm")
 	}
+
+	// Mismatched video time base must fall back to re-encoding.
+	bDiffTB := b
+	bDiffTB.VideoTimeBase = "1/90000"
+	if CanLosslessJoin([]JoinInput{a, bDiffTB}, "out.mp4") {
+		t.Fatal("mismatched video time bases must not allow lossless join")
+	}
+
+	// Mismatched audio time base must fall back to re-encoding.
+	bDiffATB := b
+	bDiffATB.AudioTimeBase = "1/44100"
+	if CanLosslessJoin([]JoinInput{a, bDiffATB}, "out.mp4") {
+		t.Fatal("mismatched audio time bases must not allow lossless join")
+	}
+
+	// Same DisplayDims (240x320) but different CodedDims/Rotation must fall back to re-encoding.
+	rotClip := a
+	rotClip.Width, rotClip.Height = 240, 320
+	rotClip.CodedWidth, rotClip.CodedHeight = 320, 240
+	rotClip.Rotation = 90
+	plainClip := a
+	plainClip.Width, plainClip.Height = 240, 320
+	plainClip.CodedWidth, plainClip.CodedHeight = 240, 320
+	plainClip.Rotation = 0
+	if CanLosslessJoin([]JoinInput{rotClip, plainClip}, "out.mp4") {
+		t.Fatal("mismatched coded dimensions/rotation must not allow lossless join")
+	}
+
 	bDiff := b
 	bDiff.Width = 1280
+	bDiff.CodedWidth = 1280
 	if CanLosslessJoin([]JoinInput{a, bDiff}, "out.mp4") {
 		t.Fatal("mismatched resolutions must not allow lossless join")
 	}
@@ -99,9 +129,19 @@ func TestCanLosslessJoinAndBuildLosslessJoinCmd(t *testing.T) {
 		t.Fatalf("unexpected concat list escaping: %q", list)
 	}
 
-	cmd := BuildLosslessJoinCmd("/tmp/list.txt", "out.mp4")
-	if flagValue(cmd.Args, "-f") != "concat" || flagValue(cmd.Args, "-c") != "copy" {
-		t.Fatalf("unexpected lossless join cmd: %#v", cmd.Args)
+	cmdWithAudio := BuildLosslessJoinCmd("/tmp/list.txt", "out.mp4", true)
+	if flagValue(cmdWithAudio.Args, "-f") != "concat" || flagValue(cmdWithAudio.Args, "-c") != "copy" {
+		t.Fatalf("unexpected lossless join cmd: %#v", cmdWithAudio.Args)
+	}
+	joined := strings.Join(cmdWithAudio.Args, " ")
+	if !strings.Contains(joined, "-map 0:v:0 -map 0:a:0") {
+		t.Fatalf("lossless join with audio must explicitly map 0:v:0 and 0:a:0, got %#v", cmdWithAudio.Args)
+	}
+
+	cmdNoAudio := BuildLosslessJoinCmd("/tmp/list.txt", "out.mp4", false)
+	joinedNoAudio := strings.Join(cmdNoAudio.Args, " ")
+	if !strings.Contains(joinedNoAudio, "-map 0:v:0 -an") {
+		t.Fatalf("lossless join without audio must explicitly map 0:v:0 and -an, got %#v", cmdNoAudio.Args)
 	}
 }
 
