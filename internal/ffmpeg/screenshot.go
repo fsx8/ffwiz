@@ -5,6 +5,8 @@ import (
 	"strings"
 )
 
+var screenshotTSReplacer = strings.NewReplacer(":", "-", ".", "-", "/", "-", "\\", "-")
+
 // ScreenshotOutputName derives the default output name for a frame grab:
 // <base>_frame_<ts>.<format> where <ts> is the raw timestamp with ':' and
 // '.' replaced by '-' so it is safe for filenames,
@@ -12,7 +14,7 @@ import (
 func ScreenshotOutputName(inputPath, timestamp, format string) string {
 	ext := filepath.Ext(inputPath)
 	base := strings.TrimSuffix(filepath.Base(inputPath), ext)
-	ts := strings.NewReplacer(":", "-", ".", "-", "/", "-", "\\", "-").Replace(timestamp)
+	ts := screenshotTSReplacer.Replace(timestamp)
 	return base + "_frame_" + ts + "." + format
 }
 

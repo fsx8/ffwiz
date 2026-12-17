@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -45,9 +46,10 @@ type seqExecModel struct {
 	spin spinner.Model
 	vp   viewport.Model
 
-	curIdx   int
-	curTitle string
-	curCmd   execx.Cmd
+	curIdx        int
+	curTitle      string
+	curCmd        execx.Cmd
+	curCmdDisplay string // pre-quoted and sanitized curCmd.String() for View()
 
 	lines    []string
 	maxLines int
@@ -100,6 +102,7 @@ func newSeqExecScreen(cfg Config, steps []seqExecStep, expectedTotal time.Durati
 		spin:          sp,
 		curTitle:      title,
 		curCmd:        cmd,
+		curCmdDisplay: sanitizeDisplay(cmd.String()),
 		maxLines:      200,
 		startedAt:     time.Now(),
 		style:         lipgloss.NewStyle().Padding(1, 2),
@@ -158,10 +161,7 @@ func (m *seqExecModel) runSequence() {
 			},
 			func(line string) {
 				if line != "" {
-					m.tailBuf = append(m.tailBuf, line)
-					if len(m.tailBuf) > execTailLines {
-						m.tailBuf = m.tailBuf[len(m.tailBuf)-execTailLines:]
-					}
+					m.tailBuf = appendBoundedLine(m.tailBuf, line, execTailLines)
 				}
 				select {
 				case m.lineCh <- line:
@@ -225,16 +225,42 @@ drain:
 
 func pollSeqExec(m *seqExecModel) tea.Cmd {
 	return func() tea.Msg {
+		timer := time.NewTimer(100 * time.Millisecond)
+		defer timer.Stop()
 		select {
 		case st := <-m.stepCh:
 			return st
 		case line := <-m.lineCh:
-			return execLineMsg{line: line}
+			lines := []string{line}
+			var progs []string
+			for len(lines)+len(progs) < 64 {
+				select {
+				case l := <-m.lineCh:
+					lines = append(lines, l)
+				case p := <-m.progCh:
+					progs = append(progs, p)
+				default:
+					return execBatchMsg{lines: lines, progs: progs}
+				}
+			}
+			return execBatchMsg{lines: lines, progs: progs}
 		case line := <-m.progCh:
-			return execProgMsg{line: line}
+			progs := []string{line}
+			var lines []string
+			for len(lines)+len(progs) < 64 {
+				select {
+				case p := <-m.progCh:
+					progs = append(progs, p)
+				case l := <-m.lineCh:
+					lines = append(lines, l)
+				default:
+					return execBatchMsg{lines: lines, progs: progs}
+				}
+			}
+			return execBatchMsg{lines: lines, progs: progs}
 		case done := <-m.doneCh:
 			return done
-		case <-time.After(100 * time.Millisecond):
+		case <-timer.C:
 			return execTickMsg{}
 		}
 	}
@@ -312,25 +338,39 @@ func (m *seqExecModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.curIdx = msg.index
 		m.curTitle = msg.title
 		m.curCmd = msg.cmd
+		m.curCmdDisplay = sanitizeDisplay(msg.cmd.String())
 		m.tracker = ffx.ProgressTracker{}
 		m.startedAt = time.Now()
 		header := fmt.Sprintf("--- %s ---", sanitizeDisplay(msg.title))
-		m.lines = append(m.lines, header)
-		if len(m.lines) > m.maxLines {
-			m.lines = m.lines[len(m.lines)-m.maxLines:]
-		}
+		m.lines = appendBoundedLine(m.lines, header, m.maxLines)
 		atBottom := m.vp.AtBottom()
 		m.vp.SetContent(m.renderLog())
 		if atBottom {
 			m.vp.GotoBottom()
 		}
 		return m, pollSeqExec(m)
+	case execBatchMsg:
+		added := false
+		for _, l := range msg.lines {
+			if l != "" {
+				m.lines = appendBoundedLine(m.lines, sanitizeDisplay(l), m.maxLines)
+				added = true
+			}
+		}
+		for _, p := range msg.progs {
+			m.tracker.Observe(p)
+		}
+		if added {
+			atBottom := m.vp.AtBottom()
+			m.vp.SetContent(m.renderLog())
+			if atBottom {
+				m.vp.GotoBottom()
+			}
+		}
+		return m, pollSeqExec(m)
 	case execLineMsg:
 		if msg.line != "" {
-			m.lines = append(m.lines, sanitizeDisplay(msg.line))
-			if len(m.lines) > m.maxLines {
-				m.lines = m.lines[len(m.lines)-m.maxLines:]
-			}
+			m.lines = appendBoundedLine(m.lines, sanitizeDisplay(msg.line), m.maxLines)
 			atBottom := m.vp.AtBottom()
 			m.vp.SetContent(m.renderLog())
 			if atBottom {
@@ -366,8 +406,12 @@ func (m *seqExecModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *seqExecModel) View() string {
-	header := lipgloss.NewStyle().Bold(true).Render(m.curTitle) + "\n" +
-		lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(sanitizeDisplay(m.curCmd.String())) + "\n\n"
+	cmdDisp := m.curCmdDisplay
+	if cmdDisp == "" && (m.curCmd.Name != "" || len(m.curCmd.Args) > 0) {
+		cmdDisp = sanitizeDisplay(m.curCmd.String())
+	}
+	header := styleBold.Render(m.curTitle) + "\n" +
+		styleMuted.Render(cmdDisp) + "\n\n"
 
 	if prog := m.progressLine(); m.running && prog != "" {
 		header += prog + "\n\n"
@@ -376,18 +420,18 @@ func (m *seqExecModel) View() string {
 	footer := ""
 	switch {
 	case m.running:
-		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(m.spin.View()+" Running… (Esc cancels • ↑/↓ scroll • c/y copy cmd • q quits)")
+		footer = "\n" + styleMuted.Render(m.spin.View()+" Running… (Esc cancels • ↑/↓ scroll • c/y copy cmd • q quits)")
 	case m.done == nil:
 		footer = ""
 	case m.done.err != nil && m.wasCancelled():
-		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("Cancelled.\nEnter to go back • c/y copy cmd • q to quit")
+		footer = "\n" + styleWarn.Render("Cancelled.\nEnter to go back • c/y copy cmd • q to quit")
 	case m.done.err != nil:
-		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Failed: "+sanitizeDisplay(m.done.err.Error())+"\nEnter to go back • c/y copy cmd • q to quit")
+		footer = "\n" + styleErr.Render("Failed: "+sanitizeDisplay(m.done.err.Error())+"\nEnter to go back • c/y copy cmd • q to quit")
 	default:
-		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render("Done.\nEnter to go back • c/y copy cmd • q to quit")
+		footer = "\n" + styleOK.Render("Done.\nEnter to go back • c/y copy cmd • q to quit")
 	}
 	if m.status != "" {
-		footer += "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Render(sanitizeDisplay(m.status))
+		footer += "\n" + styleAccent.Render(sanitizeDisplay(m.status))
 	}
 
 	return m.style.Render(header + m.vp.View() + footer)
@@ -397,7 +441,7 @@ func (m *seqExecModel) progressLine() string {
 	if m.expectedTotal <= 0 {
 		if s := m.tracker.Sample(); s.OutTime > 0 {
 			return fmt.Sprintf("%s processed",
-				lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(formatDur(s.OutTime)))
+				styleMuted.Render(formatDur(s.OutTime)))
 		}
 		return ""
 	}
@@ -415,8 +459,7 @@ func (m *seqExecModel) progressLine() string {
 	if s.Speed > 0 {
 		info += fmt.Sprintf("  %.1fx", s.Speed)
 	}
-	info = lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(info)
-	return lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Render(bar) + info
+	return styleAccent.Render(bar) + styleMuted.Render(info)
 }
 
 func (m *seqExecModel) wasCancelled() bool {
@@ -427,11 +470,7 @@ func (m *seqExecModel) renderLog() string {
 	if len(m.lines) == 0 {
 		return ""
 	}
-	out := ""
-	for _, l := range m.lines {
-		out += l + "\n"
-	}
-	return out
+	return strings.Join(m.lines, "\n") + "\n"
 }
 
 // allCommandsText returns the shell-ready copyable command text. When a

@@ -84,7 +84,7 @@ func main() {
 	// no TUI or log file is touched.
 	if len(os.Args) > 1 && (os.Args[1] == "--print" || os.Args[1] == "-print") {
 		runner := execx.New()
-		prober := ffprobe.New(runner)
+		prober := ffprobe.NewCached(ffprobe.New(runner))
 		os.Exit(runPrint(context.Background(), prober, os.Args[2:], os.Stdout, os.Stderr))
 	}
 
@@ -117,7 +117,7 @@ func main() {
 	}
 
 	runner := execx.New()
-	prober := ffprobe.New(runner)
+	prober := ffprobe.NewCached(ffprobe.New(runner))
 
 	if err := app.CheckFFmpegFFprobe(context.Background(), runner); err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())

@@ -7,7 +7,6 @@ import (
 
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/textinput"
-	"github.com/charmbracelet/lipgloss"
 )
 
 // probeTimeout bounds every one-shot ffprobe call issued from a screen.
@@ -100,7 +99,7 @@ func renderErrLine(msg string) string {
 	if msg == "" {
 		return ""
 	}
-	return "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(sanitizeMultiline(msg))
+	return "\n" + styleErr.Render(sanitizeMultiline(msg))
 }
 
 // renderWarnLine renders an armed overwrite-guard warning in orange;
@@ -109,7 +108,7 @@ func renderWarnLine(g overwriteGuard) string {
 	if g.armedFor == "" {
 		return ""
 	}
-	return "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(g.warningText(g.armedFor))
+	return "\n" + styleWarn.Render(g.warningText(g.armedFor))
 }
 
 // newShortInput returns a short single-line text input (time specs, CRF,
@@ -147,12 +146,23 @@ func (i simpleItem) Description() string { return "" }
 func (i simpleItem) FilterValue() string { return i.value }
 
 // dirItem is a navigable directory entry in a file list; name ".." marks
-// the parent directory.
+// the parent directory. displayTitle may be pre-computed on construction to
+// avoid re-sanitizing on every render frame.
 type dirItem struct {
-	name string
-	path string // absolute directory path
+	name         string
+	path         string // absolute directory path
+	displayTitle string
 }
 
-func (i dirItem) Title() string       { return sanitizeDisplay(i.name) + "/" }
+func newDirItem(name, path string) dirItem {
+	return dirItem{name: name, path: path, displayTitle: sanitizeDisplay(name) + "/"}
+}
+
+func (i dirItem) Title() string {
+	if i.displayTitle != "" {
+		return i.displayTitle
+	}
+	return sanitizeDisplay(i.name) + "/"
+}
 func (i dirItem) Description() string { return "" }
 func (i dirItem) FilterValue() string { return i.name }

@@ -24,6 +24,14 @@ type execLineMsg struct{ line string }
 
 type execProgMsg struct{ line string }
 
+// execBatchMsg delivers multiple queued stderr/progress lines in a single
+// Bubble Tea Update cycle, avoiding one full viewport rebuild and terminal
+// redraw per line during bursty ffmpeg output.
+type execBatchMsg struct {
+	lines []string
+	progs []string
+}
+
 type execProbeMsg struct{ total time.Duration }
 
 type execDoneMsg struct {
@@ -53,9 +61,10 @@ const execTailLines = 50
 type execTickMsg struct{}
 
 type execModel struct {
-	cfg   Config
-	title string
-	cmd   execx.Cmd
+	cfg        Config
+	title      string
+	cmd        execx.Cmd
+	cmdDisplay string // pre-quoted and sanitized cmd.String() for View()
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -115,16 +124,17 @@ func newExecScreen(cfg Config, title string, cmd execx.Cmd, expectedTotal ...tim
 	sp.Spinner = spinner.Dot
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &execModel{
-		cfg:       cfg,
-		title:     title,
-		cmd:       cmd,
-		ctx:       ctx,
-		cancel:    cancel,
-		spin:      sp,
-		maxLines:  200,
-		probing:   true,
-		startedAt: time.Now(),
-		style:     lipgloss.NewStyle().Padding(1, 2),
+		cfg:        cfg,
+		title:      title,
+		cmd:        cmd,
+		cmdDisplay: sanitizeDisplay(cmd.String()),
+		ctx:        ctx,
+		cancel:     cancel,
+		spin:       sp,
+		maxLines:   200,
+		probing:    true,
+		startedAt:  time.Now(),
+		style:      lipgloss.NewStyle().Padding(1, 2),
 	}
 	if len(expectedTotal) > 0 {
 		m.expectedTotal = expectedTotal[0]
@@ -183,10 +193,7 @@ func (m *execModel) Init() tea.Cmd {
 					// skips them); keeping them out of the tail keeps
 					// the done-time merge aligned.
 					if line != "" {
-						m.tailBuf = append(m.tailBuf, line)
-						if len(m.tailBuf) > execTailLines {
-							m.tailBuf = m.tailBuf[len(m.tailBuf)-execTailLines:]
-						}
+						m.tailBuf = appendBoundedLine(m.tailBuf, line, execTailLines)
 					}
 					select {
 					case m.lineCh <- line:
@@ -341,16 +348,42 @@ outer:
 
 func pollExec(m *execModel) tea.Cmd {
 	return func() tea.Msg {
+		timer := time.NewTimer(100 * time.Millisecond)
+		defer timer.Stop()
 		select {
 		case line := <-m.lineCh:
-			return execLineMsg{line: line}
+			lines := []string{line}
+			var progs []string
+			for len(lines)+len(progs) < 64 {
+				select {
+				case l := <-m.lineCh:
+					lines = append(lines, l)
+				case p := <-m.progCh:
+					progs = append(progs, p)
+				default:
+					return execBatchMsg{lines: lines, progs: progs}
+				}
+			}
+			return execBatchMsg{lines: lines, progs: progs}
 		case line := <-m.progCh:
-			return execProgMsg{line: line}
+			progs := []string{line}
+			var lines []string
+			for len(lines)+len(progs) < 64 {
+				select {
+				case p := <-m.progCh:
+					progs = append(progs, p)
+				case l := <-m.lineCh:
+					lines = append(lines, l)
+				default:
+					return execBatchMsg{lines: lines, progs: progs}
+				}
+			}
+			return execBatchMsg{lines: lines, progs: progs}
 		case dur := <-m.probeCh:
 			return execProbeMsg{total: dur}
 		case done := <-m.doneCh:
 			return done
-		case <-time.After(100 * time.Millisecond):
+		case <-timer.C:
 			return execTickMsg{}
 		}
 	}
@@ -438,12 +471,28 @@ func (m *execModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.spin, cmd = m.spin.Update(msg)
 			return m, cmd
 		}
+	case execBatchMsg:
+		added := false
+		for _, l := range msg.lines {
+			if l != "" {
+				m.lines = appendBoundedLine(m.lines, sanitizeDisplay(l), m.maxLines)
+				added = true
+			}
+		}
+		for _, p := range msg.progs {
+			m.tracker.Observe(p)
+		}
+		if added {
+			atBottom := m.vp.AtBottom()
+			m.vp.SetContent(m.renderLog())
+			if atBottom {
+				m.vp.GotoBottom()
+			}
+		}
+		return m, pollExec(m)
 	case execLineMsg:
 		if msg.line != "" {
-			m.lines = append(m.lines, sanitizeDisplay(msg.line))
-			if len(m.lines) > m.maxLines {
-				m.lines = m.lines[len(m.lines)-m.maxLines:]
-			}
+			m.lines = appendBoundedLine(m.lines, sanitizeDisplay(msg.line), m.maxLines)
 			// Only follow the output if the user is already at the bottom,
 			// so scrolling back through the log is not fought by new lines.
 			atBottom := m.vp.AtBottom()
@@ -495,8 +544,12 @@ func (m *execModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *execModel) View() string {
-	header := lipgloss.NewStyle().Bold(true).Render(m.title) + "\n" +
-		lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(sanitizeDisplay(m.cmd.String())) + "\n\n"
+	cmdDisp := m.cmdDisplay
+	if cmdDisp == "" && (m.cmd.Name != "" || len(m.cmd.Args) > 0) {
+		cmdDisp = sanitizeDisplay(m.cmd.String())
+	}
+	header := styleBold.Render(m.title) + "\n" +
+		styleMuted.Render(cmdDisp) + "\n\n"
 
 	if prog := m.progressLine(); m.running && prog != "" {
 		header += prog + "\n\n"
@@ -505,18 +558,18 @@ func (m *execModel) View() string {
 	footer := ""
 	switch {
 	case m.running:
-		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(m.spin.View()+" Running… (Esc cancels • ↑/↓ scroll • c/y copy cmd • q quits)")
+		footer = "\n" + styleMuted.Render(m.spin.View()+" Running… (Esc cancels • ↑/↓ scroll • c/y copy cmd • q quits)")
 	case m.done == nil:
 		footer = ""
 	case m.done.err != nil && m.wasCancelled():
-		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("Cancelled.\nEnter to go back • c/y copy cmd • q to quit")
+		footer = "\n" + styleWarn.Render("Cancelled.\nEnter to go back • c/y copy cmd • q to quit")
 	case m.done.err != nil:
-		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Failed: "+m.done.err.Error()+"\nEnter to go back • c/y copy cmd • q to quit")
+		footer = "\n" + styleErr.Render("Failed: "+m.done.err.Error()+"\nEnter to go back • c/y copy cmd • q to quit")
 	default:
-		footer = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render("Done.\nEnter to go back • c/y copy cmd • q to quit")
+		footer = "\n" + styleOK.Render("Done.\nEnter to go back • c/y copy cmd • q to quit")
 	}
 	if m.copyStatus != "" {
-		footer += "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Render(sanitizeDisplay(m.copyStatus))
+		footer += "\n" + styleAccent.Render(sanitizeDisplay(m.copyStatus))
 	}
 
 	return m.style.Render(header + m.vp.View() + footer)
@@ -528,7 +581,7 @@ func (m *execModel) progressLine() string {
 	if m.probing || m.dur <= 0 {
 		if s := m.tracker.Sample(); s.OutTime > 0 {
 			return fmt.Sprintf("%s processed",
-				lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(formatDur(s.OutTime)))
+				styleMuted.Render(formatDur(s.OutTime)))
 		}
 		return ""
 	}
@@ -546,8 +599,7 @@ func (m *execModel) progressLine() string {
 	if s.Speed > 0 {
 		info += fmt.Sprintf("  %.1fx", s.Speed)
 	}
-	info = lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(info)
-	return lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Render(bar) + info
+	return styleAccent.Render(bar) + styleMuted.Render(info)
 }
 
 func progressWidth(vpWidth int) int {
@@ -571,11 +623,7 @@ func (m *execModel) renderLog() string {
 	if len(m.lines) == 0 {
 		return ""
 	}
-	out := ""
-	for _, l := range m.lines {
-		out += l + "\n"
-	}
-	return out
+	return strings.Join(m.lines, "\n") + "\n"
 }
 
 // speedFactorFromArgs detects a setpts=PTS/<factor> video filter and
@@ -612,16 +660,45 @@ func execTotalDuration(ctx context.Context, prober ffprobe.Prober, args []string
 	if prober == nil {
 		return 0
 	}
-	var total time.Duration
+	var inputs []string
 	for i, a := range args {
-		if a != "-i" || i+1 >= len(args) {
-			continue
+		if a == "-i" && i+1 < len(args) {
+			inputs = append(inputs, args[i+1])
 		}
-		res, err := prober.Probe(ctx, args[i+1])
-		if err != nil || res == nil {
-			continue
+	}
+	var total time.Duration
+	if len(inputs) == 1 {
+		if res, err := prober.Probe(ctx, inputs[0]); err == nil && res != nil {
+			if d, ok := parseProbeSeconds(res.Format.Duration); ok {
+				total = d
+			}
 		}
-		if d, ok := parseProbeSeconds(res.Format.Duration); ok {
+	} else if len(inputs) > 1 {
+		durs := make([]time.Duration, len(inputs))
+		const maxWorkers = 4
+		sem := make(chan struct{}, maxWorkers)
+		var wg sync.WaitGroup
+		for i, in := range inputs {
+			wg.Add(1)
+			go func(idx int, path string) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				res, err := prober.Probe(ctx, path)
+				if err != nil || res == nil {
+					return
+				}
+				if d, ok := parseProbeSeconds(res.Format.Duration); ok {
+					durs[idx] = d
+				}
+			}(i, in)
+		}
+		wg.Wait()
+		for _, d := range durs {
 			total += d
 		}
 	}

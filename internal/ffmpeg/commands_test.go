@@ -13,14 +13,11 @@ func TestTrimOutputName(t *testing.T) {
 
 func TestBuildTrimCmd(t *testing.T) {
 	cmd := BuildTrimCmd("in.mp4", "00:00:01", "00:00:02", "out.mp4")
-	if got, want := cmd.Args[0], "-i"; got != want {
-		t.Fatalf("unexpected args: %#v", cmd.Args)
-	}
 	if got := flagValue(cmd.Args, "-ss"); got != "00:00:01" {
 		t.Fatalf("expected -ss 00:00:01, got %q", got)
 	}
-	if got := flagValue(cmd.Args, "-to"); got != "00:00:02" {
-		t.Fatalf("expected -to 00:00:02, got %q", got)
+	if got := flagValue(cmd.Args, "-t"); got != "00:00:01" {
+		t.Fatalf("expected -t 00:00:01, got %q", got)
 	}
 	if got := flagValue(cmd.Args, "-c"); got != "copy" {
 		t.Fatalf("expected -c copy, got %q", got)
@@ -37,11 +34,10 @@ func TestBuildTrimCmd_MapsEveryStream(t *testing.T) {
 	}
 }
 
-// -ss/-to must sit AFTER -i (with -i's value occupying the next slot):
-// input-side -to requires ffmpeg >= 5.0, so seeking deliberately happens
-// on the output side to stay compatible with ffmpeg 4.x (Ubuntu 22.04).
-func TestBuildTrimCmd_SeekFlagsAreOutputSide(t *testing.T) {
-	cmd := BuildTrimCmd("in.mp4", "00:00:01", "00:00:02", "out.mp4")
+// Input-side -ss before -i enables container-index seeking, while output-side
+// -t (duration) avoids input-side -to which breaks on ffmpeg 4.x.
+func TestBuildTrimCmd_SeekFlagsAreInputSSOutputDuration(t *testing.T) {
+	cmd := BuildTrimCmd("in.mp4", "00:00:01", "00:00:05", "out.mp4")
 	index := func(arg string) int {
 		for i, a := range cmd.Args {
 			if a == arg {
@@ -50,12 +46,18 @@ func TestBuildTrimCmd_SeekFlagsAreOutputSide(t *testing.T) {
 		}
 		return -1
 	}
-	i, ss, to := index("-i"), index("-ss"), index("-to")
-	if i < 0 || ss < 0 || to < 0 {
-		t.Fatalf("expected -i, -ss and -to, got %#v", cmd.Args)
+	i, ss, dur := index("-i"), index("-ss"), index("-t")
+	if i < 0 || ss < 0 || dur < 0 {
+		t.Fatalf("expected -ss, -i and -t, got %#v", cmd.Args)
 	}
-	if ss <= i+1 || to <= i+1 {
-		t.Fatalf("-ss/-to must come after -i and its value (output-side seek): -i@%d -ss@%d -to@%d, args %#v", i, ss, to, cmd.Args)
+	if ss >= i {
+		t.Fatalf("-ss must come before -i for fast container seeking: -ss@%d -i@%d, args %#v", ss, i, cmd.Args)
+	}
+	if dur <= i+1 {
+		t.Fatalf("-t must come after -i (output-side duration for ffmpeg 4.x compat): -i@%d -t@%d, args %#v", i, dur, cmd.Args)
+	}
+	if got := flagValue(cmd.Args, "-t"); got != "00:00:04" {
+		t.Fatalf("-t = %q, want 00:00:04", got)
 	}
 }
 
@@ -76,11 +78,20 @@ func TestBuildAccurateTrimCmd_SDRAndHDR(t *testing.T) {
 	if got := flagValue(cmd.Args, "-ss"); got != "00:00:01.250" {
 		t.Fatalf("-ss = %q, want 00:00:01.250", got)
 	}
-	if got := flagValue(cmd.Args, "-to"); got != "00:00:04.500" {
-		t.Fatalf("-to = %q, want 00:00:04.500", got)
+	if got := flagValue(cmd.Args, "-t"); got != "00:00:03.250" {
+		t.Fatalf("-t = %q, want 00:00:03.250", got)
 	}
 	if got := flagValue(cmd.Args, "-c:s:0"); got != "mov_text" {
 		t.Fatalf("-c:s:0 = %q, want mov_text", got)
+	}
+
+	// Deep seek (>10s) uses hybrid seeking: input-side -ss (start-10s) + output-side -ss 10s -t dur.
+	deepCmd := BuildAccurateTrimCmd("in.mp4", "00:01:30", "00:02:00", "out.mp4", l)
+	if deepCmd.Args[0] != "-ss" || deepCmd.Args[1] != "00:01:20" || deepCmd.Args[2] != "-i" {
+		t.Fatalf("deep accurate trim must fast-seek input-side to start-10s, got %#v", deepCmd.Args)
+	}
+	if got := flagValue(deepCmd.Args, "-t"); got != "00:00:30" {
+		t.Fatalf("deep accurate trim -t = %q, want 00:00:30", got)
 	}
 
 	// HDR branch keeps 10-bit HEVC + setparams + hvc1 for MP4.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/spinner"
@@ -30,6 +31,7 @@ func (i burnSubItem) FilterValue() string { return i.label }
 
 type burnSubProbeMsg struct {
 	hasVideo    bool
+	dur         float64
 	items       []burnSubItem
 	bitmapCount int
 	layout      ffx.StreamLayout
@@ -55,6 +57,7 @@ type burnSubsWizard struct {
 	spin        spinner.Model
 	probeCancel context.CancelFunc
 	hasVideo    bool
+	dur         float64
 	bitmapCount int
 	layout      ffx.StreamLayout
 	props       ffx.ColorProps
@@ -113,8 +116,10 @@ func (m *burnSubsWizard) Init() tea.Cmd {
 		if err != nil || res == nil {
 			return burnSubProbeMsg{err: err, owner: m}
 		}
+		dur, _ := res.Duration()
 		msg := burnSubProbeMsg{
 			hasVideo: res.HasVideo(),
+			dur:      dur,
 			layout:   streamLayout(res),
 			owner:    m,
 		}
@@ -206,6 +211,7 @@ func (m *burnSubsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.hasVideo = msg.hasVideo
+		m.dur = msg.dur
 		m.bitmapCount = msg.bitmapCount
 		m.layout = msg.layout
 		m.props = msg.props
@@ -350,6 +356,9 @@ func (m *burnSubsWizard) run() (tea.Model, tea.Cmd) {
 		}
 	}
 	cmd := ffx.BuildBurnSubtitlesCmd(inPath, subPath, m.subIdx, outPath, m.layout, m.props)
+	if m.dur > 0 {
+		return m, push(newExecScreen(m.cfg, "Burning in subtitles…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(m.dur*float64(time.Second))))
+	}
 	return m, push(newExecScreen(m.cfg, "Burning in subtitles…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 }
 

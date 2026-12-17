@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 
 	"github.com/fsx8/ffwiz/internal/execx"
 	ffx "github.com/fsx8/ffwiz/internal/ffmpeg"
+	"github.com/fsx8/ffwiz/internal/ffprobe"
 )
 
 type trimKeyframesMsg struct {
@@ -213,16 +215,16 @@ func (m *trimWizard) probeKeyframesCmd() tea.Cmd {
 	return func() tea.Msg {
 		defer cancel()
 		msg := trimKeyframesMsg{seq: seq, owner: m}
-		if !accurate {
-			kfCtx, kfCancel := context.WithTimeout(ctx, probeTimeout)
-			kf, err := prober.Keyframes(kfCtx, path, startSec)
-			kfCancel()
-			msg.keyframes, msg.err = kf, err
-		}
 
+		// Run the fast metadata Probe first: it checks EOF before any
+		// packet scan, hits the session probe cache when warm, and
+		// supplies format.start_time so Keyframes skips its extra
+		// formatStartTime subprocess.
+		var startTime float64
+		hasStartTime := false
 		probeCtx, probeCancel := context.WithTimeout(ctx, probeTimeout)
-		defer probeCancel()
 		res, err := prober.Probe(probeCtx, path)
+		probeCancel()
 		if err != nil || res == nil {
 			if err == nil {
 				err = fmt.Errorf("empty ffprobe result")
@@ -234,6 +236,33 @@ func (m *trimWizard) probeKeyframesCmd() tea.Cmd {
 			if v := res.FirstVideo(); v != nil {
 				msg.props = colorProps(*v)
 			}
+			if st, err := strconv.ParseFloat(strings.TrimSpace(res.Format.StartTime), 64); err == nil {
+				startTime = st
+				hasStartTime = true
+			}
+		}
+
+		// Fail fast when start is already at or past EOF instead of
+		// running an unnecessary keyframe packet scan.
+		if msg.dur > 0 && startSec >= msg.dur-0.05 {
+			return msg
+		}
+
+		if !accurate {
+			kfCtx, kfCancel := context.WithTimeout(ctx, probeTimeout)
+			var kf []float64
+			var kfErr error
+			if hasStartTime {
+				if kp, ok := prober.(ffprobe.KeyframeOffsetProber); ok {
+					kf, kfErr = kp.KeyframesWithStartTime(kfCtx, path, startSec, startTime)
+				} else {
+					kf, kfErr = prober.Keyframes(kfCtx, path, startSec)
+				}
+			} else {
+				kf, kfErr = prober.Keyframes(kfCtx, path, startSec)
+			}
+			kfCancel()
+			msg.keyframes, msg.err = kf, kfErr
 		}
 		return msg
 	}

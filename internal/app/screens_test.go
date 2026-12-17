@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -98,14 +99,16 @@ func (f *blockingProber) Keyframes(ctx context.Context, _ string, _ float64) ([]
 // blockingProbeProber's Probe blocks until its context is cancelled, so a
 // test can observe that quit/ctrl+c aborts an in-flight wizard probe.
 type blockingProbeProber struct {
-	started   chan struct{}
-	cancelled chan struct{}
+	started       chan struct{}
+	cancelled     chan struct{}
+	startOnce     sync.Once
+	cancelledOnce sync.Once
 }
 
 func (f *blockingProbeProber) Probe(ctx context.Context, _ string) (*ffprobe.ProbeResult, error) {
-	close(f.started)
+	f.startOnce.Do(func() { close(f.started) })
 	<-ctx.Done()
-	close(f.cancelled)
+	f.cancelledOnce.Do(func() { close(f.cancelled) })
 	return nil, ctx.Err()
 }
 
@@ -334,8 +337,8 @@ func TestTrimWizard_SnapsStartToPreviousKeyframe(t *testing.T) {
 	if got := flagValue(em.cmd.Args, "-ss"); got != "00:00:04" {
 		t.Fatalf("snapped -ss = %q, want 00:00:04 (previous keyframe)", got)
 	}
-	if got := flagValue(em.cmd.Args, "-to"); got != "00:00:09" {
-		t.Fatalf("-to = %q, want 00:00:09 (end unchanged)", got)
+	if got := flagValue(em.cmd.Args, "-t"); got != "00:00:05" {
+		t.Fatalf("-t = %q, want 00:00:05 (end 9s - snapped start 4s)", got)
 	}
 	if !strings.Contains(em.title, "00:00:04") {
 		t.Fatalf("exec title should surface the snapped start, got %q", em.title)

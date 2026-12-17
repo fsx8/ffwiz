@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/spinner"
@@ -35,6 +36,7 @@ func (i extractFormatItem) FilterValue() string { return i.label }
 
 type audioCheckDoneMsg struct {
 	hasAudio bool
+	dur      float64
 	tracks   []audioTrackOption
 	err      error
 }
@@ -46,6 +48,7 @@ type extractAudioWizard struct {
 	loading  bool
 	spin     spinner.Model
 	hasAudio bool
+	dur      float64
 	tracks   []audioTrackOption
 	trackIdx int
 
@@ -132,8 +135,10 @@ func (m *extractAudioWizard) Init() tea.Cmd {
 				sampleFmt: s.SampleFmt,
 			})
 		}
+		dur, _ := res.Duration()
 		return audioCheckDoneMsg{
 			hasAudio: len(tracks) > 0,
+			dur:      dur,
 			tracks:   tracks,
 		}
 	})
@@ -260,6 +265,9 @@ func (m *extractAudioWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					codec = ffx.WavCodecForDepth(tr.bits, tr.sampleFmt)
 				}
 				cmd := ffx.BuildExtractAudioCmd(m.filePath, fi.key, outPath, streamIdx, codec)
+				if m.dur > 0 {
+					return m, push(newExecScreen(m.cfg, "Extracting audio…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(m.dur*float64(time.Second))))
+				}
 				return m, push(newExecScreen(m.cfg, "Extracting audio…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 			}
 		}
@@ -279,6 +287,7 @@ func (m *extractAudioWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.hasAudio = msg.hasAudio
+		m.dur = msg.dur
 		m.tracks = msg.tracks
 		m.trackIdx = 0
 		if !m.hasAudio {

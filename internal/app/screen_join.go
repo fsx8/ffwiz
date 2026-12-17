@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/list"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/fsx8/ffwiz/internal/execx"
 	ffx "github.com/fsx8/ffwiz/internal/ffmpeg"
+	"github.com/fsx8/ffwiz/internal/ffprobe"
 	"github.com/fsx8/ffwiz/internal/media"
 )
 
@@ -174,8 +177,15 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.KeyMsg:
 		if m.step == "confirm" && msg.String() == "c" {
-			cmd := ffx.BuildJoinCmd(m.inputs, m.outputPath(), m.target)
-			return m, copyCommandCmd(m.cfg, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}.String())
+			outPath := m.outputPath()
+			var cmdText string
+			if ffx.CanLosslessJoin(m.inputs, outPath) {
+				cmdText = execx.Cmd{Name: "ffmpeg", Args: ffx.BuildLosslessJoinCmd("concat_list.txt", outPath).Args}.String()
+			} else {
+				cmd := ffx.BuildJoinCmd(m.inputs, outPath, m.target)
+				cmdText = execx.Cmd{Name: "ffmpeg", Args: cmd.Args}.String()
+			}
+			return m, copyCommandCmd(m.cfg, cmdText)
 		}
 		filtering := m.step == "select" && filterActive(m.list)
 		typing := m.step == "output" && textInputFocused(m.out)
@@ -283,7 +293,6 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.guard.shouldWarn(outPath) {
 					return m, nil
 				}
-				cmd := ffx.BuildJoinCmd(m.inputs, outPath, m.target)
 				// The probe already measured every input: pin the
 				// summed duration as the progress total instead of
 				// re-probing every -i file in the exec screen.
@@ -293,7 +302,34 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						totalSec += in.DurationSec
 					}
 				}
-				return m, push(newExecScreen(m.cfg, "Joining videos…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(totalSec*float64(time.Second))))
+				expected := time.Duration(totalSec * float64(time.Second))
+				if ffx.CanLosslessJoin(m.inputs, outPath) {
+					listFile, err := os.CreateTemp("", "ffwiz-concat-*.txt")
+					if err == nil {
+						paths := make([]string, len(m.inputs))
+						for i, in := range m.inputs {
+							p := in.Path
+							if abs, aerr := filepath.Abs(p); aerr == nil {
+								p = abs
+							}
+							paths[i] = p
+						}
+						_, werr := listFile.WriteString(ffx.FormatConcatList(paths))
+						cerr := listFile.Close()
+						if werr == nil && cerr == nil {
+							listPath := listFile.Name()
+							cmd := ffx.BuildLosslessJoinCmd(listPath, outPath)
+							steps := []seqExecStep{
+								{title: "Joining videos (lossless copy)…", cmd: execx.Cmd{Name: "ffmpeg", Args: cmd.Args}},
+							}
+							cleanup := func() { _ = os.Remove(listPath) }
+							return m, push(newSeqExecScreen(m.cfg, steps, expected, cleanup))
+						}
+						_ = os.Remove(listFile.Name())
+					}
+				}
+				cmd := ffx.BuildJoinCmd(m.inputs, outPath, m.target)
+				return m, push(newExecScreen(m.cfg, "Joining videos…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
 			}
 		}
 	}
@@ -339,15 +375,27 @@ func (m *joinWizard) confirmView() string {
 		sb.WriteString(fmt.Sprintf("%d. %s\n", i+1, sanitizeDisplay(filepath.Base(in.Path))))
 	}
 	sb.WriteString(fmt.Sprintf("\nTarget: %dx%d @ %s Hz\n", m.target.Width, m.target.Height, m.target.SampleRate))
-	if note := m.fpsNote(); note != "" {
-		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(note) + "\n")
-	}
-	// Joining re-encodes in 8-bit SDR; tell HDR / >8-bit sources' owners.
-	if note := crushNoteFor(m.transfer, m.pixFmt); note != "" {
-		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(note) + "\n")
+	outPath := m.outputPath()
+	lossless := ffx.CanLosslessJoin(m.inputs, outPath)
+	if lossless {
+		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render(
+			"Fast lossless join (-c copy): all inputs have matching streams.") + "\n")
+	} else {
+		if note := m.fpsNote(); note != "" {
+			sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(note) + "\n")
+		}
+		// Joining re-encodes in 8-bit SDR; tell HDR / >8-bit sources' owners.
+		if note := crushNoteFor(m.transfer, m.pixFmt); note != "" {
+			sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(note) + "\n")
+		}
 	}
 
-	cmd := ffx.BuildJoinCmd(m.inputs, m.outputPath(), m.target)
+	var cmd ffx.Cmd
+	if lossless {
+		cmd = ffx.BuildLosslessJoinCmd("concat_list.txt", outPath)
+	} else {
+		cmd = ffx.BuildJoinCmd(m.inputs, outPath, m.target)
+	}
 	sb.WriteString("\n" + lipgloss.NewStyle().Bold(true).Render("Command:") + "\n")
 	sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(sanitizeDisplay(execx.Cmd{Name: "ffmpeg", Args: cmd.Args}.String())) + "\n")
 
@@ -428,21 +476,53 @@ func (m *joinWizard) probeCmd(selected []string) tea.Cmd {
 	m.probeCancel = cancel
 	return func() tea.Msg {
 		defer cancel()
+		// Probe inputs concurrently with bounded parallelism (up to 4) while
+		// preserving the user's selected list order.
+		type probeOut struct {
+			res *ffprobe.ProbeResult
+			err error
+		}
+		results := make([]probeOut, len(selected))
+		const maxProbeWorkers = 4
+		sem := make(chan struct{}, maxProbeWorkers)
+		var wg sync.WaitGroup
+		for i, p := range selected {
+			wg.Add(1)
+			go func(idx int, path string) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					results[idx] = probeOut{err: ctx.Err()}
+					return
+				}
+				pctx, pcancel := context.WithTimeout(ctx, probeTimeout)
+				res, err := cfg.Prober.Probe(pctx, path)
+				pcancel()
+				results[idx] = probeOut{res: res, err: err}
+			}(i, p)
+		}
+		wg.Wait()
+
 		inputs := make([]ffx.JoinInput, 0, len(selected))
 		var target ffx.JoinTargets
 		var fps []string
 		var transfer, pixFmt string
 		haveResolution := false
 		haveColor := false
-		for _, p := range selected {
-			pctx, pcancel := context.WithTimeout(ctx, probeTimeout)
-			res, err := cfg.Prober.Probe(pctx, p)
-			pcancel()
-			if err != nil {
-				return joinProbeMsg{err: fmt.Errorf("%s: %w", filepath.Base(p), err)}
+		for i, p := range selected {
+			if results[i].err != nil {
+				return joinProbeMsg{err: fmt.Errorf("%s: %w", filepath.Base(p), results[i].err)}
 			}
+			res := results[i].res
 			in := ffx.JoinInput{Path: p}
 			for _, s := range res.StreamsOfType("audio") {
+				if !in.HasAudio {
+					in.AudioCodec = s.CodecName
+					in.SampleRate = s.SampleRate
+					in.Channels = s.Channels
+				}
 				in.HasAudio = true
 				if target.SampleRate == "" {
 					target.SampleRate = s.SampleRate
@@ -477,9 +557,18 @@ func (m *joinWizard) probeCmd(selected []string) tea.Cmd {
 					haveResolution = true
 				}
 			}
-			if v := res.FirstVideo(); v != nil && !haveColor {
-				transfer, pixFmt = v.ColorTransfer, v.PixFmt
-				haveColor = true
+			if v := res.FirstVideo(); v != nil {
+				w, h := v.DisplayDims()
+				in.Width = w
+				in.Height = h
+				in.SAR = normalizeSAR(v.SampleAspectRatio)
+				in.VideoCodec = v.CodecName
+				in.PixFmt = v.PixFmt
+				in.FPS = v.AvgFrameRate
+				if !haveColor {
+					transfer, pixFmt = v.ColorTransfer, v.PixFmt
+					haveColor = true
+				}
 			}
 			in.DurationSec, _ = res.Duration()
 			inputs = append(inputs, in)
@@ -496,6 +585,16 @@ func (m *joinWizard) probeCmd(selected []string) tea.Cmd {
 		}
 		return joinProbeMsg{inputs: inputs, target: target, fps: fps, transfer: transfer, pixFmt: pixFmt}
 	}
+}
+
+// normalizeSAR returns "1:1" for square-pixel SAR values (explicit "1:1",
+// unset "0:1", or empty), and passes non-square SAR strings through as-is.
+func normalizeSAR(sar string) string {
+	s := strings.TrimSpace(sar)
+	if s == "" || s == "0:1" || s == "1:1" || s == "N/A" {
+		return "1:1"
+	}
+	return s
 }
 
 // displayWidth applies a stream's sample aspect ratio to a pixel width:

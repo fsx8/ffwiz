@@ -170,3 +170,39 @@ func TestListDirFollowsSymlinkedDirectories(t *testing.T) {
 		t.Fatalf("symlinked directory must be listed, dirs = %v", dirs)
 	}
 }
+
+func TestListSubdirsAndListMediaFilesAndNames(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"sub10", "sub2", ".hidden"} {
+		if err := os.Mkdir(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{"a.mp4", "b.txt", "c_batch.mp4"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dirs, err := ListSubdirs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(dirs, []string{"sub2", "sub10"}) {
+		t.Fatalf("ListSubdirs = %v, want [sub2 sub10]", dirs)
+	}
+
+	files, names, err := ListMediaFilesAndNames(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(files, []string{"a.mp4", "c_batch.mp4"}) {
+		t.Fatalf("files = %v, want [a.mp4 c_batch.mp4]", files)
+	}
+	if _, ok := names["b.txt"]; !ok {
+		t.Fatal("names must include non-media entries for collision detection")
+	}
+	if _, ok := names["c_batch.mp4"]; !ok {
+		t.Fatal("names must include existing batch outputs")
+	}
+}

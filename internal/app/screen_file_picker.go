@@ -14,12 +14,18 @@ import (
 )
 
 type fileItem struct {
-	title string
-	path  string
-	kind  string // "file" | "manual" | "back"
+	title        string
+	displayTitle string
+	path         string
+	kind         string // "file" | "manual" | "back"
 }
 
-func (i fileItem) Title() string       { return sanitizeDisplay(i.title) }
+func (i fileItem) Title() string {
+	if i.displayTitle != "" {
+		return i.displayTitle
+	}
+	return sanitizeDisplay(i.title)
+}
 func (i fileItem) Description() string { return "" }
 func (i fileItem) FilterValue() string { return i.title }
 
@@ -59,13 +65,13 @@ func (m *filePickerModel) refresh() {
 	} else {
 		m.err = ""
 		if parent := filepath.Dir(m.dir); parent != m.dir {
-			items = append(items, dirItem{name: "..", path: parent})
+			items = append(items, newDirItem("..", parent))
 		}
 		for _, d := range dirs {
-			items = append(items, dirItem{name: d, path: filepath.Join(m.dir, d)})
+			items = append(items, newDirItem(d, filepath.Join(m.dir, d)))
 		}
 		for _, f := range files {
-			items = append(items, fileItem{title: f, path: filepath.Join(m.dir, f), kind: "file"})
+			items = append(items, fileItem{title: f, displayTitle: sanitizeDisplay(f), path: filepath.Join(m.dir, f), kind: "file"})
 		}
 	}
 	items = append(items, fileItem{title: "Enter a path…", kind: "manual"})

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"runtime"
+	"sync"
 
 	"github.com/fsx8/ffwiz/internal/execx"
 	"github.com/fsx8/ffwiz/internal/ffprobe"
@@ -18,15 +19,25 @@ type Config struct {
 }
 
 func CheckFFmpegFFprobe(ctx context.Context, runner execx.Runner) error {
-	for _, bin := range []string{"ffmpeg", "ffprobe"} {
-		_, _, err := runner.Run(ctx, execx.Cmd{Name: bin, Args: []string{"-version"}})
-		if err == nil {
-			continue
+	bins := []string{"ffmpeg", "ffprobe"}
+	errs := make([]error, len(bins))
+	var wg sync.WaitGroup
+	wg.Add(len(bins))
+	for i, bin := range bins {
+		go func(idx int, name string) {
+			defer wg.Done()
+			_, _, err := runner.Run(ctx, execx.Cmd{Name: name, Args: []string{"-version"}})
+			errs[idx] = err
+		}(i, bin)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			// Include the underlying error so "permission denied" or a broken
+			// PATH entry is distinguishable from a plain missing binary.
+			return fmt.Errorf("%s not found in PATH (%v).\nInstall ffmpeg (includes ffprobe) and ensure it is in PATH.\n%s",
+				bins[i], err, installHint())
 		}
-		// Include the underlying error so "permission denied" or a broken
-		// PATH entry is distinguishable from a plain missing binary.
-		return fmt.Errorf("%s not found in PATH (%v).\nInstall ffmpeg (includes ffprobe) and ensure it is in PATH.\n%s",
-			bin, err, installHint())
 	}
 	return nil
 }

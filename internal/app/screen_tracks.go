@@ -41,10 +41,11 @@ type tracksDoneMsg struct {
 // late result must not append its file while a newer probe is in flight —
 // the probing flag alone cannot tell two in-flight results apart.
 type addProbeMsg struct {
-	path string
-	res  *ffprobe.ProbeResult
-	err  error
-	seq  int
+	path    string
+	res     *ffprobe.ProbeResult
+	nonUTF8 bool
+	err     error
+	seq     int
 }
 
 type trackView struct {
@@ -84,25 +85,26 @@ type tracksWizard struct {
 	// Add-track browser (step "add"): browses for external subtitle/audio
 	// files and probes the picked one asynchronously before prompting for
 	// language/title/default metadata (step "add_meta").
-	addDir          string
-	addList         list.Model
-	addListW        int // kept across refreshes so navigation preserves the size
-	addListH        int
-	probing         bool // an add probe is in flight; later results are stale
-	addCancel       context.CancelFunc
-	addSeq          int    // increments per add probe; results carry it to be accepted
-	addingPath      string // file being probed, named on the spinner line
-	pendingAdd      []trackView
-	pendingAddIdx   int
-	pendingAddPath  string
-	addLang         textinput.Model
-	addTitle        textinput.Model
-	addCharenc      textinput.Model
-	addDefault      bool
-	addHasSub       bool
-	addNeedsCharenc bool
-	addMetaFocus    int
-	copyStatus      string
+	addDir            string
+	addList           list.Model
+	addListW          int // kept across refreshes so navigation preserves the size
+	addListH          int
+	probing           bool // an add probe is in flight; later results are stale
+	addCancel         context.CancelFunc
+	addSeq            int    // increments per add probe; results carry it to be accepted
+	addingPath        string // file being probed, named on the spinner line
+	pendingAdd        []trackView
+	pendingAddIdx     int
+	pendingAddPath    string
+	pendingAddNonUTF8 bool
+	addLang           textinput.Model
+	addTitle          textinput.Model
+	addCharenc        textinput.Model
+	addDefault        bool
+	addHasSub         bool
+	addNeedsCharenc   bool
+	addMetaFocus      int
+	copyStatus        string
 
 	style lipgloss.Style
 	w, h  int
@@ -306,7 +308,7 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.err = ""
-		return m.beginAddMeta(added, msg.path)
+		return m.beginAddMeta(added, msg.path, msg.nonUTF8)
 	}
 
 	if m.loading {
@@ -618,7 +620,11 @@ func (m *tracksWizard) probeAddCmd(path string) tea.Cmd {
 		}
 		defer cancel() // release the timer on natural completion too
 		res, err := m.cfg.Prober.Probe(ctx, path)
-		return addProbeMsg{path: path, res: res, err: err, seq: seq}
+		nonUTF8 := false
+		if err == nil && strings.EqualFold(filepath.Ext(path), ".srt") {
+			nonUTF8 = fileLooksNonUTF8(path)
+		}
+		return addProbeMsg{path: path, res: res, nonUTF8: nonUTF8, err: err, seq: seq}
 	}
 }
 
@@ -695,10 +701,11 @@ func fileLooksNonUTF8(path string) bool {
 	return !utf8.Valid(buf)
 }
 
-func (m *tracksWizard) beginAddMeta(added []trackView, path string) (tea.Model, tea.Cmd) {
+func (m *tracksWizard) beginAddMeta(added []trackView, path string, nonUTF8 bool) (tea.Model, tea.Cmd) {
 	m.pendingAdd = added
 	m.pendingAddIdx = 0
 	m.pendingAddPath = path
+	m.pendingAddNonUTF8 = nonUTF8
 	return m.loadAddMetaForCurrent()
 }
 
@@ -714,7 +721,7 @@ func (m *tracksWizard) loadAddMetaForCurrent() (tea.Model, tea.Cmd) {
 	m.addTitle.CursorEnd()
 	m.addDefault = false
 	m.addHasSub = cur.Track.Type == ffx.TrackSubtitle
-	m.addNeedsCharenc = m.addHasSub && strings.EqualFold(filepath.Ext(m.pendingAddPath), ".srt") && fileLooksNonUTF8(m.pendingAddPath)
+	m.addNeedsCharenc = m.addHasSub && m.pendingAddNonUTF8
 	if m.addNeedsCharenc {
 		m.addCharenc.SetValue("CP1252")
 		m.addCharenc.CursorEnd()
@@ -952,8 +959,8 @@ func (m *tracksWizard) View() string {
 }
 
 func (m *tracksWizard) tracksView() string {
-	title := lipgloss.NewStyle().Bold(true).Render("Interactive Modify Tracks") + "\n\n"
-	help := lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("↑/↓ navigate • r/k/c track • K/R all • C all of type • a add track • Enter continue • Esc back • q to quit")
+	title := styleBold.Render("Interactive Modify Tracks") + "\n\n"
+	help := styleMuted.Render("↑/↓ navigate • r/k/c track • K/R all • C all of type • a add track • Enter continue • Esc back • q to quit")
 	errLine := renderErrLine(m.err)
 	warnLine := m.hdrConvertLine()
 
@@ -974,7 +981,7 @@ func (m *tracksWizard) tracksView() string {
 		}
 		line := prefix + trackLine(i, tv) + "  [" + actionStr + "]"
 		if i == m.cursor {
-			line = lipgloss.NewStyle().Bold(true).Render(line)
+			line = styleBold.Render(line)
 		}
 		sb.WriteString(line + "\n")
 	}

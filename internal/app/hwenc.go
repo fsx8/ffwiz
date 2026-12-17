@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fsx8/ffwiz/internal/execx"
@@ -11,6 +13,28 @@ import (
 )
 
 const hwDetectTimeout = 3 * time.Second
+
+type hwCacheKey struct {
+	runner any
+	hdr    bool
+}
+
+type hwCacheEntry struct {
+	hw   ffx.HWEncoder
+	note string
+}
+
+var (
+	hwCacheMu sync.RWMutex
+	hwCache   = map[hwCacheKey]hwCacheEntry{}
+)
+
+func canCacheRunner(r execx.Runner) bool {
+	if r == nil {
+		return false
+	}
+	return reflect.TypeOf(r).Comparable()
+}
 
 // ParseAvailableHWEncoders parses `ffmpeg -hide_banner -encoders` stdout and
 // returns the set of supported hardware H.264/HEVC encoder names present in
@@ -103,13 +127,24 @@ func hwProbeArgs(hw ffx.HWEncoder, hdr bool) []string {
 }
 
 // DetectHWEncoder discovers and verifies the best usable hardware encoder for
-// the current platform. When no hardware encoder is compiled in or none can
-// initialize on this machine, it returns HWEncoderNone with a human-readable
-// fallback note.
+// the current platform. Results are cached per (runner, hdr) for the process
+// lifetime, and compiled-in candidates are probed concurrently so CPU-only
+// hosts do not stall sequentially across multiple GPU APIs.
 func DetectHWEncoder(ctx context.Context, runner execx.Runner, hdr bool) (ffx.HWEncoder, string) {
 	if runner == nil {
 		return ffx.HWEncoderNone, "No usable hardware encoder detected; falling back to software encoding."
 	}
+	cacheable := canCacheRunner(runner)
+	key := hwCacheKey{runner: runner, hdr: hdr}
+	if cacheable {
+		hwCacheMu.RLock()
+		if entry, ok := hwCache[key]; ok {
+			hwCacheMu.RUnlock()
+			return entry.hw, entry.note
+		}
+		hwCacheMu.RUnlock()
+	}
+
 	listCtx, cancel := context.WithTimeout(ctx, hwDetectTimeout)
 	stdout, _, err := runner.Run(listCtx, execx.Cmd{Name: "ffmpeg", Args: []string{"-hide_banner", "-encoders"}})
 	cancel()
@@ -117,17 +152,50 @@ func DetectHWEncoder(ctx context.Context, runner execx.Runner, hdr bool) (ffx.HW
 		return ffx.HWEncoderNone, "Could not query ffmpeg encoders; falling back to software encoding."
 	}
 	avail := ParseAvailableHWEncoders(stdout)
+
+	var candidates []ffx.HWEncoder
 	for _, hw := range PreferredHWEncoders(runtime.GOOS) {
-		codec := hw.CodecName(hdr)
-		if !avail[codec] {
-			continue
-		}
-		probeCtx, pCancel := context.WithTimeout(ctx, hwDetectTimeout)
-		_, _, probeErr := runner.Run(probeCtx, execx.Cmd{Name: "ffmpeg", Args: hwProbeArgs(hw, hdr)})
-		pCancel()
-		if probeErr == nil {
-			return hw, ""
+		if avail[hw.CodecName(hdr)] {
+			candidates = append(candidates, hw)
 		}
 	}
-	return ffx.HWEncoderNone, "No usable hardware encoder detected; falling back to software encoding."
+
+	var chosen ffx.HWEncoder
+	note := "No usable hardware encoder detected; falling back to software encoding."
+
+	if len(candidates) == 1 {
+		probeCtx, pCancel := context.WithTimeout(ctx, hwDetectTimeout)
+		_, _, probeErr := runner.Run(probeCtx, execx.Cmd{Name: "ffmpeg", Args: hwProbeArgs(candidates[0], hdr)})
+		pCancel()
+		if probeErr == nil {
+			chosen, note = candidates[0], ""
+		}
+	} else if len(candidates) > 1 {
+		okFlags := make([]bool, len(candidates))
+		var wg sync.WaitGroup
+		wg.Add(len(candidates))
+		for i, hw := range candidates {
+			go func(idx int, enc ffx.HWEncoder) {
+				defer wg.Done()
+				probeCtx, pCancel := context.WithTimeout(ctx, hwDetectTimeout)
+				defer pCancel()
+				_, _, probeErr := runner.Run(probeCtx, execx.Cmd{Name: "ffmpeg", Args: hwProbeArgs(enc, hdr)})
+				okFlags[idx] = probeErr == nil
+			}(i, hw)
+		}
+		wg.Wait()
+		for i, ok := range okFlags {
+			if ok {
+				chosen, note = candidates[i], ""
+				break
+			}
+		}
+	}
+
+	if cacheable && ctx.Err() == nil {
+		hwCacheMu.Lock()
+		hwCache[key] = hwCacheEntry{hw: chosen, note: note}
+		hwCacheMu.Unlock()
+	}
+	return chosen, note
 }

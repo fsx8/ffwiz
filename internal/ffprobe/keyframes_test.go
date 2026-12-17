@@ -27,14 +27,7 @@ func nearlyEq(t *testing.T, got, want []float64) {
 // first cut point — that seek lands past EOF and ffmpeg silently writes
 // an empty output.
 func TestProber_KeyframesShiftStartTimesToFileRelative(t *testing.T) {
-	runner := &recordingRunner{stdout: `{
-		"packets": [
-			{"pts_time": "101.400000", "flags": "K_"},
-			{"pts_time": "103.400000", "flags": "K_"},
-			{"pts_time": "105.400000", "flags": "K_"}
-		],
-		"format": {"start_time": "101.400000"}
-	}`}
+	runner := &recordingRunner{stdout: "packet,101.400000,K_\npacket,103.400000,K_\npacket,105.400000,K_\nformat,101.400000\n"}
 	p := New(runner)
 
 	kf, err := p.Keyframes(context.Background(), "capture.ts", 0)
@@ -49,14 +42,7 @@ func TestProber_KeyframesShiftStartTimesToFileRelative(t *testing.T) {
 // cut from the beginning does not lose the head, while later keyframes
 // keep their shifted positions.
 func TestProber_KeyframesClampsFirstKeyframeToZero(t *testing.T) {
-	runner := &recordingRunner{stdout: `{
-		"packets": [
-			{"pts_time": "1.400000", "flags": "K_"},
-			{"pts_time": "3.400000", "flags": "K_"},
-			{"pts_time": "5.400000", "flags": "K_"}
-		],
-		"format": {"start_time": "1.467000"}
-	}`}
+	runner := &recordingRunner{stdout: "packet,1.400000,K_\npacket,3.400000,K_\npacket,5.400000,K_\nformat,1.467000\n"}
 	p := New(runner)
 
 	kf, err := p.Keyframes(context.Background(), "capture.ts", 0)
@@ -69,14 +55,7 @@ func TestProber_KeyframesClampsFirstKeyframeToZero(t *testing.T) {
 // Keyframes clearly before the file start after the shift are unusable
 // for seeking and must be dropped, not clamped.
 func TestProber_KeyframesDropsTimesBeforeFileStart(t *testing.T) {
-	runner := &recordingRunner{stdout: `{
-		"packets": [
-			{"pts_time": "98.000000", "flags": "K_"},
-			{"pts_time": "101.400000", "flags": "K_"},
-			{"pts_time": "103.400000", "flags": "K_"}
-		],
-		"format": {"start_time": "101.400000"}
-	}`}
+	runner := &recordingRunner{stdout: "packet,98.000000,K_\npacket,101.400000,K_\npacket,103.400000,K_\nformat,101.400000\n"}
 	p := New(runner)
 
 	kf, err := p.Keyframes(context.Background(), "capture.ts", 0)
@@ -96,9 +75,9 @@ func TestProber_KeyframesWithoutStartTimeUnchanged(t *testing.T) {
 		stdout string
 		want   []float64
 	}{
-		{"no format section", `{"packets": [{"pts_time": "0", "flags": "K_"}, {"pts_time": "2", "flags": "K_"}]}`, []float64{0, 2}},
-		{"N/A start_time", `{"packets": [{"pts_time": "0", "flags": "K_"}, {"pts_time": "2", "flags": "K_"}], "format": {"start_time": "N/A"}}`, []float64{0, 2}},
-		{"negative start_time (edit list)", `{"packets": [{"pts_time": "0", "flags": "K_"}, {"pts_time": "2", "flags": "K_"}], "format": {"start_time": "-0.023000"}}`, []float64{0, 2.023}},
+		{"no format section", "packet,0,K_\npacket,2,K_\n", []float64{0, 2}},
+		{"N/A start_time", "packet,0,K_\npacket,2,K_\nformat,N/A\n", []float64{0, 2}},
+		{"negative start_time (edit list)", "packet,0,K_\npacket,2,K_\nformat,-0.023000\n", []float64{0, 2.023}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -116,10 +95,7 @@ func TestProber_KeyframesWithoutStartTimeUnchanged(t *testing.T) {
 // (not nil-crashing, not misaligned) list so the wizard degrades to an
 // unsnapped cut.
 func TestProber_KeyframesAllTimesBeforeFileStartYieldEmptyList(t *testing.T) {
-	runner := &recordingRunner{stdout: `{
-		"packets": [{"pts_time": "99.000000", "flags": "K_"}],
-		"format": {"start_time": "101.400000"}
-	}`}
+	runner := &recordingRunner{stdout: "packet,99.000000,K_\nformat,101.400000\n"}
 	p := New(runner)
 
 	kf, err := p.Keyframes(context.Background(), "capture.ts", 0)
@@ -134,7 +110,7 @@ func TestProber_KeyframesAllTimesBeforeFileStartYieldEmptyList(t *testing.T) {
 // With a requested cut start the packet scan is bounded to a window
 // around it instead of demuxing the whole file.
 func TestProber_KeyframesWindowsAroundCutStart(t *testing.T) {
-	runner := &recordingRunner{stdout: `{"packets": [{"pts_time": "118", "flags": "K_"}], "format": {"start_time": "0"}}`}
+	runner := &recordingRunner{stdout: "packet,118,K_\nformat,0\n"}
 	p := New(runner)
 
 	if _, err := p.Keyframes(context.Background(), "long.mkv", 120); err != nil {
@@ -154,7 +130,7 @@ func TestProber_KeyframesWindowsAroundCutStart(t *testing.T) {
 	// Near the file start the window clamps to 0. (The packet sits
 	// at-or-before the cut so the windowed scan is accepted without
 	// the full-scan fallback.)
-	runner.stdout = `{"packets": [{"pts_time": "28", "flags": "K_"}], "format": {"start_time": "0"}}`
+	runner.stdout = "packet,28,K_\nformat,0\n"
 	if _, err := p.Keyframes(context.Background(), "long.mkv", 30); err != nil {
 		t.Fatalf("keyframes probe failed: %v", err)
 	}
@@ -185,31 +161,28 @@ func TestProber_KeyframesWindowsAroundCutStart(t *testing.T) {
 // file-relative "%+len" window counts from wherever the seek lands
 // and silently covers the wrong span (the H1 regression).
 func TestProber_KeyframesWindowUsesAbsoluteTimestamps(t *testing.T) {
-	runner := &recordingRunner{stdout: `{
-		"packets": [
-			{"pts_time": "3674", "flags": "K_"},
-			{"pts_time": "3676", "flags": "K_"}
-		],
-		"format": {"start_time": "3600"}
-	}`}
+	runner := &recordingRunner{stdout: "3600\n"}
 	p := New(runner)
 
-	kf, err := p.Keyframes(context.Background(), "capture.ts", 75)
+	// KeyframesWithStartTime skips the start_time pre-probe altogether.
+	runner.stdout = "packet,3674,K_\npacket,3676,K_\nformat,3600\n"
+	kp := p.(KeyframeOffsetProber)
+	kf, err := kp.KeyframesWithStartTime(context.Background(), "capture.ts", 75, 3600)
 	if err != nil {
 		t.Fatalf("keyframes probe failed: %v", err)
 	}
 	nearlyEq(t, kf, []float64{74, 76})
-	if len(runner.cmds) != 2 {
-		t.Fatalf("probes = %d, want 2 (start_time pre-probe + packet scan)", len(runner.cmds))
+	if len(runner.cmds) != 1 {
+		t.Fatalf("probes = %d, want 1 (KeyframesWithStartTime skips start_time pre-probe)", len(runner.cmds))
 	}
 	found := ""
-	for i, a := range runner.cmds[1].Args {
-		if a == "-read_intervals" && i+1 < len(runner.cmds[1].Args) {
-			found = runner.cmds[1].Args[i+1]
+	for i, a := range runner.cmds[0].Args {
+		if a == "-read_intervals" && i+1 < len(runner.cmds[0].Args) {
+			found = runner.cmds[0].Args[i+1]
 		}
 	}
 	// absStart = 3600+75-60 = 3615, absEnd = 3600+75+60 = 3735.
 	if found != "3615%3735" {
-		t.Fatalf("-read_intervals = %q, want absolute %q (args %#v)", found, "3615%3735", runner.cmds[1].Args)
+		t.Fatalf("-read_intervals = %q, want absolute %q (args %#v)", found, "3615%3735", runner.cmds[0].Args)
 	}
 }
