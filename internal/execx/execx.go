@@ -84,10 +84,11 @@ func FormatTwoPassScript(p1, p2 Cmd, passDir string) string {
 	return `PASSDIR=$(mktemp -d) && (trap 'rm -rf "$PASSDIR"' EXIT; ` + render(p1) + ` && ` + render(p2) + `)`
 }
 
-// FormatConcatScript renders a self-contained POSIX shell snippet for a
-// lossless concat-demuxer ffmpeg command whose list path contains placeholder.
-// It writes concatList into a private temp file via mktemp and removes it on
-// subshell exit so copied commands never reference a missing or deleted file.
+// FormatConcatScript renders a self-contained single-line POSIX shell snippet
+// for a lossless concat-demuxer ffmpeg command whose list path contains
+// placeholder. Each non-empty line of concatList is passed as a separate
+// argument to `printf '%s\n'` so the rendered script contains no raw newlines
+// and survives single-line terminal previews (sanitizeDisplay) verbatim.
 func FormatConcatScript(concatList string, cmd Cmd, listPlaceholder string) string {
 	var b strings.Builder
 	b.WriteString(ShellQuote(cmd.Name))
@@ -95,7 +96,15 @@ func FormatConcatScript(concatList string, cmd Cmd, listPlaceholder string) stri
 		b.WriteByte(' ')
 		b.WriteString(shellQuoteWithVar(a, listPlaceholder, "$CONCATLIST"))
 	}
-	return `CONCATLIST=$(mktemp) && (trap 'rm -f "$CONCATLIST"' EXIT; printf '%s' ` + ShellQuote(concatList) + ` > "$CONCATLIST" && ` + b.String() + `)`
+	var lines strings.Builder
+	for _, line := range strings.Split(strings.TrimSuffix(concatList, "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		lines.WriteByte(' ')
+		lines.WriteString(ShellQuote(line))
+	}
+	return `CONCATLIST=$(mktemp) && (trap 'rm -f "$CONCATLIST"' EXIT; printf '%s\n'` + lines.String() + ` > "$CONCATLIST" && ` + b.String() + `)`
 }
 
 // shellQuoteWithVar shell-quotes arg while replacing every occurrence of

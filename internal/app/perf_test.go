@@ -155,11 +155,26 @@ func TestJoinWizard_LosslessPreviewCommandIsSelfContained(t *testing.T) {
 
 	m := newJoinWizard(Config{}, dir)
 	m.inputs = []ffx.JoinInput{a, b}
-	cmdStr := m.previewCommand(filepath.Join(dir, "out.mp4"))
+	m.target = ffx.JoinTargets{Width: 1920, Height: 1080, SampleRate: "48000"}
+	outPath := filepath.Join(dir, "out.mp4")
+	cmdStr := m.previewCommand(outPath)
 	if !strings.Contains(cmdStr, "mktemp") || !strings.Contains(cmdStr, "trap 'rm -f") {
 		t.Fatalf("lossless preview command must be self-contained with mktemp+trap, got: %s", cmdStr)
 	}
 	if strings.Contains(cmdStr, "concat_list.txt") {
 		t.Fatalf("lossless preview must not reference nonexistent concat_list.txt, got: %s", cmdStr)
+	}
+	if strings.ContainsAny(cmdStr, "\r\n") {
+		t.Fatalf("lossless preview command must be single-line so sanitizeDisplay preserves it verbatim, got: %q", cmdStr)
+	}
+	if sanitizeDisplay(cmdStr) != cmdStr {
+		t.Fatalf("sanitizeDisplay altered lossless preview command:\ngot:  %q\nwant: %q", sanitizeDisplay(cmdStr), cmdStr)
+	}
+	if !strings.Contains(cmdStr, `printf '%s\n'`) {
+		t.Fatalf("lossless preview command must use printf '%%s\\n' per line so separators survive display, got: %s", cmdStr)
+	}
+	view := m.confirmView()
+	if !strings.Contains(view, `printf '%s\n'`) {
+		t.Fatalf("confirmView must preserve lossless script verbatim, got:\n%s", view)
 	}
 }
