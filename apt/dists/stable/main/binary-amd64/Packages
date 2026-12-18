@@ -163,3 +163,18 @@ Homepage: https://github.com/fsx8/ffwiz
 Description: A powerful and intuitive command-line video editor, built on FFmpeg.
  Requires ffmpeg (with ffprobe) to be installed separately.
 
+Package: ffwiz
+Version: 0.8.0
+Architecture: amd64
+Maintainer: fsx8 <fsx8@users.noreply.github.com>
+Installed-Size: 5848
+Filename: pool/main/f/ffwiz/ffwiz_0.8.0_amd64.deb
+Size: 2269862
+MD5sum: f1fc3eb5918351c588e47bd77bbe658e
+SHA1: 3f0da2f21a6d43990fa217a0dc34f23c2d7a917c
+SHA256: 399ba884405a4d7abf121c30f91f2e8381a311da9e5070de86fe6bc93438faae
+Priority: optional
+Homepage: https://github.com/fsx8/ffwiz
+Description: A powerful and intuitive command-line video editor, built on FFmpeg.
+ Requires ffmpeg (with ffprobe) to be installed separately.
+
