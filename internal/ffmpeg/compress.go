@@ -124,13 +124,14 @@ func EstimateAudioBitrateKbps(trackBitrates []string) int {
 	return total
 }
 
+var x265ParamReplacer = strings.NewReplacer(`\`, `\\`, `:`, `\:`, `'`, `\'`)
+
 // escapeX265ParamValue escapes characters that -x265-params / av_dict_parse_string
 // treats as delimiters or quoting syntax (\, :, and '), so pass-log paths
 // containing Windows drive letters (C:\...), colons, or apostrophes survive
 // x265 option parsing on ffmpeg 4.4–8.x.
 func escapeX265ParamValue(v string) string {
-	r := strings.NewReplacer(`\`, `\\`, `:`, `\:`, `'`, `\'`)
-	return r.Replace(v)
+	return x265ParamReplacer.Replace(v)
 }
 
 // videoBitrateEncodeArgs renders the 2-pass ABR video encoding tail.
@@ -154,7 +155,11 @@ func videoBitrateEncodeArgs(c ColorProps, bitrateKbps int, preset string, pass i
 		} else {
 			args = []string{"-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p"}
 		}
-		return append(args, "-b:v", br, "-row-mt", "1", "-pass", passStr, "-passlogfile", passLogPrefix)
+		cpuUsed := vp9CPUUsed(preset)
+		if pass == 1 {
+			cpuUsed = "4" // fast first-pass analysis
+		}
+		return append(args, "-b:v", br, "-row-mt", "1", "-cpu-used", cpuUsed, "-pass", passStr, "-passlogfile", passLogPrefix)
 	}
 
 	if c.HDR() {

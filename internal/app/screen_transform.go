@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/spinner"
@@ -22,6 +23,7 @@ import (
 type transformProbeMsg struct {
 	width  int              // displayed frame width (after autorotation)
 	height int              // displayed frame height
+	dur    float64          // container duration in seconds; 0 = unknown
 	stream *ffprobe.Stream  // nil when no playable video stream was found
 	layout ffx.StreamLayout // probed stream layout for the explicit mapping
 	err    error
@@ -269,7 +271,8 @@ func (m *transformWizard) probeCmd() tea.Cmd {
 			// filters run, so the crop prefill/validation must use the
 			// displayed frame size.
 			w, h := s.DisplayDims()
-			return transformProbeMsg{width: w, height: h, stream: s, layout: streamLayout(res), seq: seq, owner: m}
+			dur, _ := res.Duration()
+			return transformProbeMsg{width: w, height: h, dur: dur, stream: s, layout: streamLayout(res), seq: seq, owner: m}
 		}
 		return transformProbeMsg{err: errors.New("no video stream"), seq: seq, owner: m}
 	}
@@ -299,6 +302,7 @@ func (m *transformWizard) applyProbe(msg transformProbeMsg) (tea.Model, tea.Cmd)
 		m.hdr.note = hdrPreserveNoteFor(*msg.stream)
 		m.hdr.props = colorProps(*msg.stream)
 		m.hdr.layout = msg.layout
+		m.hdr.dur = msg.dur
 	}
 
 	if m.mode == "crop" {
@@ -419,6 +423,9 @@ func (m *transformWizard) run() (tea.Model, tea.Cmd) {
 	case "crop":
 		cmd = ffx.BuildCropCmd(m.filePath, m.cropX, m.cropY, m.cropW, m.cropH, outPath, m.hdr.layout, m.hdr.props)
 		title = "Cropping video…"
+	}
+	if m.hdr.dur > 0 {
+		return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(m.hdr.dur*float64(time.Second))))
 	}
 	return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 }

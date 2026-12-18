@@ -8,16 +8,84 @@ import (
 	"strings"
 )
 
-var extensions = []string{
-	".mkv", ".mp4", ".avi", ".mov", ".webm", ".flv", ".wmv", ".m4v",
-	".ts", ".m2ts", ".mpg", ".mpeg", ".ogv",
-	".mka", ".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac", ".opus",
-	".gif",
+var mediaExtensions = map[string]struct{}{
+	".mkv": {}, ".mp4": {}, ".avi": {}, ".mov": {}, ".webm": {}, ".flv": {}, ".wmv": {}, ".m4v": {},
+	".ts": {}, ".m2ts": {}, ".mpg": {}, ".mpeg": {}, ".ogv": {},
+	".mka": {}, ".mp3": {}, ".flac": {}, ".wav": {}, ".ogg": {}, ".m4a": {}, ".aac": {}, ".opus": {},
+	".gif": {},
 }
 
 func IsMediaFile(path string) bool {
-	ext := strings.ToLower(filepath.Ext(path))
-	return slices.Contains(extensions, ext)
+	_, ok := mediaExtensions[strings.ToLower(filepath.Ext(path))]
+	return ok
+}
+
+// readDirUnsorted reads all directory entries without os.ReadDir's initial
+// alphabetical sort, since callers immediately apply naturalCompare.
+func readDirUnsorted(dir string) ([]os.DirEntry, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.ReadDir(-1)
+}
+
+// ListSubdirs returns only the non-hidden subdirectory names in natural order,
+// avoiding media-file filtering and sorting when only folders are needed.
+func ListSubdirs(dir string) ([]string, error) {
+	entries, err := readDirUnsorted(dir)
+	if err != nil {
+		return nil, err
+	}
+	var dirs []string
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		isDir := e.IsDir()
+		if !isDir && e.Type()&fs.ModeSymlink != 0 {
+			if fi, err := os.Stat(filepath.Join(dir, name)); err == nil {
+				isDir = fi.IsDir()
+			}
+		}
+		if isDir {
+			dirs = append(dirs, name)
+		}
+	}
+	slices.SortFunc(dirs, naturalCompare)
+	return dirs, nil
+}
+
+// ListMediaFilesAndNames returns natural-sorted media filenames along with the
+// set of all entry names currently present in dir, letting callers check for
+// output collisions without a second ReadDir or per-file os.Stat calls.
+func ListMediaFilesAndNames(dir string) ([]string, map[string]struct{}, error) {
+	entries, err := readDirUnsorted(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	names := make(map[string]struct{}, len(entries))
+	var files []string
+	for _, e := range entries {
+		name := e.Name()
+		names[name] = struct{}{}
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		isDir := e.IsDir()
+		if !isDir && e.Type()&fs.ModeSymlink != 0 {
+			if fi, err := os.Stat(filepath.Join(dir, name)); err == nil {
+				isDir = fi.IsDir()
+			}
+		}
+		if !isDir && IsMediaFile(name) {
+			files = append(files, name)
+		}
+	}
+	slices.SortFunc(files, naturalCompare)
+	return files, names, nil
 }
 
 // ListMediaFiles returns media file names in natural order, so that
@@ -40,26 +108,27 @@ func ListDir(dir string) (files, dirs []string, err error) {
 // pass their own matcher instead of the global media list, so browsing
 // here never widens what the rest of the app lists.
 func ListDirMatching(dir string, match func(name string) bool) (files, dirs []string, err error) {
-	entries, err := os.ReadDir(dir)
+	entries, err := readDirUnsorted(dir)
 	if err != nil {
 		return nil, nil, err
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".") {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") {
 			continue
 		}
 		isDir := e.IsDir()
 		// Symlinked directories look like files to ReadDir (DirEntry uses
 		// lstat); resolve them so they stay navigable.
 		if !isDir && e.Type()&fs.ModeSymlink != 0 {
-			if fi, err := os.Stat(filepath.Join(dir, e.Name())); err == nil {
+			if fi, err := os.Stat(filepath.Join(dir, name)); err == nil {
 				isDir = fi.IsDir()
 			}
 		}
 		if isDir {
-			dirs = append(dirs, e.Name())
-		} else if match(e.Name()) {
-			files = append(files, e.Name())
+			dirs = append(dirs, name)
+		} else if match(name) {
+			files = append(files, name)
 		}
 	}
 	slices.SortFunc(files, naturalCompare)
@@ -67,15 +136,54 @@ func ListDirMatching(dir string, match func(name string) bool) (files, dirs []st
 	return files, dirs, nil
 }
 
+// naturalCompare is a single-pass 3-way natural comparator (-1, 0, +1):
+// byte-by-byte case-insensitive, with digit runs compared numerically so
+// "file9" < "file10", and a raw byte tie-break so the sort is a total order.
 func naturalCompare(a, b string) int {
-	less := naturalLess(a, b)
-	if less {
-		return -1
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		if isDigit(a[ia]) && isDigit(b[ib]) {
+			ja, jb := ia, ib
+			for ja < len(a) && isDigit(a[ja]) {
+				ja++
+			}
+			for jb < len(b) && isDigit(b[jb]) {
+				jb++
+			}
+			na := strings.TrimLeft(a[ia:ja], "0")
+			nb := strings.TrimLeft(b[ib:jb], "0")
+			if len(na) != len(nb) {
+				if len(na) < len(nb) {
+					return -1
+				}
+				return 1
+			}
+			if na != nb {
+				if na < nb {
+					return -1
+				}
+				return 1
+			}
+			ia, ib = ja, jb
+			continue
+		}
+		if fa, fb := foldByte(a[ia]), foldByte(b[ib]); fa != fb {
+			if fa < fb {
+				return -1
+			}
+			return 1
+		}
+		ia++
+		ib++
 	}
-	if naturalLess(b, a) {
+	remA, remB := len(a)-ia, len(b)-ib
+	if remA != remB {
+		if remA < remB {
+			return -1
+		}
 		return 1
 	}
-	return 0
+	return strings.Compare(a, b)
 }
 
 func isDigit(b byte) bool { return b >= '0' && b <= '9' }
@@ -92,42 +200,5 @@ func foldByte(b byte) byte {
 // naturalLess compares byte-by-byte (case-insensitively), but runs of digits
 // are compared by numeric value so "file9" < "file10".
 func naturalLess(a, b string) bool {
-	ia, ib := 0, 0
-	for ia < len(a) && ib < len(b) {
-		if isDigit(a[ia]) && isDigit(b[ib]) {
-			ja, jb := ia, ib
-			for ja < len(a) && isDigit(a[ja]) {
-				ja++
-			}
-			for jb < len(b) && isDigit(b[jb]) {
-				jb++
-			}
-			na := strings.TrimLeft(a[ia:ja], "0")
-			nb := strings.TrimLeft(b[ib:jb], "0")
-			if len(na) != len(nb) {
-				return len(na) < len(nb)
-			}
-			if na != nb {
-				return na < nb
-			}
-			ia, ib = ja, jb
-			continue
-		}
-		if fa, fb := foldByte(a[ia]), foldByte(b[ib]); fa != fb {
-			return fa < fb
-		}
-		ia++
-		ib++
-	}
-	// Whichever string still has characters left is larger. When both
-	// tails are empty the strings are fold- and numerically equal, and a
-	// full raw byte comparison breaks the tie ("A.mp4" before "a.mp4")
-	// so the sort order never depends on the directory's input order.
-	// Numerically equal runs ("a01" vs "a1") may be decided by this
-	// tie-break too — arbitrary, but deterministic.
-	ta, tb := a[ia:], b[ib:]
-	if len(ta) != len(tb) {
-		return len(ta) < len(tb)
-	}
-	return a < b
+	return naturalCompare(a, b) < 0
 }

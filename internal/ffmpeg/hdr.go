@@ -143,17 +143,39 @@ func appendHDRReencodeArgs(args []string, c ColorProps, outputPath string) []str
 //   - anything else keeps the historical tails byte-for-byte: 10-bit
 //     HEVC (x265, hvc1-tagged for MP4-family outputs) for HDR sources,
 //     8-bit libx264 yuv420p otherwise.
+//
+// vp9CPUUsed maps an x264-style speed preset onto libvpx-vp9's -cpu-used
+// range (0 = slowest, 5 = fastest). Without -cpu-used, libvpx-vp9 defaults
+// to 0/1 which is 4x-10x slower at nearly identical quality.
+func vp9CPUUsed(preset string) string {
+	switch preset {
+	case "ultrafast":
+		return "5"
+	case "superfast", "veryfast":
+		return "4"
+	case "faster", "fast":
+		return "3"
+	case "slow":
+		return "1"
+	case "slower":
+		return "0"
+	default:
+		return "2"
+	}
+}
+
 func videoEncodeArgs(c ColorProps, crf, preset, outputPath string) []string {
 	if strings.EqualFold(filepath.Ext(outputPath), ".webm") {
+		cpuUsed := vp9CPUUsed(preset)
 		if c.HDR() {
 			return []string{
 				"-c:v", "libvpx-vp9", "-profile:v", "2",
-				"-b:v", "0", "-crf", vp9CRF(crf), "-row-mt", "1",
+				"-b:v", "0", "-crf", vp9CRF(crf), "-row-mt", "1", "-cpu-used", cpuUsed,
 			}
 		}
 		return []string{
 			"-c:v", "libvpx-vp9",
-			"-b:v", "0", "-crf", vp9CRF(crf), "-row-mt", "1",
+			"-b:v", "0", "-crf", vp9CRF(crf), "-row-mt", "1", "-cpu-used", cpuUsed,
 			"-pix_fmt", "yuv420p",
 		}
 	}

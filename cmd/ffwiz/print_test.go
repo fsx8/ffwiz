@@ -76,8 +76,8 @@ func TestRunPrint_TrimSnapsKeyframe(t *testing.T) {
 		t.Fatalf("code=%d stderr=%s", code, errOut.String())
 	}
 	got := strings.TrimSpace(out.String())
-	if !strings.Contains(got, "-ss 00:00:04 -to 00:00:10 -c copy") {
-		t.Fatalf("expected snapped keyframe start 00:00:04, got: %s", got)
+	if !strings.Contains(got, "-ss 00:00:04 -i clip.mp4") || !strings.Contains(got, "-t 00:00:06 -c copy") {
+		t.Fatalf("expected snapped keyframe start 00:00:04 and duration 00:00:06, got: %s", got)
 	}
 }
 

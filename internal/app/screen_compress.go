@@ -474,6 +474,9 @@ func (m *compressWizard) run() (tea.Model, tea.Cmd) {
 		hw = m.hwDetected
 	}
 	cmd := ffx.BuildCompressCmdWithEncoder(m.filePath, m.crfV, m.preset, outPath, m.hdr.layout, hw, m.hdr.props)
+	if m.hdr.dur > 0 {
+		return m, push(newExecScreen(m.cfg, "Compressing video…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(m.hdr.dur*float64(time.Second))))
+	}
 	return m, push(newExecScreen(m.cfg, "Compressing video…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 }
 

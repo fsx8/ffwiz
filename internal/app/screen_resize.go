@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/spinner"
@@ -291,6 +292,9 @@ func (m *resizeWizard) run() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	cmd := ffx.BuildResizeCmd(m.filePath, m.outWidth, m.outHeight, outPath, m.hdr.layout, m.hdr.props)
+	if m.hdr.dur > 0 {
+		return m, push(newExecScreen(m.cfg, "Resizing video…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(m.hdr.dur*float64(time.Second))))
+	}
 	return m, push(newExecScreen(m.cfg, "Resizing video…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 }
 

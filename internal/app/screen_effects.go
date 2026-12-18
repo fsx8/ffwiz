@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/spinner"
@@ -590,6 +591,13 @@ func (m *effectsWizard) run() (tea.Model, tea.Cmd) {
 	default:
 		cmd = ffx.BuildMuteCmd(m.filePath, outPath)
 		title = "Muting audio…"
+	}
+	if m.videoDur > 0 {
+		expectedSec := m.videoDur
+		if m.op == "speed" && m.factor > 0 {
+			expectedSec /= m.factor
+		}
+		return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(expectedSec*float64(time.Second))))
 	}
 	return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 }

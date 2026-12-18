@@ -6,6 +6,19 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/charmbracelet/lipgloss"
+)
+
+// Shared lipgloss styles reused across View() calls instead of allocating
+// fresh Style values on every rendered frame.
+var (
+	styleBold   = lipgloss.NewStyle().Bold(true)
+	styleMuted  = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	styleErr    = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
+	styleWarn   = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+	styleOK     = lipgloss.NewStyle().Foreground(lipgloss.Color("10"))
+	styleAccent = lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
 )
 
 func formatDur(d time.Duration) string {
@@ -85,9 +98,28 @@ func sanitizeMultiline(s string) string {
 }
 
 func sanitizeDisplay(s string) string {
-	if !utf8.ValidString(s) || (strings.ContainsAny(s, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f\r\n") || hasC1(s)) {
-		// fall through to the slow path below
-	} else {
+	// Single-pass fast path: clean ASCII (the common case) needs zero
+	// allocations and no rune decoding. Only bytes >= 0x80 trigger UTF-8 /
+	// C1 control inspection.
+	clean := true
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x80 {
+			if (b < 0x20 && b != '\t') || b == 0x7f {
+				clean = false
+				break
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if (r == utf8.RuneError && size == 1) || (r >= 0x80 && r <= 0x9f) {
+			clean = false
+			break
+		}
+		i += size
+	}
+	if clean {
 		return s
 	}
 	var b strings.Builder
@@ -143,13 +175,21 @@ func sanitizeDisplay(s string) string {
 	return b.String()
 }
 
-func hasC1(s string) bool {
-	for _, c := range s {
-		if c >= 0x80 && c <= 0x9f {
-			return true
-		}
+// appendBoundedLine appends line to buf while capping its length at maxLen
+// by shifting in place rather than reslicing from the front (which would
+// repeatedly grow the backing array and retain references to dropped strings).
+func appendBoundedLine(buf []string, line string, maxLen int) []string {
+	if maxLen <= 0 {
+		return buf[:0]
 	}
-	return false
+	if len(buf) < maxLen {
+		return append(buf, line)
+	}
+	drop := len(buf) - maxLen + 1
+	copy(buf, buf[drop:])
+	clear(buf[len(buf)-drop:])
+	buf = buf[:maxLen-1]
+	return append(buf, line)
 }
 
 func parseProbeSeconds(v string) (time.Duration, bool) {

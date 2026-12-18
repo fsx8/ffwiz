@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/spinner"
@@ -19,6 +20,7 @@ import (
 type metadataProbeMsg struct {
 	tags  map[string]string
 	count int
+	dur   float64
 	err   error
 	seq   int             // probe sequence this result belongs to (0 = synthetic)
 	owner *metadataWizard // launching wizard; cross-instance results are dropped
@@ -41,6 +43,7 @@ type metadataWizard struct {
 	probing     bool
 	confirmArm  bool
 	streamCount int
+	dur         float64
 	orig        map[string]string // tags as found on the file (lowercase keys; for clear detection)
 	// origPrefill is the exact value read back from each field right
 	// after prefill (post-sanitize), so an untouched field can be told
@@ -251,7 +254,8 @@ func (m *metadataWizard) probeCmd() tea.Cmd {
 		} else {
 			tags = map[string]string{}
 		}
-		return metadataProbeMsg{tags: tags, count: len(res.Streams), seq: seq, owner: m}
+		dur, _ := res.Duration()
+		return metadataProbeMsg{tags: tags, count: len(res.Streams), dur: dur, seq: seq, owner: m}
 	}
 }
 
@@ -271,6 +275,7 @@ func (m *metadataWizard) applyProbe(msg metadataProbeMsg) (tea.Model, tea.Cmd) {
 		m.step = "op"
 		return m, nil
 	}
+	m.dur = msg.dur
 	if m.op == "edit" {
 		// Tag keys keep their stored case (TITLE/ARTIST from most
 		// taggers), but the fields and the clear-detection key on
@@ -366,6 +371,9 @@ func (m *metadataWizard) runTags() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	cmd := ffx.BuildSetMetadataCmd(m.filePath, m.collectedTags(), outPath)
+	if m.dur > 0 {
+		return m, push(newExecScreen(m.cfg, "Updating metadata…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(m.dur*float64(time.Second))))
+	}
 	return m, push(newExecScreen(m.cfg, "Updating metadata…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 }
 
@@ -394,6 +402,9 @@ func (m *metadataWizard) runStrip() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	cmd := ffx.BuildStripMetadataCmd(m.filePath, m.streamCount, outPath)
+	if m.dur > 0 {
+		return m, push(newExecScreen(m.cfg, "Stripping metadata…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(m.dur*float64(time.Second))))
+	}
 	return m, push(newExecScreen(m.cfg, "Stripping metadata…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 }
 

@@ -2,6 +2,7 @@ package ffmpeg
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 )
 
@@ -58,6 +59,12 @@ func EscapeFilterPath(path string) string {
 //     subtitle stream index subStreamIdx (`si=<subStreamIdx>`) from inputPath
 //     (caller should pass an absolute inputPath).
 func BuildBurnSubtitlesCmd(inputPath, subFile string, subStreamIdx int, outputPath string, layout StreamLayout, color ...ColorProps) Cmd {
+	return BuildBurnSubtitlesCmdWithEncoder(inputPath, subFile, subStreamIdx, outputPath, layout, HWEncoderNone, color...)
+}
+
+// BuildBurnSubtitlesCmdWithEncoder is BuildBurnSubtitlesCmd with an optional
+// hardware encoder override.
+func BuildBurnSubtitlesCmdWithEncoder(inputPath, subFile string, subStreamIdx int, outputPath string, layout StreamLayout, hw HWEncoder, color ...ColorProps) Cmd {
 	c := hdrProps(color)
 	mapped := !layout.empty()
 
@@ -70,15 +77,35 @@ func BuildBurnSubtitlesCmd(inputPath, subFile string, subStreamIdx int, outputPa
 		}
 		filter = fmt.Sprintf("subtitles=%s:si=%d", EscapeFilterPath(inputPath), subStreamIdx)
 	}
-	if c.HDR() {
-		filter += "," + c.FilterSuffix()
-	}
 
 	// Drop all subtitle tracks from the output layout — one is burned into
 	// the video frames, and carrying the remaining soft tracks would double up
 	// or confuse players.
 	noSubs := layout
 	noSubs.SubtitleCodecs = nil
+
+	if hw != HWEncoderNone && !strings.EqualFold(filepath.Ext(outputPath), ".webm") {
+		preInput, hwVF, tail := hwVideoEncodeArgs(hw, c, "22", outputPath)
+		if len(tail) > 0 {
+			base := append(append([]string(nil), preInput...), "-i", inputPath)
+			args := appendPreservedStreams(base, outputPath, noSubs)
+			vf := filter
+			if hwVF != "" {
+				vf += "," + hwVF
+			}
+			args = append(args, "-vf", vf)
+			args = append(args, tail...)
+			if !mapped {
+				args = append(args, unmappedAudioArgs(outputPath)...)
+				args = append(args, "-sn")
+			}
+			return Cmd{Args: append(args, "-y", outputPath)}
+		}
+	}
+
+	if c.HDR() {
+		filter += "," + c.FilterSuffix()
+	}
 
 	args := appendPreservedStreams([]string{"-i", inputPath}, outputPath, noSubs)
 	args = append(args, "-vf", filter)

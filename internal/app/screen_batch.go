@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/list"
@@ -59,7 +61,7 @@ func newBatchWizard(cfg Config, dir string) *batchWizard {
 // output format. Errors are surfaced and cleared again by the next
 // successful refresh.
 func (m *batchWizard) refreshDirs() {
-	_, dirs, err := media.ListDir(m.dir)
+	dirs, err := media.ListSubdirs(m.dir)
 	var items []list.Item
 	if err != nil {
 		m.errList(err)
@@ -298,8 +300,10 @@ type batchRunModel struct {
 	running    bool
 	cancelling bool
 
-	overwrites int // existing outputs that this run will replace
-	fileCount  int // media files found in the directory
+	overwrites int      // existing outputs that this run will replace
+	fileCount  int      // media files found in the directory
+	files      []string // cached listing from preflight to avoid re-scanning
+	workers    int      // optional concurrency override (0 = auto)
 
 	ok        int
 	fail      int
@@ -328,7 +332,7 @@ func newBatchRun(cfg Config, dir, format string, quality ffx.BatchVideoQuality) 
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
 	ctx, cancel := context.WithCancel(context.Background())
-	count, _ := media.ListMediaFiles(dir)
+	files, existingNames, _ := media.ListMediaFilesAndNames(dir)
 	return &batchRunModel{
 		cfg:        cfg,
 		dir:        dir,
@@ -337,11 +341,12 @@ func newBatchRun(cfg Config, dir, format string, quality ffx.BatchVideoQuality) 
 		ctx:        ctx,
 		cancel:     cancel,
 		spin:       sp,
-		fileCount:  len(count),
+		fileCount:  len(files),
+		files:      files,
 		progCh:     make(chan batchProgMsg, 64),
 		exitCh:     make(chan struct{}),
 		probeT:     probeTimeout,
-		overwrites: countExistingOutputs(dir, format, quality),
+		overwrites: countExistingOutputsFrom(dir, files, existingNames, format, quality),
 		style:      lipgloss.NewStyle().Padding(1, 2),
 	}
 }
@@ -349,9 +354,21 @@ func newBatchRun(cfg Config, dir, format string, quality ffx.BatchVideoQuality) 
 // countExistingOutputs reports how many of the batch outputs the run is
 // about to create already exist (they will be overwritten with -y).
 func countExistingOutputs(dir, format string, quality ffx.BatchVideoQuality) int {
-	files, err := media.ListMediaFiles(dir)
+	files, existingNames, err := media.ListMediaFilesAndNames(dir)
 	if err != nil {
 		return 0
+	}
+	return countExistingOutputsFrom(dir, files, existingNames, format, quality)
+}
+
+func countExistingOutputsFrom(dir string, files []string, existingNames map[string]struct{}, format string, quality ffx.BatchVideoQuality) int {
+	// Build a lowercase index so case-insensitive filesystems (macOS/Windows)
+	// fall back to a filesystem os.Stat check only when a case-folded match
+	// exists, avoiding false positives on case-sensitive filesystems and
+	// avoiding per-file stat syscalls in the common no-collision case.
+	lowerNames := make(map[string]struct{}, len(existingNames))
+	for name := range existingNames {
+		lowerNames[strings.ToLower(name)] = struct{}{}
 	}
 	n := 0
 	used := map[string]bool{}
@@ -370,7 +387,9 @@ func countExistingOutputs(dir, format string, quality ffx.BatchVideoQuality) int
 		// renaming) so the count matches what will be overwritten.
 		out := dedupeBatchOutputName(ffx.BatchOutputName(f, format), used)
 		used[out] = true
-		if outputExists(filepath.Join(dir, out)) {
+		if _, exists := existingNames[out]; exists {
+			n++
+		} else if _, ciExists := lowerNames[strings.ToLower(out)]; ciExists && dir != "" && outputExists(filepath.Join(dir, out)) {
 			n++
 		}
 	}
@@ -681,11 +700,36 @@ func skipsConversion(format string, quality ffx.BatchVideoQuality) bool {
 	return quality == ffx.QualitySame || isAudioFormat(format) || format == "gif"
 }
 
-// runBatchCmd converts every media file in the directory. Files that cannot
-// have the target format (e.g. audio-only files for video targets), that
-// already have it (without an explicit quality preset), or that are the
-// tool's own earlier batch outputs are skipped; failures are logged with
-// the ffmpeg stderr for diagnosis.
+// batchConcurrency returns the worker count for a batch conversion.
+// Single-threaded or I/O-bound workloads (stream copy, audio encoders, GIF)
+// scale cleanly across up to 4 workers; multi-threaded video re-encodes
+// saturate cores on their own and run 1 at a time (2 on 8+ core hosts).
+func batchConcurrency(format string, quality ffx.BatchVideoQuality) int {
+	cpus := runtime.NumCPU()
+	if cpus < 1 {
+		cpus = 1
+	}
+	if quality == ffx.QualitySame || isAudioFormat(format) || format == "gif" {
+		if cpus > 4 {
+			return 4
+		}
+		return cpus
+	}
+	if cpus >= 8 {
+		return 2
+	}
+	return 1
+}
+
+// gifSinglePassMaxDur bounds the single-pass split+palettegen+paletteuse GIF
+// optimization so long videos fall back to the memory-bounded two-pass flow.
+const gifSinglePassMaxDur = 60 * time.Second
+
+// runBatchCmd converts every media file in the directory using a bounded
+// worker pool. Files that cannot have the target format (e.g. audio-only files
+// for video targets), that already have it (without an explicit quality preset),
+// or that are the tool's own earlier batch outputs are skipped; failures are
+// logged with the ffmpeg stderr for diagnosis.
 func (m *batchRunModel) runBatchCmd() tea.Cmd {
 	cfg := m.cfg
 	dir := m.dir
@@ -695,11 +739,17 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 	if probeT <= 0 {
 		probeT = probeTimeout
 	}
+	prefetched := m.files
+	workerOverride := m.workers
 	return func() tea.Msg {
 		defer close(m.exitCh) // quitters wait on this before the process exits
-		files, err := media.ListMediaFiles(dir)
-		if err != nil {
-			return batchStatusMsg{err: err}
+		files := prefetched
+		if files == nil {
+			var err error
+			files, err = media.ListMediaFiles(dir)
+			if err != nil {
+				return batchStatusMsg{err: err}
+			}
 		}
 		sendProg := func(p batchProgMsg) {
 			select {
@@ -708,42 +758,84 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 			}
 		}
 
+		var mu sync.Mutex
 		okCount, failCount, skippedCount, warnedCount := 0, 0, 0, 0
-		last := ""
+		statuses := make([]string, len(files))
 		var tail []string
 		addTail := func(line string) {
-			if line == "" || len(tail) >= 400 {
+			if line == "" {
 				return
 			}
-			tail = append(tail, sanitizeDisplay(line))
+			clean := sanitizeDisplay(line)
+			mu.Lock()
+			if len(tail) < 400 {
+				tail = append(tail, clean)
+			}
+			mu.Unlock()
 		}
 		cancelled := false
-		usedOutputs := map[string]bool{} // final output names claimed this run
 		total := len(files)
 		if total > 0 {
 			sendProg(batchProgMsg{name: "", idx: 0, total: total})
 		}
 
+		// Pre-filter and assign deterministic output names before fanning out
+		// to workers so collision suffixes (a_2_batch.mkv) never depend on
+		// goroutine scheduling.
+		type batchJob struct {
+			idx     int
+			name    string
+			inPath  string
+			outName string
+			outPath string
+		}
+		usedOutputs := map[string]bool{}
+		jobs := make([]batchJob, 0, len(files))
 		for i, f := range files {
-			if m.ctx.Err() != nil {
-				cancelled = true
-				last = "cancelled"
-				break
-			}
-			inPath := filepath.Join(dir, f)
-
-			// Never re-convert the tool's own outputs (any extension).
 			if isOwnBatchOutput(f) {
 				skippedCount++
-				last = "skipped " + f + " (previous batch output)"
+				statuses[i] = "skipped " + f + " (previous batch output)"
 				continue
 			}
-
 			if strings.TrimPrefix(strings.ToLower(filepath.Ext(f)), ".") == format && skipsConversion(format, quality) {
 				skippedCount++
-				last = "skipped " + f + " (already " + format + ")"
+				statuses[i] = "skipped " + f + " (already " + format + ")"
 				continue
 			}
+			inPath := filepath.Join(dir, f)
+			outName := dedupeBatchOutputName(ffx.BatchOutputName(inPath, format), usedOutputs)
+			usedOutputs[outName] = true
+			jobs = append(jobs, batchJob{
+				idx:     i,
+				name:    f,
+				inPath:  inPath,
+				outName: outName,
+				outPath: filepath.Join(dir, outName),
+			})
+		}
+
+		workers := workerOverride
+		if workers <= 0 {
+			workers = batchConcurrency(format, quality)
+		}
+		if workers > len(jobs) && len(jobs) > 0 {
+			workers = len(jobs)
+		}
+		if workers < 1 {
+			workers = 1
+		}
+
+		processJob := func(job batchJob) {
+			if m.ctx.Err() != nil {
+				mu.Lock()
+				cancelled = true
+				mu.Unlock()
+				return
+			}
+			f := job.name
+			inPath := job.inPath
+			outName := job.outName
+			outPath := job.outPath
 
 			// A missing prober fails the file like an unreadable one
 			// instead of panicking mid-run. Each probe carries its own
@@ -759,30 +851,39 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 				pcancel()
 			}
 			if perr != nil {
+				mu.Lock()
 				failCount++
 				if errors.Is(perr, context.DeadlineExceeded) {
-					last = "probe timed out " + f
+					statuses[job.idx] = "probe timed out " + f
+				} else {
+					statuses[job.idx] = "probe failed " + f
+				}
+				mu.Unlock()
+				if errors.Is(perr, context.DeadlineExceeded) {
 					addTail("probe timed out: " + f)
 					m.logf("batch: probe timed out for %s: %v", inPath, perr)
 				} else {
-					last = "probe failed " + f
 					addTail("probe failed: " + f)
 					m.logf("batch: probe failed for %s: %v", inPath, perr)
 				}
-				continue
+				return
 			}
 			hasAudio, hasVideo := res.HasAudio(), res.HasVideo()
 
 			if isAudioFormat(format) {
 				if !hasAudio {
+					mu.Lock()
 					skippedCount++
-					last = "skipped " + f + " (no audio)"
-					continue
+					statuses[job.idx] = "skipped " + f + " (no audio)"
+					mu.Unlock()
+					return
 				}
 			} else if !hasVideo {
+				mu.Lock()
 				skippedCount++
-				last = "skipped " + f + " (no video)"
-				continue
+				statuses[job.idx] = "skipped " + f + " (no video)"
+				mu.Unlock()
+				return
 			}
 
 			// A re-encode preset crushes HDR/10-bit sources to 8-bit SDR;
@@ -792,19 +893,14 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 			// targets never carry the video into the output.
 			if isVideoFormat(format) && quality != ffx.QualitySame {
 				if s := res.FirstVideo(); s != nil && ffx.IsHDRVideo(s.PixFmt, s.ColorTransfer) {
+					mu.Lock()
 					warnedCount++
+					mu.Unlock()
 					addTail(fmt.Sprintf("note: %s is HDR/10-bit (%s); re-encoded to 8-bit SDR", f, s.PixFmt))
 					m.logf("batch: %s is HDR/10-bit (%s, %s) and will be re-encoded to 8-bit SDR", f, s.PixFmt, s.ColorTransfer)
 				}
 			}
 
-			// Two inputs sharing a stem (a.mp4, a.mkv) map to the same
-			// output name; disambiguate repeats (a_2_batch.mkv, still
-			// recognized as this tool's own output next run) instead
-			// of silently overwriting the earlier conversion.
-			outName := dedupeBatchOutputName(ffx.BatchOutputName(inPath, format), usedOutputs)
-			usedOutputs[outName] = true
-			outPath := filepath.Join(dir, outName)
 			outExisted, outModTime := snapshotOutput(outPath)
 
 			fileDur := time.Duration(0)
@@ -821,40 +917,67 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 			newTracker := func() (*ffx.ProgressTracker, func(line string)) {
 				tr := &ffx.ProgressTracker{}
 				return tr, func(line string) {
-					if s, ok := tr.Observe(line); ok {
-						sendProg(batchProgMsg{name: f, idx: i + 1, pct: s.Percent(fileDur), speed: s.Speed})
+					if s, ok := tr.Observe(line); ok && strings.HasPrefix(strings.TrimSpace(line), "progress=") {
+						sendProg(batchProgMsg{name: f, idx: job.idx + 1, pct: s.Percent(fileDur), speed: s.Speed})
 					}
 				}
 			}
 
 			if format == "gif" {
-				// A unique temp palette: a predictable name could
-				// clobber (and then delete) a user's own
-				// palette_<stem>.png sitting in the batch directory.
+				// Short clips (<= 60s) use a single-pass split filtergraph so
+				// the video is decoded and Lanczos-scaled only once.
+				if fileDur > 0 && fileDur <= gifSinglePassMaxDur {
+					_, onProg := newTracker()
+					args := ffx.AddProgressArgs(ffx.BuildGifSinglePassCmd(inPath, outPath).Args)
+					if exitCode, err := cfg.Runner.RunStreaming(m.ctx, execx.Cmd{Name: "ffmpeg", Args: args}, onProg, stderrLog); err != nil {
+						if exitCode != 0 {
+							removePartialBatchOutput(outPath, outExisted, outModTime)
+						}
+						mu.Lock()
+						failCount++
+						statuses[job.idx] = "failed gif for " + f
+						if m.ctx.Err() != nil {
+							cancelled = true
+						}
+						mu.Unlock()
+						m.logf("batch: gif conversion failed for %s: %v", inPath, err)
+						return
+					}
+					mu.Lock()
+					okCount++
+					statuses[job.idx] = "converted " + f + " -> " + outName
+					mu.Unlock()
+					return
+				}
+
+				// Longer or unknown-duration clips use the memory-bounded
+				// two-pass palette flow.
 				paletteFile, terr := os.CreateTemp(dir, "palette_*.png")
 				if terr != nil {
+					mu.Lock()
 					failCount++
-					last = "failed palette for " + f
+					statuses[job.idx] = "failed palette for " + f
+					mu.Unlock()
 					m.logf("batch: palette temp file failed for %s: %v", inPath, terr)
-					continue
+					return
 				}
 				palette := paletteFile.Name()
 				_ = paletteFile.Close()
 				removePalette := func() { _ = os.Remove(palette) }
-				sendProg(batchProgMsg{name: f, idx: i + 1, stage: "palette"})
+				sendProg(batchProgMsg{name: f, idx: job.idx + 1, stage: "palette"})
 				_, onProg := newTracker()
 				args := ffx.AddProgressArgs(ffx.BuildGifPaletteCmd(inPath, palette).Args)
 				if _, err := cfg.Runner.RunStreaming(m.ctx, execx.Cmd{Name: "ffmpeg", Args: args}, onProg, stderrLog); err != nil {
 					removePalette()
+					mu.Lock()
 					failCount++
-					last = "failed palette for " + f
-					m.logf("batch: palette generation failed for %s: %v", inPath, err)
+					statuses[job.idx] = "failed palette for " + f
 					if m.ctx.Err() != nil {
 						cancelled = true
-						last = "cancelled"
-						break
 					}
-					continue
+					mu.Unlock()
+					m.logf("batch: palette generation failed for %s: %v", inPath, err)
+					return
 				}
 				_, onProg = newTracker()
 				args = ffx.AddProgressArgs(ffx.BuildGifFromPaletteCmd(inPath, palette, outPath).Args)
@@ -866,20 +989,22 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 					if exitCode != 0 {
 						removePartialBatchOutput(outPath, outExisted, outModTime)
 					}
+					mu.Lock()
 					failCount++
-					last = "failed gif for " + f
-					m.logf("batch: gif conversion failed for %s: %v", inPath, err)
+					statuses[job.idx] = "failed gif for " + f
 					if m.ctx.Err() != nil {
 						cancelled = true
-						last = "cancelled"
-						break
 					}
-					continue
+					mu.Unlock()
+					m.logf("batch: gif conversion failed for %s: %v", inPath, err)
+					return
 				}
 				removePalette()
+				mu.Lock()
 				okCount++
-				last = "converted " + f + " -> " + outName
-				continue
+				statuses[job.idx] = "converted " + f + " -> " + outName
+				mu.Unlock()
+				return
 			}
 
 			// The copy preset adapts per target container, which needs the
@@ -892,18 +1017,65 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 				if exitCode != 0 {
 					removePartialBatchOutput(outPath, outExisted, outModTime)
 				}
+				mu.Lock()
 				failCount++
-				last = "failed " + f
-				m.logf("batch: conversion failed for %s: %v", inPath, err)
+				statuses[job.idx] = "failed " + f
 				if m.ctx.Err() != nil {
 					cancelled = true
-					last = "cancelled"
+				}
+				mu.Unlock()
+				m.logf("batch: conversion failed for %s: %v", inPath, err)
+				return
+			}
+			mu.Lock()
+			okCount++
+			statuses[job.idx] = "converted " + f + " -> " + outName
+			mu.Unlock()
+		}
+
+		if workers == 1 {
+			for _, job := range jobs {
+				if m.ctx.Err() != nil {
+					cancelled = true
 					break
 				}
-				continue
+				processJob(job)
 			}
-			okCount++
-			last = "converted " + f + " -> " + outName
+		} else {
+			jobCh := make(chan batchJob, len(jobs))
+			for _, job := range jobs {
+				jobCh <- job
+			}
+			close(jobCh)
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func() {
+					defer wg.Done()
+					for job := range jobCh {
+						if m.ctx.Err() != nil {
+							mu.Lock()
+							cancelled = true
+							mu.Unlock()
+							return
+						}
+						processJob(job)
+					}
+				}()
+			}
+			wg.Wait()
+		}
+
+		last := ""
+		if cancelled {
+			last = "cancelled"
+		} else {
+			for i := len(statuses) - 1; i >= 0; i-- {
+				if statuses[i] != "" {
+					last = statuses[i]
+					break
+				}
+			}
 		}
 		return batchStatusMsg{ok: okCount, fail: failCount, skipped: skippedCount, warned: warnedCount, last: last, tail: tail, cancelled: cancelled}
 	}

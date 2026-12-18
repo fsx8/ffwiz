@@ -2,23 +2,12 @@ package ffprobe
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
 
 	"github.com/fsx8/ffwiz/internal/execx"
 )
-
-type keyframeReport struct {
-	Packets []struct {
-		PTSTime string `json:"pts_time"`
-		Flags   string `json:"flags"`
-	} `json:"packets"`
-	Format struct {
-		StartTime string `json:"start_time"`
-	} `json:"format"`
-}
 
 // startShiftEps is the tolerance (seconds) used when mapping keyframe
 // timestamps onto the file-relative axis: a capture's first keyframe
@@ -83,6 +72,13 @@ func (p *prober) Keyframes(ctx context.Context, path string, startSec float64) (
 			startSec = 0
 		}
 	}
+	return p.KeyframesWithStartTime(ctx, path, startSec, offset)
+}
+
+// KeyframesWithStartTime probes keyframe timestamps using a caller-supplied
+// container start_time offset, avoiding the extra format=start_time ffprobe
+// subprocess when Probe has already run.
+func (p *prober) KeyframesWithStartTime(ctx context.Context, path string, startSec, offset float64) ([]float64, error) {
 	out, err := p.keyframePackets(ctx, path, startSec, offset)
 	if err != nil {
 		return nil, err
@@ -96,28 +92,27 @@ func (p *prober) Keyframes(ctx context.Context, path string, startSec float64) (
 	return out, nil
 }
 
+// parseStartTime parses a format start_time string; returns (0, false) for
+// empty, "N/A", or unparseable values.
+func parseStartTime(raw string) (float64, bool) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
 // formatStartTime probes just the container start_time (0 when the
 // field is absent or unparsable — those files re-base to 0 anyway).
 func (p *prober) formatStartTime(ctx context.Context, path string) (float64, error) {
 	cmd := execx.Cmd{Name: "ffprobe", Args: []string{
-		"-v", "error", "-show_entries", "format=start_time", "-of", "json", path,
+		"-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0", path,
 	}}
 	stdout, stderr, err := p.runner.Run(ctx, cmd)
 	if err != nil {
 		return 0, fmt.Errorf("ffprobe start_time failed: %w\n%s", err, stderr)
 	}
-	var report struct {
-		Format struct {
-			StartTime string `json:"start_time"`
-		} `json:"format"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &report); err != nil {
-		return 0, fmt.Errorf("ffprobe start_time parse failed: %w", err)
-	}
-	v, err := strconv.ParseFloat(strings.TrimSpace(report.Format.StartTime), 64)
-	if err != nil {
-		return 0, nil
-	}
+	v, _ := parseStartTime(stdout)
 	return v, nil
 }
 
@@ -131,14 +126,16 @@ func hasKeyframeAtOrBefore(kfs []float64, t float64) bool {
 }
 
 // keyframePackets runs one packet scan (windowed when startSec > 0,
-// using the absolute window derived from offset) and shifts the
-// keyframe timestamps file-relative.
+// using the absolute window derived from offset) using compact CSV output
+// streamed line-by-line so non-keyframe packets are discarded immediately
+// without buffering tens of MB of JSON, then shifts keyframe timestamps
+// file-relative.
 func (p *prober) keyframePackets(ctx context.Context, path string, startSec, offset float64) ([]float64, error) {
 	args := []string{
 		"-v", "error",
 		"-select_streams", "v:0",
 		"-show_entries", "packet=pts_time,flags:format=start_time",
-		"-of", "json",
+		"-of", "csv=p=1",
 	}
 	if startSec > 0 {
 		absStart := offset + startSec - keyframeWindowHalfWidth
@@ -151,34 +148,61 @@ func (p *prober) keyframePackets(ctx context.Context, path string, startSec, off
 	}
 	args = append(args, path)
 	cmd := execx.Cmd{Name: "ffprobe", Args: args}
-	stdout, stderr, err := p.runner.Run(ctx, cmd)
+
+	var rawPts []float64
+	var start float64
+	var recognized, nonEmpty int
+	var stderrLines []string
+
+	_, err := p.runner.RunStreaming(ctx, cmd,
+		func(line string) {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				return
+			}
+			nonEmpty++
+			switch {
+			case strings.HasPrefix(line, "packet,"):
+				recognized++
+				rest := line[len("packet,"):]
+				ptsStr, flags, ok := strings.Cut(rest, ",")
+				if !ok || !strings.Contains(flags, "K") {
+					return
+				}
+				if ptsStr == "" || ptsStr == "N/A" {
+					return
+				}
+				v, err := strconv.ParseFloat(ptsStr, 64)
+				if err != nil || v < 0 {
+					return
+				}
+				rawPts = append(rawPts, v)
+			case strings.HasPrefix(line, "format,"):
+				recognized++
+				// start_time degrades to 0 when absent or unparsable ("N/A" on some
+				// raw streams): those files re-base to 0 anyway, and a failed read
+				// must not disable trimming. A negative start_time (mp4 edit lists)
+				// is kept as-is — subtracting it is still the correct re-basing.
+				if v, ok := parseStartTime(line[len("format,"):]); ok {
+					start = v
+				}
+			}
+		},
+		func(line string) {
+			if line != "" && len(stderrLines) < 20 {
+				stderrLines = append(stderrLines, line)
+			}
+		},
+	)
 	if err != nil {
-		return nil, fmt.Errorf("ffprobe keyframes failed: %w\n%s", err, stderr)
+		return nil, fmt.Errorf("ffprobe keyframes failed: %w\n%s", err, strings.Join(stderrLines, "\n"))
 	}
-	var report keyframeReport
-	if err := json.Unmarshal([]byte(stdout), &report); err != nil {
-		return nil, fmt.Errorf("ffprobe keyframes parse failed: %w", err)
+	if nonEmpty > 0 && recognized == 0 {
+		return nil, fmt.Errorf("ffprobe keyframes parse failed: unrecognized output")
 	}
-	// start_time degrades to 0 when absent or unparsable ("N/A" on some
-	// raw streams): those files re-base to 0 anyway, and a failed read
-	// must not disable trimming. A negative start_time (mp4 edit lists)
-	// is kept as-is — subtracting it is still the correct re-basing.
-	start, err := strconv.ParseFloat(strings.TrimSpace(report.Format.StartTime), 64)
-	if err != nil {
-		start = 0
-	}
+
 	var out []float64
-	for _, pkt := range report.Packets {
-		if !strings.Contains(pkt.Flags, "K") {
-			continue // not a keyframe packet
-		}
-		if pkt.PTSTime == "" || pkt.PTSTime == "N/A" {
-			continue
-		}
-		v, err := strconv.ParseFloat(pkt.PTSTime, 64)
-		if err != nil || v < 0 {
-			continue
-		}
+	for _, v := range rawPts {
 		v -= start
 		if v < -startShiftEps {
 			// Lies before the file's own start after the re-basing:

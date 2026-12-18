@@ -29,8 +29,24 @@ func (r *recordingRunner) Run(_ context.Context, cmd execx.Cmd) (string, string,
 	return r.stdout, r.stderr, r.err
 }
 
-func (r *recordingRunner) RunStreaming(context.Context, execx.Cmd, func(string), func(string)) (int, error) {
-	return 0, errors.New("RunStreaming is not expected in these tests")
+func (r *recordingRunner) RunStreaming(_ context.Context, cmd execx.Cmd, onStdout, onStderr func(string)) (int, error) {
+	r.lastCmd = cmd
+	r.cmds = append(r.cmds, cmd)
+	r.runs++
+	if onStdout != nil && r.stdout != "" {
+		for _, line := range strings.Split(r.stdout, "\n") {
+			onStdout(line)
+		}
+	}
+	if onStderr != nil && r.stderr != "" {
+		for _, line := range strings.Split(r.stderr, "\n") {
+			onStderr(line)
+		}
+	}
+	if r.err != nil {
+		return 1, r.err
+	}
+	return 0, nil
 }
 
 // --- arg construction of the real prober ---
@@ -66,7 +82,7 @@ func TestProber_ProbeBuildsJSONReportArgs(t *testing.T) {
 }
 
 func TestProber_KeyframesBuildsPacketArgs(t *testing.T) {
-	runner := &recordingRunner{stdout: `{"packets": [{"pts_time": "0", "flags": "K_"}, {"pts_time": "1", "flags": "___"}, {"pts_time": "2", "flags": "K_"}]}`}
+	runner := &recordingRunner{stdout: "packet,0,K_\npacket,1,___\npacket,2,K_\n"}
 	p := New(runner)
 
 	kf, err := p.Keyframes(context.Background(), "clip.mp4", 0)
@@ -80,7 +96,7 @@ func TestProber_KeyframesBuildsPacketArgs(t *testing.T) {
 		"-v", "error",
 		"-select_streams", "v:0",
 		"-show_entries", "packet=pts_time,flags:format=start_time",
-		"-of", "json",
+		"-of", "csv=p=1",
 		"clip.mp4",
 	}
 	if got := runner.lastCmd.Args; !reflect.DeepEqual(got, wantArgs) {
@@ -142,16 +158,16 @@ func TestProber_KeyframesGarbageOutputFailsToParse(t *testing.T) {
 // entries (and unparseable or negative ones) must be skipped, not crash
 // the trim wizard's keyframe snapping.
 func TestProber_KeyframesFiltersInvalidPTSTimes(t *testing.T) {
-	runner := &recordingRunner{stdout: `{"packets": [
-		{"pts_time": "N/A", "flags": "K_"},
-		{"pts_time": "", "flags": "K_"},
-		{"pts_time": "0", "flags": "K_"},
-		{"pts_time": "junk", "flags": "K_"},
-		{"pts_time": "-1.5", "flags": "K_"},
-		{"pts_time": "2.5", "flags": "K_"},
-		{"pts_time": "9", "flags": "___"},
-		{}
-	]}`}
+	runner := &recordingRunner{stdout: strings.Join([]string{
+		"packet,N/A,K_",
+		"packet,,K_",
+		"packet,0,K_",
+		"packet,junk,K_",
+		"packet,-1.5,K_",
+		"packet,2.5,K_",
+		"packet,9,___",
+		"packet,",
+	}, "\n")}
 	p := New(runner)
 
 	kf, err := p.Keyframes(context.Background(), "clip.mp4", 0)

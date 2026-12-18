@@ -35,9 +35,25 @@ type BatchStreamInfo struct {
 	SubtitleCodecs []string
 }
 
+func isBatchVideoFormat(format string) bool {
+	switch format {
+	case "mp4", "mkv", "mov", "avi", "webm":
+		return true
+	}
+	return false
+}
+
+func isBatchAudioFormat(format string) bool {
+	switch format {
+	case "mp3", "flac", "wav":
+		return true
+	}
+	return false
+}
+
 func BuildBatchConvertCmd(inputPath, outputPath, format string, quality BatchVideoQuality, hasAudio bool, streams BatchStreamInfo) Cmd {
-	isVideo := map[string]bool{"mp4": true, "mkv": true, "mov": true, "avi": true, "webm": true}[format]
-	isAudio := map[string]bool{"mp3": true, "flac": true, "wav": true}[format]
+	isVideo := isBatchVideoFormat(format)
+	isAudio := isBatchAudioFormat(format)
 
 	args := []string{"-i", inputPath}
 
@@ -74,9 +90,9 @@ func BuildBatchConvertCmd(inputPath, outputPath, format string, quality BatchVid
 				}
 			}
 			if format == "webm" {
-				// -row-mt enables VP9's row-based multi-threading, which
-				// cuts encode times measurably at equal quality.
-				args = append(args, "-c:v", "libvpx-vp9", "-crf", webmCRF(quality), "-b:v", "0", "-row-mt", "1")
+				// -row-mt enables VP9's row-based multi-threading and -cpu-used 2
+				// avoids libvpx's very slow default (0/1) at equal quality.
+				args = append(args, "-c:v", "libvpx-vp9", "-crf", webmCRF(quality), "-b:v", "0", "-row-mt", "1", "-cpu-used", "2")
 				args = appendAudio(args, hasAudio, "libopus", "128k")
 				// libopus rejects 5.1(side): relabel just those streams
 				// to plain 5.1 (side positions map to rear).
@@ -202,13 +218,42 @@ func appendMP4FamilyCopyArgs(args []string, outputPath string, hasAudio bool, st
 }
 
 func h264CRF(q BatchVideoQuality) string {
-	return map[BatchVideoQuality]string{QualityHigh: "18", QualityMedium: "23", QualityLow: "28"}[q]
+	switch q {
+	case QualityHigh:
+		return "18"
+	case QualityMedium:
+		return "23"
+	case QualityLow:
+		return "28"
+	}
+	return ""
 }
 
 // webmCRF maps the quality presets to VP9-appropriate CRF values
 // (VP9 CRF range is much higher than x264's for comparable quality).
 func webmCRF(q BatchVideoQuality) string {
-	return map[BatchVideoQuality]string{QualityHigh: "24", QualityMedium: "31", QualityLow: "38"}[q]
+	switch q {
+	case QualityHigh:
+		return "24"
+	case QualityMedium:
+		return "31"
+	case QualityLow:
+		return "38"
+	}
+	return ""
+}
+
+// BuildGifSinglePassCmd converts a short clip to an optimized palette GIF in
+// a single decode+scale pass via the split filter, avoiding a second full
+// decode/Lanczos-scale pass and temporary palette file I/O.
+func BuildGifSinglePassCmd(inputPath, outputPath string) Cmd {
+	return Cmd{
+		Args: []string{
+			"-i", inputPath,
+			"-vf", "fps=15,scale=480:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+			"-y", outputPath,
+		},
+	}
 }
 
 func BuildGifPaletteCmd(inputPath, palettePath string) Cmd {

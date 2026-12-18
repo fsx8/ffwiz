@@ -25,11 +25,113 @@ type JoinTargets struct {
 
 // JoinInput describes one file selected for a join. HasAudio and
 // DurationSec come from probing; the duration is needed to synthesize
-// silence for inputs without an audio stream.
+// silence for inputs without an audio stream. Optional probed stream
+// properties let BuildJoinCmd skip redundant scale/pad filters and let
+// CanLosslessJoin detect when all inputs can be stream-copied directly via
+// ffmpeg's concat demuxer.
 type JoinInput struct {
-	Path        string
-	HasAudio    bool
-	DurationSec float64
+	Path          string
+	HasAudio      bool
+	DurationSec   float64
+	Width         int // display width (after autorotation)
+	Height        int // display height (after autorotation)
+	CodedWidth    int // coded width before rotation (0 = falls back to Width)
+	CodedHeight   int // coded height before rotation (0 = falls back to Height)
+	Rotation      int // normalized display rotation (0/90/180/270)
+	SAR           string
+	VideoCodec    string
+	PixFmt        string
+	FPS           string
+	VideoTimeBase string
+	AudioCodec    string
+	SampleRate    string
+	Channels      int
+	AudioTimeBase string
+}
+
+// CanLosslessJoin reports whether all inputs share identical video and audio
+// stream parameters (including coded dimensions, rotation, and stream time
+// bases) and can be concatenated via ffmpeg's concat demuxer with -c copy.
+// Requires at least 2 inputs with probed video codec, dimensions, pixel
+// format, time base, and compatible container.
+func CanLosslessJoin(inputs []JoinInput, outputPath string) bool {
+	if len(inputs) < 2 {
+		return false
+	}
+	codedDims := func(in JoinInput) (int, int) {
+		if in.CodedWidth > 0 && in.CodedHeight > 0 {
+			return in.CodedWidth, in.CodedHeight
+		}
+		return in.Width, in.Height
+	}
+	first := inputs[0]
+	firstCW, firstCH := codedDims(first)
+	if first.VideoCodec == "" || firstCW <= 0 || firstCH <= 0 || first.PixFmt == "" || first.VideoTimeBase == "" {
+		return false
+	}
+	if NormalizeCodecForContainer(TrackVideo, "copy", first.VideoCodec, outputPath) != "copy" {
+		return false
+	}
+	if first.HasAudio {
+		if first.AudioCodec == "" || first.SampleRate == "" || first.Channels <= 0 || first.AudioTimeBase == "" {
+			return false
+		}
+		if NormalizeCodecForContainer(TrackAudio, "copy", first.AudioCodec, outputPath) != "copy" {
+			return false
+		}
+	}
+	for _, in := range inputs[1:] {
+		cw, ch := codedDims(in)
+		if in.VideoCodec != first.VideoCodec ||
+			cw != firstCW ||
+			ch != firstCH ||
+			in.Rotation != first.Rotation ||
+			in.PixFmt != first.PixFmt ||
+			in.SAR != first.SAR ||
+			in.FPS != first.FPS ||
+			in.VideoTimeBase != first.VideoTimeBase ||
+			in.HasAudio != first.HasAudio {
+			return false
+		}
+		if first.HasAudio {
+			if in.AudioCodec != first.AudioCodec ||
+				in.SampleRate != first.SampleRate ||
+				in.Channels != first.Channels ||
+				in.AudioTimeBase != first.AudioTimeBase {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// FormatConcatList renders an ffconcat file listing paths for ffmpeg's concat
+// demuxer (-f concat -safe 0 -i <list>). Callers should pass absolute paths
+// because the concat demuxer resolves relative paths against the list file's
+// directory. Single quotes in paths are escaped per ffconcat quoting rules.
+func FormatConcatList(paths []string) string {
+	var sb strings.Builder
+	for _, p := range paths {
+		sb.WriteString("file '")
+		sb.WriteString(strings.ReplaceAll(p, "'", `'\''`))
+		sb.WriteString("'\n")
+	}
+	return sb.String()
+}
+
+// BuildLosslessJoinCmd builds a stream-copy concat-demuxer command using a
+// pre-written ffconcat list file. It explicitly maps only the first video
+// stream (and first audio stream when hasAudio is true, or -an otherwise) so
+// only the streams validated by CanLosslessJoin are copied.
+func BuildLosslessJoinCmd(concatListPath, outputPath string, hasAudio bool) Cmd {
+	args := []string{"-f", "concat", "-safe", "0", "-i", concatListPath, "-map", "0:v:0"}
+	if hasAudio {
+		args = append(args, "-map", "0:a:0")
+	} else {
+		args = append(args, "-an")
+	}
+	args = append(args, "-c", "copy", "-y", outputPath)
+	return Cmd{Args: args}
 }
 
 // EvenDimension rounds a dimension down to the nearest even value; libx264
@@ -102,11 +204,22 @@ func BuildJoinCmd(inputs []JoinInput, outputPath string, target JoinTargets) Cmd
 	var filters []string
 	var concatInputs strings.Builder
 	for i, in := range inputs {
-		filters = append(filters,
-			fmt.Sprintf("[%d:v]%s,scale=w=%d:h=%d:force_original_aspect_ratio=decrease,pad=w=%d:h=%d:x=(ow-iw)/2:y=(oh-ih)/2,setsar=1%s,setpts=PTS-STARTPTS[v%d]",
+		var vChain string
+		switch {
+		case in.SAR == "1:1" && in.Width == target.Width && in.Height == target.Height:
+			// Already square pixels at exact target dimensions: skip both scale and pad.
+			vChain = fmt.Sprintf("[%d:v]setsar=1%s,setpts=PTS-STARTPTS[v%d]", i, fpsFilter, i)
+		case in.SAR == "1:1":
+			// Already square pixels: skip the redundant SAR-expansion scale pass.
+			vChain = fmt.Sprintf("[%d:v]scale=w=%d:h=%d:force_original_aspect_ratio=decrease,pad=w=%d:h=%d:x=(ow-iw)/2:y=(oh-ih)/2,setsar=1%s,setpts=PTS-STARTPTS[v%d]",
+				i, target.Width, target.Height, target.Width, target.Height, fpsFilter, i,
+			)
+		default:
+			vChain = fmt.Sprintf("[%d:v]%s,scale=w=%d:h=%d:force_original_aspect_ratio=decrease,pad=w=%d:h=%d:x=(ow-iw)/2:y=(oh-ih)/2,setsar=1%s,setpts=PTS-STARTPTS[v%d]",
 				i, sarSquare, target.Width, target.Height, target.Width, target.Height, fpsFilter, i,
-			),
-		)
+			)
+		}
+		filters = append(filters, vChain)
 		if audioSegments {
 			if in.HasAudio {
 				filters = append(filters,
@@ -131,7 +244,7 @@ func BuildJoinCmd(inputs []JoinInput, outputPath string, target JoinTargets) Cmd
 	if strings.EqualFold(filepath.Ext(outputPath), ".webm") {
 		videoTail = []string{
 			"-c:v", "libvpx-vp9", "-b:v", "0", "-crf", vp9CRF("23"),
-			"-row-mt", "1", "-pix_fmt", "yuv420p",
+			"-row-mt", "1", "-cpu-used", "2", "-pix_fmt", "yuv420p",
 		}
 	}
 

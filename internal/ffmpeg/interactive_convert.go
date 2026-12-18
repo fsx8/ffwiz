@@ -248,12 +248,13 @@ func appendVideoArgs(args []string, outIndex int, ot outTrack, tagHVC1 bool) []s
 				}
 			}
 		case "libvpx-vp9":
-			// -row-mt enables VP9's row-based multi-threading, which cuts
-			// encode times measurably at equal quality.
+			// -row-mt enables VP9's row-based multi-threading and -cpu-used 2
+			// avoids libvpx's very slow default (0/1) at equal quality.
 			args = append(args,
 				fmt.Sprintf("-crf:v:%d", outIndex), "31",
 				fmt.Sprintf("-b:v:%d", outIndex), "0",
 				fmt.Sprintf("-row-mt:v:%d", outIndex), "1",
+				fmt.Sprintf("-cpu-used:v:%d", outIndex), "2",
 			)
 		case "libvpx":
 			// VP8 has no constant-quality-only mode (unlike VP9/AV1): CRF

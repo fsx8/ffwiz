@@ -19,36 +19,98 @@ func AccurateTrimOutputName(inputPath string) string {
 }
 
 func BuildTrimCmd(inputPath, start, end, outputPath string) Cmd {
-	// -ss/-to are output options: input-side -to requires ffmpeg >= 5.0
-	// (e.g. Ubuntu 22.04 ships 4.x), so seek on the output side instead.
-	// -map 0 keeps every input stream: with plain -c copy ffmpeg's
-	// automatic selection would retain only the "best" stream of each
-	// type, silently dropping the rest of a multi-track file. Data
-	// streams are the exception: -dn drops them deliberately, because
-	// -map 0 would otherwise feed timecode/vendor tracks most
-	// containers reject straight into the muxer.
+	// Input-side -ss seeks via the container index instead of demuxing from
+	// byte 0, and output-side -t <duration> works on every ffmpeg version
+	// (4.4–8.x), avoiding input-side -to which breaks on ffmpeg 4.x.
+	// -map 0 keeps every input stream; -dn excludes data streams most
+	// muxers reject.
+	if startSec, errS := ParseTimeSpec(start); errS == nil {
+		if endSec, errE := ParseTimeSpec(end); errE == nil && endSec > startSec {
+			dur := FormatTimeSpec(endSec - startSec)
+			return Cmd{
+				Args: []string{"-ss", start, "-i", inputPath, "-map", "0", "-dn", "-t", dur, "-c", "copy", "-y", outputPath},
+			}
+		}
+	}
 	return Cmd{
 		Args: []string{"-i", inputPath, "-map", "0", "-dn", "-ss", start, "-to", end, "-c", "copy", "-y", outputPath},
 	}
 }
 
-// BuildAccurateTrimCmd performs a frame-accurate cut by seeking on the output
-// side (-ss/-to after -i for ffmpeg 4.4 compatibility) and re-encoding video
-// at CRF 18 while preserving every audio and container-compatible subtitle
-// track via StreamLayout. HDR/10-bit sources take the 10-bit HEVC branch via
-// videoEncodeArgs and setparams.
+// BuildAccurateTrimCmd performs a frame-accurate cut by fast-seeking on the
+// input side (-ss before -i) with output-side duration (-t for ffmpeg 4.4–8.x
+// compatibility) and re-encoding video at CRF 18 while preserving every audio
+// and container-compatible subtitle track via StreamLayout. HDR/10-bit sources
+// take the 10-bit HEVC branch via videoEncodeArgs and setparams.
 func BuildAccurateTrimCmd(inputPath, start, end, outputPath string, layout StreamLayout, color ...ColorProps) Cmd {
+	return BuildAccurateTrimCmdWithEncoder(inputPath, start, end, outputPath, layout, HWEncoderNone, color...)
+}
+
+// BuildAccurateTrimCmdWithEncoder is BuildAccurateTrimCmd with an optional
+// hardware encoder override.
+func BuildAccurateTrimCmdWithEncoder(inputPath, start, end, outputPath string, layout StreamLayout, hw HWEncoder, color ...ColorProps) Cmd {
 	c := hdrProps(color)
 	mapped := !layout.empty()
 	hasVideo := !mapped || layout.VideoIndex >= 0
 
-	args := appendPreservedStreams([]string{"-i", inputPath}, outputPath, layout)
-	args = append(args, "-ss", start, "-to", end)
-	if hasVideo {
-		if c.HDR() {
-			args = append(args, "-vf", c.FilterSuffix())
+	var preInput []string
+	var hwVF string
+	var hwTail []string
+	if hasVideo && hw != HWEncoderNone && !strings.EqualFold(filepath.Ext(outputPath), ".webm") {
+		preInput, hwVF, hwTail = hwVideoEncodeArgs(hw, c, "18", outputPath)
+	}
+
+	var args []string
+	args = append(args, preInput...)
+
+	// Hybrid seeking for frame-accurate re-encode:
+	//   - When start > 10s, fast-seek on the input side to (start - 10s) so
+	//     long files never decode hours of prefix, then fine-seek the final
+	//     10s on the output side (-ss 10 -t dur) so stream-copied audio and
+	//     subtitle tracks in MKV/MP4 never carry negative-PTS pre-roll.
+	//   - When start <= 10s, output-side -ss <start> -t <dur> is already
+	//     fast and exact.
+	// Output-side -t <dur> is used instead of input-side -to for ffmpeg 4.x
+	// compatibility.
+	const hybridLeadSec = 10.0
+	var inSeek, outSeek, dur string
+	if startSec, errS := ParseTimeSpec(start); errS == nil {
+		if endSec, errE := ParseTimeSpec(end); errE == nil && endSec > startSec {
+			dur = FormatTimeSpec(endSec - startSec)
+			if startSec > hybridLeadSec {
+				inSeek = FormatTimeSpec(startSec - hybridLeadSec)
+				outSeek = FormatTimeSpec(hybridLeadSec)
+			} else {
+				outSeek = start
+			}
 		}
-		args = append(args, videoEncodeArgs(c, "18", "medium", outputPath)...)
+	}
+
+	if dur != "" {
+		if inSeek != "" {
+			args = append(args, "-ss", inSeek)
+		}
+		args = append(args, "-i", inputPath)
+		args = appendPreservedStreams(args, outputPath, layout)
+		args = append(args, "-ss", outSeek, "-t", dur)
+	} else {
+		args = append(args, "-i", inputPath)
+		args = appendPreservedStreams(args, outputPath, layout)
+		args = append(args, "-ss", start, "-to", end)
+	}
+
+	if hasVideo {
+		if len(hwTail) > 0 {
+			if hwVF != "" {
+				args = append(args, "-vf", hwVF)
+			}
+			args = append(args, hwTail...)
+		} else {
+			if c.HDR() {
+				args = append(args, "-vf", c.FilterSuffix())
+			}
+			args = append(args, videoEncodeArgs(c, "18", "medium", outputPath)...)
+		}
 	}
 	if !mapped {
 		args = append(args, unmappedAudioArgs(outputPath)...)

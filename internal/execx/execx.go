@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 )
@@ -41,7 +42,7 @@ func ShellQuote(s string) string {
 	if safe {
 		return s
 	}
-	var b bytes.Buffer
+	var b strings.Builder
 	b.Grow(len(s) + 2)
 	b.WriteByte('\'')
 	for i := 0; i < len(s); i++ {
@@ -56,7 +57,7 @@ func ShellQuote(s string) string {
 }
 
 func (c Cmd) String() string {
-	var b bytes.Buffer
+	var b strings.Builder
 	b.WriteString(ShellQuote(c.Name))
 	for _, a := range c.Args {
 		b.WriteByte(' ')
@@ -72,7 +73,7 @@ func (c Cmd) String() string {
 // reference an already-deleted directory.
 func FormatTwoPassScript(p1, p2 Cmd, passDir string) string {
 	render := func(c Cmd) string {
-		var b bytes.Buffer
+		var b strings.Builder
 		b.WriteString(ShellQuote(c.Name))
 		for _, a := range c.Args {
 			b.WriteByte(' ')
@@ -83,17 +84,40 @@ func FormatTwoPassScript(p1, p2 Cmd, passDir string) string {
 	return `PASSDIR=$(mktemp -d) && (trap 'rm -rf "$PASSDIR"' EXIT; ` + render(p1) + ` && ` + render(p2) + `)`
 }
 
+// FormatConcatScript renders a self-contained single-line POSIX shell snippet
+// for a lossless concat-demuxer ffmpeg command whose list path contains
+// placeholder. Each non-empty line of concatList is passed as a separate
+// argument to `printf '%s\n'` so the rendered script contains no raw newlines
+// and survives single-line terminal previews (sanitizeDisplay) verbatim.
+func FormatConcatScript(concatList string, cmd Cmd, listPlaceholder string) string {
+	var b strings.Builder
+	b.WriteString(ShellQuote(cmd.Name))
+	for _, a := range cmd.Args {
+		b.WriteByte(' ')
+		b.WriteString(shellQuoteWithVar(a, listPlaceholder, "$CONCATLIST"))
+	}
+	var lines strings.Builder
+	for _, line := range strings.Split(strings.TrimSuffix(concatList, "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		lines.WriteByte(' ')
+		lines.WriteString(ShellQuote(line))
+	}
+	return `CONCATLIST=$(mktemp) && (trap 'rm -f "$CONCATLIST"' EXIT; printf '%s\n'` + lines.String() + ` > "$CONCATLIST" && ` + b.String() + `)`
+}
+
 // shellQuoteWithVar shell-quotes arg while replacing every occurrence of
 // literal needle with an unquoted double-quoted shell variable expansion
 // (e.g. `"$PASSDIR"`).
 func shellQuoteWithVar(arg, needle, shellVar string) string {
-	if needle == "" || !bytes.Contains([]byte(arg), []byte(needle)) {
+	if needle == "" || !strings.Contains(arg, needle) {
 		return ShellQuote(arg)
 	}
-	var b bytes.Buffer
+	var b strings.Builder
 	rest := arg
 	for {
-		idx := bytes.Index([]byte(rest), []byte(needle))
+		idx := strings.Index(rest, needle)
 		if idx < 0 {
 			if rest != "" {
 				b.WriteString(ShellQuote(rest))
@@ -157,34 +181,54 @@ func (runner) RunStreaming(ctx context.Context, cmd Cmd, onStdout, onStderr func
 	// goroutines — then a grandchild inheriting the write-ends after the
 	// process exits keeps the readers from ever seeing EOF, and WaitDelay
 	// (which exists precisely to bound that) never applies because it only
-	// guards exec-managed copying goroutines. With the io.Pipes, exec
-	// copies the child's output itself, Wait returns within waitDelay of
-	// the process exiting (force-closing exec's pipe end, classified as
-	// exec.ErrWaitDelay), and every byte the child produced before exiting
-	// is forwarded to the readers before Wait returns — no tail loss.
-	outR, outW := io.Pipe()
-	errR, errW := io.Pipe()
-	c.Stdout = outW
-	c.Stderr = errW
+	// guards exec-managed copying goroutines. With io.Pipes (or io.Discard
+	// when a callback is nil), exec copies the child's output itself, Wait
+	// returns within waitDelay of the process exiting (force-closing exec's
+	// pipe end, classified as exec.ErrWaitDelay), and every byte the child
+	// produced before exiting is forwarded to the readers before Wait
+	// returns — no tail loss.
+	var outR, errR *io.PipeReader
+	var outW, errW *io.PipeWriter
+	if onStdout != nil {
+		outR, outW = io.Pipe()
+		c.Stdout = outW
+	} else {
+		c.Stdout = io.Discard
+	}
+	if onStderr != nil {
+		errR, errW = io.Pipe()
+		c.Stderr = errW
+	} else {
+		c.Stderr = io.Discard
+	}
 
 	if err := c.Start(); err != nil {
-		outR.Close()
-		outW.Close()
-		errR.Close()
-		errW.Close()
+		if outR != nil {
+			outR.Close()
+			outW.Close()
+		}
+		if errR != nil {
+			errR.Close()
+			errW.Close()
+		}
 		return 0, err
 	}
 
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		scanLines(outR, onStdout)
-	}()
-	go func() {
-		defer wg.Done()
-		scanLines(errR, onStderr)
-	}()
+	if outR != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			scanLines(outR, onStdout)
+		}()
+	}
+	if errR != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			scanLines(errR, onStderr)
+		}()
+	}
 
 	// Wait runs concurrently with the readers: exec's copying goroutines
 	// serialize the data through the io.Pipes, so Wait closing exec's side
@@ -192,18 +236,23 @@ func (runner) RunStreaming(ctx context.Context, cmd Cmd, onStdout, onStderr func
 	// StdoutPipe, where Wait closes the very descriptors the caller
 	// reads). Cancelling the context kills the whole process group
 	// (platform-specific Cancel), so a cancelled run exits here too.
-	waitCh := make(chan error, 1)
-	go func() { waitCh <- c.Wait() }()
-
-	waitErr := <-waitCh
+	waitErr := c.Wait()
 
 	// Unblock the readers if Wait gave up on them (a grandchild still
 	// holding the write-ends); a no-op once they saw EOF.
-	outR.Close()
-	errR.Close()
+	if outR != nil {
+		outR.Close()
+	}
+	if errR != nil {
+		errR.Close()
+	}
 	wg.Wait()
-	outW.Close()
-	errW.Close()
+	if outW != nil {
+		outW.Close()
+	}
+	if errW != nil {
+		errW.Close()
+	}
 
 	if waitErr != nil {
 		var ee *exec.ExitError
@@ -222,33 +271,36 @@ func scanLines(r io.Reader, cb func(line string)) {
 	}
 	buf := make([]byte, 4096)
 	var lineBuf bytes.Buffer
-	flush := func() {
-		cb(lineBuf.String())
-		lineBuf.Reset()
-	}
 	// skipLF folds a LF directly following a CR into the same line end.
 	skipLF := false
 	for {
 		n, readErr := r.Read(buf)
 		if n > 0 {
-			for _, ch := range buf[:n] {
+			chunk := buf[:n]
+			for len(chunk) > 0 {
 				if skipLF {
 					skipLF = false
-					if ch == '\n' {
+					if chunk[0] == '\n' {
+						chunk = chunk[1:]
 						continue
 					}
 				}
-				switch ch {
-				case '\n':
-					flush()
-				case '\r':
-					// Bare CR is a line end too (e.g. ffmpeg status output
-					// when -nostats is absent); fold a following LF.
-					flush()
-					skipLF = true
-				default:
-					lineBuf.WriteByte(ch)
+				idx := bytes.IndexAny(chunk, "\r\n")
+				if idx < 0 {
+					lineBuf.Write(chunk)
+					break
 				}
+				if lineBuf.Len() == 0 {
+					cb(string(chunk[:idx]))
+				} else {
+					lineBuf.Write(chunk[:idx])
+					cb(lineBuf.String())
+					lineBuf.Reset()
+				}
+				if chunk[idx] == '\r' {
+					skipLF = true
+				}
+				chunk = chunk[idx+1:]
 			}
 		}
 		if readErr != nil {
