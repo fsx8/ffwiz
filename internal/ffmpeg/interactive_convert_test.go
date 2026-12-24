@@ -891,3 +891,12 @@ func TestPCMHasNoChannelCap(t *testing.T) {
 		t.Fatalf("channels = %d, want 16", got)
 	}
 }
+
+// An audio-only output takes its own codec, as the wizard's audio row shows.
+func TestPreservedAudioFollowsAudioOnlyContainer(t *testing.T) {
+	layout := StreamLayout{VideoIndex: -1, AudioCodecs: []string{"flac"}, AudioChannels: []int{2}}
+	args := appendStreams(nil, "out.flac", layout, &AudioSettings{Codec: "aac"})
+	if i := slices.Index(args, "-c:a:0"); i < 0 || args[i+1] != "flac" {
+		t.Fatalf("args = %v", args)
+	}
+}

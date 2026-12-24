@@ -25,8 +25,10 @@ var prober = ffprobe.New(execx.New())
 func requireSubtitlesFilter(t *testing.T) {
 	t.Helper()
 	// -h exits 0 for a filter that does not exist, so read what it says.
-	out, err := exec.Command("ffmpeg", "-hide_banner", "-h", "filter=subtitles").CombinedOutput()
-	if err != nil || strings.Contains(string(out), "Unknown filter") {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stdout, stderr, err := runner.Run(ctx, execx.Cmd{Name: "ffmpeg", Args: []string{"-hide_banner", "-h", "filter=subtitles"}})
+	if err != nil || strings.Contains(stdout+stderr, "Unknown filter") {
 		t.Skip("this ffmpeg has no subtitles filter (built without libass)")
 	}
 }

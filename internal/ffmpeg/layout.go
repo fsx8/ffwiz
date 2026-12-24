@@ -62,7 +62,7 @@ func appendStreams(args []string, outputPath string, l StreamLayout, audio *Audi
 	if len(l.AudioCodecs) > 0 {
 		for i, codec := range l.AudioCodecs {
 			if audio != nil {
-				c := NormalizeCodecForContainer(TrackAudio, audio.Codec, codec, outputPath)
+				c := ResolveAudioCodec(audio.Codec, outputPath)
 				channels, layout := 0, ""
 				if i < len(l.AudioChannels) {
 					channels = l.AudioChannels[i]

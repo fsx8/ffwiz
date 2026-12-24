@@ -135,13 +135,19 @@ func (c encoderCaps) adapt(v ffx.VideoSettings) ffx.VideoSettings {
 }
 
 // defaultCodec is HEVC wherever the output container takes it, except that
-// quick SDR edits stay with H.264 when only the CPU could encode HEVC.
+// quick SDR edits stay with H.264 when only the CPU could encode HEVC. A codec
+// this ffmpeg cannot encode at all is never the default.
 func defaultCodec(caps encoderCaps, goos, outputPath string, hdr, shrink bool) ffx.VideoCodec {
 	ext := strings.ToLower(filepath.Ext(outputPath))
 	switch {
 	case ext == ".webm":
+		if len(caps.encodersFor(ffx.CodecVP9, goos, false)) == 0 {
+			return ffx.CodecVP8
+		}
 		return ffx.CodecVP9
 	case !slices.Contains([]string{".mp4", ".mov", ".m4v", ".mkv", ".ts", ".m2ts"}, ext):
+		return ffx.CodecH264
+	case len(caps.encodersFor(ffx.CodecHEVC, goos, false)) == 0:
 		return ffx.CodecH264
 	case hdr || shrink || caps.hasHardware(ffx.CodecHEVC, goos):
 		return ffx.CodecHEVC

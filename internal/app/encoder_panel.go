@@ -140,8 +140,12 @@ func joinArgs(args []string) string {
 			quoted[i] = a
 		case !strings.Contains(a, "\""):
 			quoted[i] = `"` + a + `"`
-		default:
+		case !strings.Contains(a, "'"):
 			quoted[i] = "'" + a + "'"
+		default:
+			// splitArgs joins adjacent quoted parts: each double quote
+			// gets single quotes of its own.
+			quoted[i] = `"` + strings.ReplaceAll(a, `"`, `"'"'"`) + `"`
 		}
 	}
 	return strings.Join(quoted, " ")

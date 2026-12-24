@@ -62,3 +62,22 @@ func TestUnansweredDetectionIsNotConclusive(t *testing.T) {
 		t.Fatal("encoders that fail their trial are a real answer")
 	}
 }
+
+// Without an HEVC encoder in this ffmpeg, the default is one that exists.
+func TestDefaultCodecSkipsMissingEncoders(t *testing.T) {
+	caps := encoderCaps{"libx264": {available: true}, "libvpx": {available: true}}
+	if got := defaultCodec(caps, "linux", "out.mp4", true, true); got != ffx.CodecH264 {
+		t.Fatalf("mp4 default = %s", got)
+	}
+	if got := defaultCodec(caps, "linux", "out.webm", false, false); got != ffx.CodecVP8 {
+		t.Fatalf("webm default = %s", got)
+	}
+}
+
+func TestJoinArgsRoundTripsBothQuotes(t *testing.T) {
+	want := []string{"-metadata", `title=Alice's "Film"`}
+	got, err := splitArgs(joinArgs(want))
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("round trip = %q, %v", got, err)
+	}
+}
