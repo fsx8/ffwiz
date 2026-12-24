@@ -102,7 +102,17 @@ func ResolveAudioCodec(codec, outputPath string) string {
 	switch strings.ToLower(filepath.Ext(outputPath)) {
 	case ".webm":
 		return NormalizeCodecForContainer(TrackAudio, codec, "", outputPath)
-	case ".opus", ".ogv", ".ogg", ".mp3", ".flac", ".wav", ".mpg", ".mpeg":
+	case ".ogg", ".ogv":
+		if codec == "libopus" || codec == "flac" {
+			return codec
+		}
+		return reencodeAudioCodecFor(outputPath, codec)
+	case ".mpg", ".mpeg":
+		if codec == "ac3" || codec == "libmp3lame" {
+			return codec
+		}
+		return reencodeAudioCodecFor(outputPath, codec)
+	case ".opus", ".mp3", ".flac", ".wav":
 		return reencodeAudioCodecFor(outputPath, codec)
 	}
 	return NormalizeCodecForContainer(TrackAudio, codec, "", outputPath)

@@ -900,3 +900,30 @@ func TestPreservedAudioFollowsAudioOnlyContainer(t *testing.T) {
 		t.Fatalf("args = %v", args)
 	}
 }
+
+// A bitrate carried over from another codec is held to what Opus accepts.
+func TestInteractiveConvert_SwappedCodecCapsBitrate(t *testing.T) {
+	tracks := []Track{{Index: 0, Type: TrackAudio, Codec: "ac3", Channels: 6}}
+	audio := AudioSettings{Codec: "eac3", BitrateKbps: 640, Channels: 1}
+	cmd := BuildInteractiveConvertCmd("in.mkv", "out.webm", tracks, map[int]TrackActionInfo{
+		0: {Action: ActionConvert, Codec: audio.Codec, Audio: &audio},
+	})
+	if i := slices.Index(cmd.Args, "-b:a:0"); i < 0 || cmd.Args[i+1] != "256k" {
+		t.Fatalf("args = %v", cmd.Args)
+	}
+}
+
+func TestResolveAudioCodecKeepsWhatTheContainerHolds(t *testing.T) {
+	for _, c := range []struct{ codec, out, want string }{
+		{"libopus", "a.ogg", "libopus"},
+		{"flac", "a.ogg", "flac"},
+		{"aac", "a.ogg", "libvorbis"},
+		{"ac3", "a.mpg", "ac3"},
+		{"eac3", "a.mpg", "mp2"},
+		{"flac", "a.opus", "libopus"},
+	} {
+		if got := ResolveAudioCodec(c.codec, c.out); got != c.want {
+			t.Errorf("%s into %s = %s, want %s", c.codec, c.out, got, c.want)
+		}
+	}
+}

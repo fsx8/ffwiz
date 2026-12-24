@@ -504,9 +504,13 @@ func (p *encoderPanel) view() string {
 			}
 			sb.WriteString(p.row(f, "Speed", speed, ""))
 		case "bitrate":
-			value := fmt.Sprintf("Auto (%dk)", p.audio.EffectiveBitrateKbps(p.sourceChannels))
-			if p.audio.BitrateKbps > 0 {
-				value = fmt.Sprintf("%dk", p.audio.BitrateKbps)
+			effective := p.audio.EffectiveBitrateKbps(p.sourceChannels)
+			value := fmt.Sprintf("Auto (%dk)", effective)
+			if chosen := p.audio.BitrateKbps; chosen > 0 {
+				value = fmt.Sprintf("%dk", chosen)
+				if effective < chosen {
+					value += fmt.Sprintf(" (codec limit %dk)", effective)
+				}
 			}
 			sb.WriteString(p.row(f, "Bitrate", value, ""))
 		case "channels":

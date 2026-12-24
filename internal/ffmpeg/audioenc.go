@@ -33,6 +33,18 @@ func MaxChannels(codec string) int {
 	return 8
 }
 
+// maxKbpsPerChannel is the highest bitrate per channel an audio encoder
+// starts with; 0 where it lowers an excessive one by itself.
+func maxKbpsPerChannel(codec string) int {
+	switch codec {
+	case "libopus":
+		return 256
+	case "libvorbis":
+		return 240
+	}
+	return 0
+}
+
 // OutputChannels resolves the channel count an encode will produce; 0 when
 // the source count is unknown and no downmix was asked for.
 func (s AudioSettings) OutputChannels(source int) int {
@@ -47,15 +59,19 @@ func (s AudioSettings) OutputChannels(source int) int {
 }
 
 // EffectiveBitrateKbps is the bitrate an encode of a source with that many
-// channels targets; 0 for lossless codecs.
+// channels targets; 0 for lossless codecs. A chosen bitrate is held to what
+// the encoder accepts for the channels written (one when they are unknown).
 func (s AudioSettings) EffectiveBitrateKbps(sourceChannels int) int {
 	if AudioCodecLossless(s.Codec) {
 		return 0
 	}
+	n := s.OutputChannels(sourceChannels)
 	if s.BitrateKbps > 0 {
+		if limit := maxKbpsPerChannel(s.Codec) * max(n, 1); limit > 0 {
+			return min(s.BitrateKbps, limit)
+		}
 		return s.BitrateKbps
 	}
-	n := s.OutputChannels(sourceChannels)
 	// mono, stereo, up to 5.1, more
 	var table [4]int
 	switch s.Codec {
