@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -211,20 +212,28 @@ func hasFilter(ctx context.Context, runner execx.Runner, name string) bool {
 
 // detectEncoders finds the encoders that actually work on this machine.
 func detectEncoders(ctx context.Context, runner execx.Runner, env hostEnv) encoderCaps {
+	caps, _ := probeEncoders(ctx, runner, env)
+	return caps
+}
+
+// probeEncoders is detectEncoders that also reports whether the answer is
+// conclusive: false when ffmpeg could not be asked or a probe ran out of time.
+func probeEncoders(ctx context.Context, runner execx.Runner, env hostEnv) (encoderCaps, bool) {
 	if runner == nil {
-		return softwareCaps()
+		return softwareCaps(), true
 	}
 	listCtx, cancel := context.WithTimeout(ctx, hwProbeTimeout)
 	stdout, _, err := runner.Run(listCtx, execx.Cmd{Name: "ffmpeg", Args: []string{"-hide_banner", "-encoders"}})
 	cancel()
 	listed := listEncoders(stdout, "V")
 	if err != nil || len(listed) == 0 {
-		return softwareCaps()
+		return softwareCaps(), false
 	}
 
 	caps := encoderCaps{}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+	var timedOut atomic.Bool
 	preference := enginePreference(env.goos)
 	devProblem := deviceProblem(env)
 	// Consumer NVIDIA drivers cap concurrent encode sessions, some at three;
@@ -257,6 +266,9 @@ func detectEncoders(ctx context.Context, runner execx.Runner, env hostEnv) encod
 				pctx, cancel := context.WithTimeout(ctx, hwProbeTimeout)
 				defer cancel()
 				_, stderr, err := runner.Run(pctx, execx.Cmd{Name: "ffmpeg", Args: args})
+				if err != nil && pctx.Err() != nil {
+					timedOut.Store(true)
+				}
 				return stderr, err
 			}
 			st := encoderStatus{}
@@ -294,7 +306,7 @@ func detectEncoders(ctx context.Context, runner execx.Runner, env hostEnv) encod
 	if env.nvidia {
 		preferNVENCReason(caps)
 	}
-	return caps
+	return caps, !timedOut.Load()
 }
 
 // preferNVENCReason drops the VAAPI and Quick Sync explanations on an NVIDIA
@@ -318,7 +330,8 @@ var (
 	capsCache = map[any]encoderCaps{}
 )
 
-// cachedEncoderCaps detects once per runner for the life of the process.
+// cachedEncoderCaps detects once per runner for the life of the process; an
+// inconclusive detection is tried again next time.
 func cachedEncoderCaps(ctx context.Context, runner execx.Runner) encoderCaps {
 	cacheable := runner != nil && reflect.TypeOf(runner).Comparable()
 	if cacheable {
@@ -329,8 +342,8 @@ func cachedEncoderCaps(ctx context.Context, runner execx.Runner) encoderCaps {
 			return caps
 		}
 	}
-	caps := detectEncoders(ctx, runner, currentHost())
-	if cacheable && ctx.Err() == nil {
+	caps, conclusive := probeEncoders(ctx, runner, currentHost())
+	if cacheable && conclusive && ctx.Err() == nil {
 		capsMu.Lock()
 		capsCache[runner] = caps
 		capsMu.Unlock()
@@ -423,14 +436,15 @@ func engineLabel(e ffx.Engine) string {
 	return "Software"
 }
 
-// WorkingEncoders lists the video encoders that pass detection on this
-// machine, so the integration tier can exercise each of them.
-func WorkingEncoders(ctx context.Context, runner execx.Runner) []string {
-	var out []string
+// WorkingVideoSettings is the default choice for every video encoder that
+// passes detection on this machine, limited to what it can do here, so the
+// integration tier can exercise each of them as the UI would.
+func WorkingVideoSettings(ctx context.Context, runner execx.Runner) []ffx.VideoSettings {
+	var out []ffx.VideoSettings
 	caps := detectEncoders(ctx, runner, currentHost())
 	for _, e := range ffx.VideoEncoders() {
 		if caps[e.Name].available {
-			out = append(out, e.Name)
+			out = append(out, caps.adapt(ffx.DefaultVideoSettings(e.Name)))
 		}
 	}
 	return out

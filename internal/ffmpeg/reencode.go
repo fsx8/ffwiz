@@ -110,7 +110,7 @@ func ResolveAudioCodec(codec, outputPath string) string {
 
 // opusLayouts is appended to audio filter chains feeding libopus, which
 // rejects 5.1(side).
-const opusLayouts = "aformat=channel_layouts=7.1|5.1|stereo|mono"
+const opusLayouts = "aformat=channel_layouts=7.1|6.1|5.1|5.0|quad|3.0|stereo|mono"
 
 // blanketAudioArgs converts every audio output of a command with one choice.
 // sourceChannels is the widest source track, 0 when unknown; with more than one

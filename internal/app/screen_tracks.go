@@ -296,6 +296,9 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.step == "codec" && m.codecBulkType != ffx.TrackSubtitle {
 			m.refreshCodecChooser()
 		}
+		if m.step == "encoder" && !m.panel.isVid {
+			m.panel.limitAudio(m.caps)
+		}
 		return m, nil
 	case spinner.TickMsg:
 		if m.loading || m.probing {
@@ -521,7 +524,9 @@ func (m *tracksWizard) refreshCodecChooser() {
 	for i, item := range m.codecList.Items() {
 		if it, ok := item.(codecItem); ok && it.value == prev.value && it.settings == prev.settings {
 			m.codecList.Select(i)
-			m.lastCodec = last
+			if m.caps.offersAudio(last) {
+				m.lastCodec = last
+			}
 		}
 	}
 }
@@ -841,6 +846,12 @@ func (m *tracksWizard) cancelInitProbe() {
 		m.probeCancel()
 		m.probeCancel = nil
 	}
+}
+
+func (m *tracksWizard) close() {
+	m.cancelInitProbe()
+	m.cancelAddProbe()
+	m.cancelDetect()
 }
 
 // cancelDetect aborts encoder detection, if still in flight.

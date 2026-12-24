@@ -113,6 +113,8 @@ func newBurnSubsWizard(cfg Config, filePath string) *burnSubsWizard {
 	}
 }
 
+func (m *burnSubsWizard) close() { m.enc.cancelDetect() }
+
 func (m *burnSubsWizard) Init() tea.Cmd {
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	m.probeCancel = cancel

@@ -213,13 +213,13 @@ func TestCompressEveryDetectedEncoder(t *testing.T) {
 	requireTools(t)
 	in := fx(t, "noaudio.mp4")
 	layout := streamLayoutFromProbe(probeFile(t, in))
-	encoders := app.WorkingEncoders(context.Background(), execx.New())
+	encoders := app.WorkingVideoSettings(context.Background(), execx.New())
 	if len(encoders) == 0 {
 		t.Fatal("detection found no encoder at all")
 	}
-	for _, name := range encoders {
-		t.Run(name, func(t *testing.T) {
-			v := ffx.DefaultVideoSettings(name)
+	for _, working := range encoders {
+		t.Run(working.Encoder, func(t *testing.T) {
+			v := working
 			info := v.Info()
 			if len(info.Speeds) > 0 {
 				v.Speed = info.Speeds[0] // fastest

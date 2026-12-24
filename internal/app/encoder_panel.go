@@ -122,6 +122,13 @@ func splitArgs(s string) ([]string, error) {
 	if len(out) > 0 && !strings.HasPrefix(out[0], "-") {
 		return nil, fmt.Errorf("extra arguments must start with an option, got %q", out[0])
 	}
+	// An option takes at most one value, so a second bare word is a value
+	// that needed quotes; ffmpeg would write it as another output file.
+	for i := 1; i < len(out); i++ {
+		if !strings.HasPrefix(out[i], "-") && !strings.HasPrefix(out[i-1], "-") {
+			return nil, fmt.Errorf("%q is not an option; quote values that contain spaces", out[i])
+		}
+	}
 	return out, nil
 }
 
@@ -211,11 +218,17 @@ func newAudioPanel(title string, current ffx.AudioSettings, sourceChannels int, 
 	return p
 }
 
-// limitAudio drops the audio encoders this ffmpeg does not have.
+// limitAudio drops the audio encoders this ffmpeg does not have, replacing
+// the selected one if it is among them.
 func (p *encoderPanel) limitAudio(caps encoderCaps) {
 	p.audioCodecs = slices.DeleteFunc(slices.Clone(p.audioCodecs), func(name string) bool {
 		return !caps.offersAudio(name)
 	})
+	if !caps.offersAudio(p.audio.Codec) {
+		if i := slices.IndexFunc(p.audioCodecs, func(n string) bool { return n != audioCopy }); i >= 0 {
+			p.audio.Codec, p.audio.BitrateKbps = p.audioCodecs[i], 0
+		}
+	}
 }
 
 func (p *encoderPanel) initInputs(extra []string) {

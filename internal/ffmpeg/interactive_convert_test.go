@@ -1,6 +1,7 @@
 package ffmpeg
 
 import (
+	"slices"
 	"strconv"
 	"testing"
 )
@@ -860,5 +861,33 @@ func TestInteractiveConvert_ImportedMetadataAndDispositionOutputOrder(t *testing
 	}
 	if !equalStrings(cmd.Args, want) {
 		t.Fatalf("args mismatch\ngot:  %#v\nwant: %#v", cmd.Args, want)
+	}
+}
+
+// A codec the container replaces keeps what the user chose for any codec.
+func TestInteractiveConvert_ContainerSwapKeepsCommonSettings(t *testing.T) {
+	tracks := []Track{{Index: 0, Type: TrackVideo, Codec: "h264"}, {Index: 1, Type: TrackAudio, Codec: "ac3", Channels: 6}}
+	video := VideoSettings{Encoder: "libx264", Level: LevelHigh, BitDepth: 8}
+	audio := AudioSettings{Codec: "aac", BitrateKbps: 96, Channels: 2}
+	cmd := BuildInteractiveConvertCmd("in.mkv", "out.webm", tracks, map[int]TrackActionInfo{
+		0: {Action: ActionConvert, Codec: video.Encoder, Video: &video},
+		1: {Action: ActionConvert, Codec: audio.Codec, Audio: &audio},
+	})
+	vp9 := DefaultVideoSettings("libvpx-vp9")
+	vp9.Level = LevelHigh
+	for _, want := range [][]string{
+		{"-crf:v:0", strconv.Itoa(vp9.QualityValue())},
+		{"-c:a:0", "libopus"}, {"-b:a:0", "96k"}, {"-ac:a:0", "2"},
+	} {
+		i := slices.Index(cmd.Args, want[0])
+		if i < 0 || cmd.Args[i+1] != want[1] {
+			t.Fatalf("missing %v in %v", want, cmd.Args)
+		}
+	}
+}
+
+func TestPCMHasNoChannelCap(t *testing.T) {
+	if got := (AudioSettings{Codec: "pcm_s24le"}).OutputChannels(16); got != 16 {
+		t.Fatalf("channels = %d, want 16", got)
 	}
 }

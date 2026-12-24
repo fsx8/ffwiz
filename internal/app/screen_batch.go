@@ -477,6 +477,8 @@ func removePartialBatchOutput(path string, existed bool, modTime time.Time) {
 	_ = os.Remove(path)
 }
 
+func (m *batchRunModel) close() { m.enc.cancelDetect() }
+
 func (m *batchRunModel) Init() tea.Cmd {
 	// The run only starts after the user confirms the pre-flight summary
 	// with Enter (it may overwrite existing outputs).

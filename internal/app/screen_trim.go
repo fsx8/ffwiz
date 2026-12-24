@@ -99,6 +99,8 @@ func (m *trimWizard) quit() {
 	m.enc.cancelDetect()
 }
 
+func (m *trimWizard) close() { m.quit() }
+
 // outputPath is where the trim would write right now.
 func (m *trimWizard) outputPath() string {
 	return resolveOutputPath(filepath.Dir(m.filePath), strings.TrimSpace(m.out.Value()))

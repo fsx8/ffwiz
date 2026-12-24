@@ -62,8 +62,8 @@ func TestEveryDetectedEncoderHandlesHDRSource(t *testing.T) {
 	layout := streamLayoutFromProbe(res)
 	color := ffx.ColorProps{Primaries: video.ColorPrimaries, Transfer: video.ColorTransfer, Space: video.ColorSpace, PixFmt: video.PixFmt}
 
-	for _, name := range app.WorkingEncoders(context.Background(), execx.New()) {
-		info := ffx.DefaultVideoSettings(name).Info()
+	for _, working := range app.WorkingVideoSettings(context.Background(), execx.New()) {
+		name, info := working.Encoder, working.Info()
 		if info.Codec != ffx.CodecH264 && info.Codec != ffx.CodecHEVC {
 			continue
 		}
@@ -77,7 +77,7 @@ func TestEveryDetectedEncoderHandlesHDRSource(t *testing.T) {
 				label += "_cpudecode"
 			}
 			t.Run(label, func(t *testing.T) {
-				v := ffx.DefaultVideoSettings(name)
+				v := working
 				v.SoftwareDecode = swDecode
 				out := filepath.Join(t.TempDir(), "out.mkv")
 				runFFmpeg(t, 3*time.Minute, ffx.BuildEncodeCmd(in, out, v, nil, layout, color).Args)
@@ -86,10 +86,11 @@ func TestEveryDetectedEncoderHandlesHDRSource(t *testing.T) {
 				if got.CodecName != string(info.Codec) {
 					t.Fatalf("codec = %s, want %s", got.CodecName, info.Codec)
 				}
-				if ten := ffx.PixDepth(got.PixFmt) > 8; ten != (info.Codec == ffx.CodecHEVC) {
+				keeps := info.Codec == ffx.CodecHEVC && v.BitDepth != 8
+				if ten := ffx.PixDepth(got.PixFmt) > 8; ten != keeps {
 					t.Fatalf("pix_fmt = %s for %s", got.PixFmt, name)
 				}
-				if info.Codec == ffx.CodecHEVC && got.ColorTransfer != video.ColorTransfer {
+				if keeps && got.ColorTransfer != video.ColorTransfer {
 					t.Fatalf("transfer = %q, want %q", got.ColorTransfer, video.ColorTransfer)
 				}
 			})
@@ -106,14 +107,14 @@ func TestEveryDetectedEncoderTakesUndecodableSource(t *testing.T) {
 		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv444p", "-y", in})
 	layout := streamLayoutFromProbe(probeFile(t, in))
 
-	for _, name := range app.WorkingEncoders(context.Background(), execx.New()) {
-		info := ffx.DefaultVideoSettings(name).Info()
+	for _, working := range app.WorkingVideoSettings(context.Background(), execx.New()) {
+		name, info := working.Encoder, working.Info()
 		if info.Engine == ffx.EngineSoftware {
 			continue
 		}
 		t.Run(name, func(t *testing.T) {
 			out := filepath.Join(t.TempDir(), "out.mkv")
-			runFFmpeg(t, time.Minute, ffx.BuildEncodeCmd(in, out, ffx.DefaultVideoSettings(name), nil, layout).Args)
+			runFFmpeg(t, time.Minute, ffx.BuildEncodeCmd(in, out, working, nil, layout).Args)
 			if got := firstStream(t, probeFile(t, out), "video").CodecName; got != string(info.Codec) {
 				t.Fatalf("codec = %s, want %s", got, info.Codec)
 			}
@@ -128,8 +129,8 @@ func TestEveryDetectedEncoderRunsEveryEdit(t *testing.T) {
 	requireTools(t)
 	sdr, hdr := fx(t, "subs.mkv"), fx(t, "hdr_small.mkv")
 
-	for _, name := range app.WorkingEncoders(context.Background(), execx.New()) {
-		info := ffx.DefaultVideoSettings(name).Info()
+	for _, working := range app.WorkingVideoSettings(context.Background(), execx.New()) {
+		name, info := working.Encoder, working.Info()
 		if info.Codec != ffx.CodecH264 && info.Codec != ffx.CodecHEVC {
 			continue
 		}
@@ -140,7 +141,7 @@ func TestEveryDetectedEncoderRunsEveryEdit(t *testing.T) {
 			dur := durationOf(t, res)
 			source := firstStream(t, res, "video")
 
-			v := ffx.DefaultVideoSettings(name)
+			v := working
 			if len(info.Speeds) > 0 && info.Engine == ffx.EngineSoftware {
 				v.Speed = info.Speeds[0] // fastest
 			}
@@ -181,10 +182,11 @@ func TestEveryDetectedEncoderRunsEveryEdit(t *testing.T) {
 					if in != hdr || edit == "join" {
 						return // join normalizes to 8-bit SDR
 					}
-					if ten := ffx.PixDepth(got.PixFmt) > 8; ten != (info.Codec == ffx.CodecHEVC) {
+					keeps := info.Codec == ffx.CodecHEVC && v.BitDepth != 8
+					if ten := ffx.PixDepth(got.PixFmt) > 8; ten != keeps {
 						t.Fatalf("pix_fmt = %s for %s", got.PixFmt, name)
 					}
-					if info.Codec == ffx.CodecHEVC && got.ColorTransfer != source.ColorTransfer {
+					if keeps && got.ColorTransfer != source.ColorTransfer {
 						t.Fatalf("transfer = %q, want %q", got.ColorTransfer, source.ColorTransfer)
 					}
 				})

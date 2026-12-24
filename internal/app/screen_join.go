@@ -144,6 +144,8 @@ func (m *joinWizard) refreshFiles() {
 	m.list = l
 }
 
+func (m *joinWizard) close() { m.enc.cancelDetect() }
+
 func (m *joinWizard) Init() tea.Cmd { return m.enc.detect(m) }
 
 func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {

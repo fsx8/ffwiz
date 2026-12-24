@@ -100,13 +100,17 @@ func BuildInteractiveConvertCmd(inputPath, outputPath string, tracks []Track, ac
 			kept[i].dropped = true
 		} else if kept[i].final != "copy" {
 			kept[i].convert = true
-			// The container may have replaced the chosen codec; settings
-			// only carry over to the codec they were made for.
-			if kept[i].track.Type == TrackVideo && kept[i].video.Encoder != kept[i].final {
-				kept[i].video = DefaultVideoSettings(kept[i].final)
+			// The container may have replaced the chosen codec; what
+			// means the same for every codec carries over.
+			if v := kept[i].video; kept[i].track.Type == TrackVideo && v.Encoder != kept[i].final {
+				if v.Encoder == "" {
+					kept[i].video = DefaultVideoSettings(kept[i].final)
+				} else {
+					kept[i].video = VideoSettings{Encoder: kept[i].final, Level: v.Level, BitDepth: v.BitDepth, ExtraArgs: v.ExtraArgs}
+				}
 			}
-			if kept[i].track.Type == TrackAudio && kept[i].audio.Codec != kept[i].final {
-				kept[i].audio = AudioSettings{Codec: kept[i].final, ExtraArgs: kept[i].audio.ExtraArgs}
+			if kept[i].track.Type == TrackAudio {
+				kept[i].audio.Codec = kept[i].final
 			}
 		}
 	}

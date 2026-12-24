@@ -155,6 +155,8 @@ func newEffectsWizard(cfg Config, filePath string) *effectsWizard {
 	}
 }
 
+func (m *effectsWizard) close() { m.enc.cancelDetect() }
+
 func (m *effectsWizard) Init() tea.Cmd { return m.enc.detect(m) }
 
 func (m *effectsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {

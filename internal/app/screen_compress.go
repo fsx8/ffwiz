@@ -110,6 +110,8 @@ func newCompressWizard(cfg Config, filePath string) *compressWizard {
 	}
 }
 
+func (m *compressWizard) close() { m.enc.cancelDetect() }
+
 func (m *compressWizard) Init() tea.Cmd { return m.enc.detect(m) }
 
 func (m *compressWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {

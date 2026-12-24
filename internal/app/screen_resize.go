@@ -82,6 +82,8 @@ func newResizeWizard(cfg Config, filePath string) *resizeWizard {
 	}
 }
 
+func (m *resizeWizard) close() { m.enc.cancelDetect() }
+
 func (m *resizeWizard) Init() tea.Cmd { return m.enc.detect(m) }
 
 func (m *resizeWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {

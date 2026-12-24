@@ -13,8 +13,7 @@ RUN apt-get update \
     && mkdir -p /media
 
 # "video" is what mounts libnvidia-encode; the toolkit's default leaves it out.
-ENV NVIDIA_VISIBLE_DEVICES=all \
-    NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 
 ARG TARGETPLATFORM
 COPY $TARGETPLATFORM/ffwiz /usr/local/bin/ffwiz

@@ -113,6 +113,8 @@ func newTransformWizard(cfg Config, filePath string) *transformWizard {
 	}
 }
 
+func (m *transformWizard) close() { m.enc.cancelDetect() }
+
 func (m *transformWizard) Init() tea.Cmd { return m.enc.detect(m) }
 
 func (m *transformWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {

@@ -21,6 +21,9 @@ func AudioCodecLossless(codec string) bool {
 
 // MaxChannels is the most channels an audio encoder accepts.
 func MaxChannels(codec string) int {
+	if strings.HasPrefix(codec, "pcm_") {
+		return 64 // no codec limit; ffmpeg's own ceiling
+	}
 	switch codec {
 	case "libmp3lame":
 		return 2
