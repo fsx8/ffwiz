@@ -14,6 +14,7 @@ type StreamLayout struct {
 	VideoIndex     int      // first playable video stream index; <0 = unknown
 	AudioCodecs    []string // audio codec names in stream order
 	AudioLayouts   []string // channel layouts parallel to AudioCodecs ("" = unknown)
+	AudioChannels  []int    // channel counts parallel to AudioCodecs (0 = unknown)
 	SubtitleCodecs []string // subtitle codec names in stream order
 	// Known marks a layout that came from an actual probe — including
 	// a video-only file ({0, nil, nil}), which the zero value would
@@ -40,6 +41,12 @@ func (l StreamLayout) empty() bool {
 // not add its historical blanket "-c:a copy" on top (the no-codec-info
 // fallback below already carries the equivalent policy).
 func appendPreservedStreams(args []string, outputPath string, l StreamLayout) []string {
+	return appendStreams(args, outputPath, l, nil)
+}
+
+// appendStreams is appendPreservedStreams with an optional audio conversion
+// applied to every audio stream; nil keeps the preserving policy.
+func appendStreams(args []string, outputPath string, l StreamLayout, audio *AudioSettings) []string {
 	if l.empty() {
 		return args
 	}
@@ -54,6 +61,18 @@ func appendPreservedStreams(args []string, outputPath string, l StreamLayout) []
 	args = append(args, "-map", "0:a?")
 	if len(l.AudioCodecs) > 0 {
 		for i, codec := range l.AudioCodecs {
+			if audio != nil {
+				c := NormalizeCodecForContainer(TrackAudio, audio.Codec, codec, outputPath)
+				channels, layout := 0, ""
+				if i < len(l.AudioChannels) {
+					channels = l.AudioChannels[i]
+				}
+				if i < len(l.AudioLayouts) {
+					layout = l.AudioLayouts[i]
+				}
+				args = append(args, audioArgs(*audio, c, i, channels, layout)...)
+				continue
+			}
 			c := NormalizeCodecForContainer(TrackAudio, "copy", codec, outputPath)
 			if c == "" {
 				c = "copy"
@@ -67,6 +86,10 @@ func appendPreservedStreams(args []string, outputPath string, l StreamLayout) []
 				args = append(args, fmt.Sprintf("-filter:a:%d", i), "aformat=channel_layouts=5.1")
 			}
 		}
+	} else if audio != nil {
+		a := *audio
+		a.ExtraArgs = nil // the caller appends them
+		args = append(args, blanketAudioArgs(a, outputPath, 0)...)
 	} else if isMP4VideoExt(strings.ToLower(filepath.Ext(outputPath))) {
 		args = append(args, "-c:a", "aac", "-b:a", "192k")
 	} else {

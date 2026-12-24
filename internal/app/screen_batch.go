@@ -183,11 +183,11 @@ func (m *batchWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				switch fi.value {
 				case "Same as source":
 					m.quality = ffx.QualitySame
-				case "High (CRF 18)":
+				case "High":
 					m.quality = ffx.QualityHigh
-				case "Medium (CRF 23)":
+				case "Medium":
 					m.quality = ffx.QualityMedium
-				case "Low (CRF 28)":
+				case "Low":
 					m.quality = ffx.QualityLow
 				}
 				// Returning from the run screen lands on format selection.
@@ -220,9 +220,9 @@ func (m *batchWizard) setFormatList() {
 
 func (m *batchWizard) setQualityList() {
 	items := []list.Item{
-		simpleItem{value: "High (CRF 18)"},
-		simpleItem{value: "Medium (CRF 23)"},
-		simpleItem{value: "Low (CRF 28)"},
+		simpleItem{value: "High"},
+		simpleItem{value: "Medium"},
+		simpleItem{value: "Low"},
 	}
 	if m.format != "webm" {
 		// webm cannot hold typical H.264/AAC sources, so a stream copy
@@ -287,6 +287,9 @@ func insideStartDir(dir, start string) bool {
 }
 
 type batchRunModel struct {
+	// enc holds the encoder choice of a re-encoding preset.
+	enc     encodeRows
+	editing bool // the settings panel is open on the pre-flight screen
 	cfg     Config
 	dir     string
 	format  string
@@ -333,7 +336,7 @@ func newBatchRun(cfg Config, dir, format string, quality ffx.BatchVideoQuality) 
 	sp.Spinner = spinner.Dot
 	ctx, cancel := context.WithCancel(context.Background())
 	files, existingNames, _ := media.ListMediaFilesAndNames(dir)
-	return &batchRunModel{
+	m := &batchRunModel{
 		cfg:        cfg,
 		dir:        dir,
 		format:     format,
@@ -348,8 +351,43 @@ func newBatchRun(cfg Config, dir, format string, quality ffx.BatchVideoQuality) 
 		probeT:     probeTimeout,
 		overwrites: countExistingOutputsFrom(dir, files, existingNames, format, quality),
 		style:      lipgloss.NewStyle().Padding(1, 2),
+		enc:        newEncodeRows(cfg),
 	}
+	m.enc.reset(batchEncodeSpec(format, quality))
+	return m
 }
+
+// batchEncodeSpec is what a batch run re-encodes; a stream copy, audio and
+// GIF targets have no encoder to choose.
+func batchEncodeSpec(format string, quality ffx.BatchVideoQuality) encodeSpec {
+	if !isVideoFormat(format) || quality == ffx.QualitySame {
+		return encodeSpec{}
+	}
+	spec := encodeSpec{
+		level:        ffx.LevelMedium,
+		shrink:       true,
+		video:        true,
+		audio:        true,
+		audioDefault: ffx.AudioSettings{Codec: "aac"},
+		copyAudio:    true,
+	}
+	switch quality {
+	case ffx.QualityHigh:
+		spec.level = ffx.LevelHigh
+	case ffx.QualityLow:
+		spec.level = ffx.LevelLow
+	}
+	switch format {
+	case "webm":
+		spec.audioDefault.Codec = "libopus"
+	case "avi":
+		spec.audioDefault.Codec = "libmp3lame"
+	}
+	return spec
+}
+
+// sampleOutput stands for the run's outputs where only the container matters.
+func (m *batchRunModel) sampleOutput() string { return filepath.Join(m.dir, "batch."+m.format) }
 
 // countExistingOutputs reports how many of the batch outputs the run is
 // about to create already exist (they will be overwritten with -y).
@@ -442,6 +480,9 @@ func removePartialBatchOutput(path string, existed bool, modTime time.Time) {
 func (m *batchRunModel) Init() tea.Cmd {
 	// The run only starts after the user confirms the pre-flight summary
 	// with Enter (it may overwrite existing outputs).
+	if m.enc.spec.video {
+		return m.enc.detect(m)
+	}
 	return nil
 }
 
@@ -485,14 +526,36 @@ func (m *batchRunModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
+	case capsMsg:
+		m.enc.gotCaps(msg, m)
+		return m, nil
 	case tea.KeyMsg:
+		if !m.started && m.editing {
+			if msg.String() == "ctrl+c" || (msg.String() == "q" && !m.enc.typing()) {
+				m.enc.cancelDetect()
+				return m, tea.Quit
+			}
+			result, cmd := m.enc.update(msg)
+			m.editing = result == panelOpen
+			return m, cmd
+		}
 		if !m.started {
+			if m.enc.key(msg, m.sampleOutput()) {
+				m.editing = m.enc.editing
+				return m, nil
+			}
 			switch msg.String() {
-			case "q":
+			case "q", "ctrl+c":
+				m.enc.cancelDetect()
 				return m, tea.Quit
 			case "esc":
 				return m, pop()
 			case "enter":
+				if m.enc.spec.video && !m.enc.capsReady {
+					m.err = capsPendingMsg
+					return m, nil
+				}
+				m.err = ""
 				return m, m.start()
 			}
 			return m, nil
@@ -568,6 +631,9 @@ func (m *batchRunModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *batchRunModel) View() string {
 	if !m.started {
+		if m.editing {
+			return m.style.Render(m.enc.panel.view())
+		}
 		return m.style.Render(m.preflightView())
 	}
 
@@ -643,11 +709,11 @@ func (m *batchRunModel) preflightView() string {
 	case ffx.QualitySame:
 		quality = "Same as source (stream copy)"
 	case ffx.QualityHigh:
-		quality = "High (CRF 18)"
+		quality = "High"
 	case ffx.QualityMedium:
-		quality = "Medium (CRF 23)"
+		quality = "Medium"
 	case ffx.QualityLow:
-		quality = "Low (CRF 28)"
+		quality = "Low"
 	}
 	var sb strings.Builder
 	sb.WriteString(lipgloss.NewStyle().Bold(true).Render("Batch conversion") + "\n\n")
@@ -663,8 +729,18 @@ func (m *batchRunModel) preflightView() string {
 		sb.WriteString("\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(
 			fmt.Sprintf("%d output file(s) already exist and will be overwritten.", m.overwrites)) + "\n")
 	}
+	if rows := m.enc.view(m.sampleOutput()); rows != "" {
+		sb.WriteString("\n" + rows)
+		if notes := m.enc.notes(m.sampleOutput()); notes != "" {
+			sb.WriteString(strings.TrimPrefix(notes, "\n") + "\n")
+		}
+		sb.WriteString(styleMuted.Render("HDR and 10-bit files stay 10-bit where the chosen codec allows it.") + "\n")
+	}
+	if m.err != "" {
+		sb.WriteString(renderErrLine(m.err))
+	}
 	sb.WriteString("\n\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
-		"Enter to start • Esc to go back • q to quit"))
+		"Enter to start • "+m.enc.hint()+"Esc to go back • q to quit"))
 	return sb.String()
 }
 
@@ -741,6 +817,8 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 	}
 	prefetched := m.files
 	workerOverride := m.workers
+	// A snapshot: each file gets the choice resolved for its own color format.
+	choice := m.enc
 	return func() tea.Msg {
 		defer close(m.exitCh) // quitters wait on this before the process exits
 		files := prefetched
@@ -891,8 +969,17 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 			// loss and it cannot be mistaken for a failure. Stream copies
 			// (QualitySame) keep the source untouched, and audio/gif
 			// targets never carry the video into the output.
+			var encode ffx.Reencode
+			if choice.spec.video {
+				fileChoice := choice
+				if s := res.FirstVideo(); s != nil {
+					fileChoice.spec.color = colorProps(*s)
+				}
+				encode = fileChoice.option(outPath)
+			}
 			if isVideoFormat(format) && quality != ffx.QualitySame {
-				if s := res.FirstVideo(); s != nil && ffx.IsHDRVideo(s.PixFmt, s.ColorTransfer) {
+				if s := res.FirstVideo(); s != nil && ffx.IsHDRVideo(s.PixFmt, s.ColorTransfer) &&
+					(encode.Video == nil || !ffx.ResolveVideoForContainer(*encode.Video, outPath).TenBit(encode.Color)) {
 					mu.Lock()
 					warnedCount++
 					mu.Unlock()
@@ -1010,7 +1097,7 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 			// The copy preset adapts per target container, which needs the
 			// source stream layout the probe just delivered.
 			info := batchStreamInfo(res)
-			cmd := ffx.BuildBatchConvertCmd(inPath, outPath, format, quality, hasAudio, info)
+			cmd := ffx.BuildBatchConvertCmd(inPath, outPath, format, quality, hasAudio, info, encode)
 			_, onProg := newTracker()
 			args := ffx.AddProgressArgs(cmd.Args)
 			if exitCode, err := cfg.Runner.RunStreaming(m.ctx, execx.Cmd{Name: "ffmpeg", Args: args}, onProg, stderrLog); err != nil {
@@ -1102,6 +1189,7 @@ func batchStreamInfo(res *ffprobe.ProbeResult) ffx.BatchStreamInfo {
 	for _, s := range res.StreamsOfType("audio") {
 		info.AudioCodecs = append(info.AudioCodecs, s.CodecName)
 		info.AudioLayouts = append(info.AudioLayouts, s.ChannelLayout)
+		info.AudioChannels = append(info.AudioChannels, s.Channels)
 	}
 	for _, s := range res.StreamsOfType("subtitle") {
 		info.SubtitleCodecs = append(info.SubtitleCodecs, s.CodecName)

@@ -1,6 +1,7 @@
 package ffmpeg
 
 import (
+	"strconv"
 	"testing"
 )
 
@@ -394,8 +395,8 @@ func TestInteractiveConvert_ConvertVideoSetsExpectedArgs(t *testing.T) {
 	if got := flagValue(cmd.Args, "-c:v:0"); got != "libx265" {
 		t.Fatalf("expected libx265, got %q", got)
 	}
-	if got := flagValue(cmd.Args, "-crf:v:0"); got != "28" {
-		t.Fatalf("expected crf 28, got %q", got)
+	if got := flagValue(cmd.Args, "-crf:v:0"); got != strconv.Itoa(DefaultVideoSettings("libx265").QualityValue()) {
+		t.Fatalf("expected the Medium crf, got %q", got)
 	}
 	if got := flagValue(cmd.Args, "-preset:v:0"); got != "medium" {
 		t.Fatalf("expected preset medium, got %q", got)
@@ -584,8 +585,8 @@ func TestInteractiveConvert_X265OnHDRGetsTenBitBranch(t *testing.T) {
 	if got, want := flagValue(cmd.Args, "-x265-params:v:0"), testHDRParams; got != want {
 		t.Fatalf("-x265-params:v:0 = %q, want %q", got, want)
 	}
-	if got := flagValue(cmd.Args, "-crf:v:0"); got != "28" {
-		t.Fatalf("-crf:v:0 = %q, want 28 (unchanged quality choice)", got)
+	if got := flagValue(cmd.Args, "-crf:v:0"); got != strconv.Itoa(DefaultVideoSettings("libx265").QualityValue()) {
+		t.Fatalf("-crf:v:0 = %q, want the Medium default", got)
 	}
 	if got := flagValue(cmd.Args, "-pix_fmt:v:0"); got != "" {
 		t.Fatalf("the HDR branch must not force -pix_fmt, got %q", got)

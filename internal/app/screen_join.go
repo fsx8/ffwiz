@@ -68,7 +68,8 @@ type joinWizard struct {
 	guard       overwriteGuard
 	probeCancel context.CancelFunc // cancels an in-flight join probe on Esc
 
-	step       string // "select" | "output" | "probing" | "confirm"
+	step       string // "select" | "output" | "probing" | "confirm" | "encoder"
+	enc        encodeRows
 	err        string
 	copyStatus string
 
@@ -89,6 +90,7 @@ func newJoinWizard(cfg Config, dir string) *joinWizard {
 		dir:      dir,
 		startDir: dir,
 		step:     "select",
+		enc:      newEncodeRows(cfg),
 		style:    lipgloss.NewStyle().Padding(1, 2),
 	}
 
@@ -142,7 +144,7 @@ func (m *joinWizard) refreshFiles() {
 	m.list = l
 }
 
-func (m *joinWizard) Init() tea.Cmd { return nil }
+func (m *joinWizard) Init() tea.Cmd { return m.enc.detect(m) }
 
 func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -155,6 +157,9 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.spin, cmd = m.spin.Update(msg)
 			return m, cmd
 		}
+	case capsMsg:
+		m.enc.gotCaps(msg, m)
+		return m, nil
 	case joinProbeMsg:
 		if m.step != "probing" {
 			return m, nil
@@ -170,12 +175,34 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.fps = msg.fps
 		m.transfer = msg.transfer
 		m.pixFmt = msg.pixFmt
+		m.enc.reset(m.encodeSpec())
 		m.step = "confirm"
 		return m, nil
 	case copyResultMsg:
 		m.copyStatus = msg.text
 		return m, nil
 	case tea.KeyMsg:
+		if m.step == "encoder" {
+			if msg.String() == "ctrl+c" || (msg.String() == "q" && !m.enc.typing()) {
+				m.enc.cancelDetect()
+				return m, tea.Quit
+			}
+			result, cmd := m.enc.update(msg)
+			if result != panelOpen {
+				m.step = "confirm"
+				if result == panelApplied {
+					m.guard.armedFor = ""
+					m.copyStatus = ""
+				}
+			}
+			return m, cmd
+		}
+		if m.step == "confirm" && m.enc.key(msg, m.outputPath()) {
+			if m.enc.editing {
+				m.step = "encoder"
+			}
+			return m, nil
+		}
 		if m.step == "confirm" && msg.String() == "c" {
 			return m, copyCommandCmd(m.cfg, m.previewCommand(m.outputPath()))
 		}
@@ -191,12 +218,14 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.probeCancel()
 				m.probeCancel = nil
 			}
+			m.enc.cancelDetect()
 			return m, tea.Quit
 		case "ctrl+c":
 			if m.probeCancel != nil {
 				m.probeCancel()
 				m.probeCancel = nil
 			}
+			m.enc.cancelDetect()
 			return m, tea.Quit
 		case "esc":
 			if filtering {
@@ -206,6 +235,7 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "confirm":
 				m.guard.armedFor = ""
 				m.copyStatus = ""
+				m.err = ""
 				m.step = "output"
 				m.out.Focus()
 				return m, textinput.Blink
@@ -280,6 +310,10 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.step = "probing"
 				return m, tea.Batch(m.spin.Tick, m.probeCmd(m.selectedPaths()))
 			case "confirm":
+				if m.enc.spec.video && !m.enc.capsReady {
+					m.err = capsPendingMsg
+					return m, nil
+				}
 				outPath := m.outputPath()
 				// -y is passed to ffmpeg; make overwriting explicit.
 				if m.guard.shouldWarn(outPath) {
@@ -315,7 +349,7 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						_ = os.Remove(listFile.Name())
 					}
 				}
-				cmd := ffx.BuildJoinCmd(m.inputs, outPath, m.target)
+				cmd := ffx.BuildJoinCmd(m.inputs, outPath, m.encodeTarget(outPath))
 				return m, push(newExecScreen(m.cfg, "Joining videos…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
 			}
 		}
@@ -326,7 +360,7 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.out, cmd = m.out.Update(msg)
 		return m, cmd
 	}
-	if m.step == "probing" || m.step == "confirm" {
+	if m.step == "probing" || m.step == "confirm" || m.step == "encoder" {
 		return m, nil
 	}
 
@@ -342,6 +376,8 @@ func (m *joinWizard) View() string {
 			lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("Esc to go back • q to quit"))
 	case "confirm":
 		return m.style.Render(m.confirmView())
+	case "encoder":
+		return m.style.Render(m.enc.panel.view())
 	case "output":
 		errLine := renderErrLine(m.err)
 		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + "\n\nEnter to continue • Esc to go back • q to quit")
@@ -377,6 +413,16 @@ func (m *joinWizard) confirmView() string {
 		}
 	}
 
+	if rows := m.enc.view(outPath); !lossless && rows != "" {
+		sb.WriteString("\n" + rows)
+		if notes := m.enc.notes(outPath); notes != "" {
+			sb.WriteString(strings.TrimPrefix(notes, "\n") + "\n")
+		}
+	}
+	if m.err != "" {
+		sb.WriteString(renderErrLine(m.err) + "\n")
+	}
+
 	sb.WriteString("\n" + lipgloss.NewStyle().Bold(true).Render("Command:") + "\n")
 	sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(sanitizeDisplay(m.previewCommand(outPath))) + "\n")
 
@@ -386,8 +432,40 @@ func (m *joinWizard) confirmView() string {
 	if m.copyStatus != "" {
 		sb.WriteString("\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Render(sanitizeDisplay(m.copyStatus)))
 	}
-	sb.WriteString("\n\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("Enter to run • c copy cmd • Esc to go back • q to quit"))
+	sb.WriteString("\n\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
+		"Enter to run • c copy cmd • "+m.confirmHint(lossless)+"Esc to go back • q to quit"))
 	return sb.String()
+}
+
+// encodeSpec is what a join that cannot be copied re-encodes.
+func (m *joinWizard) encodeSpec() encodeSpec {
+	if ffx.CanLosslessJoin(m.inputs, m.outputPath()) {
+		return encodeSpec{}
+	}
+	return encodeSpec{
+		level:        ffx.LevelMedium,
+		video:        true,
+		audio:        anyHasAudio(m.inputs),
+		audioDefault: ffx.AudioSettings{Codec: "aac"},
+		// Every segment is normalized to stereo.
+		sourceChannels: 2,
+		noDecode:       true,
+	}
+}
+
+// encodeTarget is the join target with the chosen encoders.
+func (m *joinWizard) encodeTarget(outPath string) ffx.JoinTargets {
+	target := m.target
+	choice := m.enc.option(outPath)
+	target.Video, target.Audio = choice.Video, choice.Audio
+	return target
+}
+
+func (m *joinWizard) confirmHint(lossless bool) string {
+	if lossless {
+		return ""
+	}
+	return m.enc.hint()
 }
 
 // fpsNote warns about differing frame rates; the concat filter emits a
@@ -441,7 +519,7 @@ func (m *joinWizard) previewCommand(outPath string) string {
 			placeholder,
 		)
 	}
-	cmd := ffx.BuildJoinCmd(m.inputs, outPath, m.target)
+	cmd := ffx.BuildJoinCmd(m.inputs, outPath, m.encodeTarget(outPath))
 	return execx.Cmd{Name: "ffmpeg", Args: cmd.Args}.String()
 }
 

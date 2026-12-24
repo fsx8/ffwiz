@@ -115,43 +115,59 @@ func noStaleChapterArgs(factor float64) []string {
 // (the probed color format) switches the video branch to 10-bit HEVC with
 // the source's HDR signaling laid in via setparams and the MP4-family
 // hvc1 tag appended; omitting it keeps the historical 8-bit x264 command.
-func BuildSpeedCmd(inputPath string, factor float64, hasAudio bool, audioStreams int, outputPath string, color ...ColorProps) Cmd {
+func BuildSpeedCmd(inputPath string, factor float64, hasAudio bool, audioStreams int, outputPath string, color ...EncodeOption) Cmd {
 	if factor < 0.25 || factor > 4.0 || math.IsNaN(factor) || math.IsInf(factor, 0) {
 		return Cmd{}
 	}
+	opt := encodeOption(color)
+	enc := timingEncode(opt, outputPath)
 	n := audioStreamCount(hasAudio, audioStreams)
 	factorStr := strconv.FormatFloat(factor, 'f', -1, 64)
-	chapters := noStaleChapterArgs(factor)
-	if c := hdrProps(color); c.HDR() {
-		graph := fmt.Sprintf("[0:v]setpts=PTS/%s,%s[v]", factorStr, c.FilterSuffix())
-		if hasAudio {
-			graph += ";" + audioFilterChains(atempoFilter(factor), n)
-		}
-		args := []string{"-i", inputPath, "-filter_complex", graph, "-map", "[v]"}
-		if hasAudio {
-			args = appendAudioMaps(args, n)
-		}
-		args = append(args, chapters...)
-		args = append(args, videoEncodeArgs(c, "22", "medium", outputPath)...)
-		if hasAudio {
-			args = append(args, "-c:a", reencodeAudioCodecFor(outputPath, "aac"), "-b:a", "192k")
-		}
-		return Cmd{Args: append(args, "-y", outputPath)}
-	}
-	graph := fmt.Sprintf("[0:v]setpts=PTS/%s[v]", factorStr)
+	graph := fmt.Sprintf("[0:v]%s[v]", joinFilters("setpts=PTS/"+factorStr, enc.filter))
 	if hasAudio {
-		graph += ";" + audioFilterChains(atempoFilter(factor), n)
+		graph += ";" + audioFilterChains(chosenAudioFilter(atempoFilter(factor), opt, outputPath), n)
 	}
-	args := []string{"-i", inputPath, "-filter_complex", graph, "-map", "[v]"}
+	args := append(append([]string(nil), enc.input...), "-i", inputPath, "-filter_complex", graph, "-map", "[v]")
 	if hasAudio {
 		args = appendAudioMaps(args, n)
 	}
-	args = append(args, chapters...)
-	args = append(args, videoEncodeArgs(ColorProps{}, "23", "medium", outputPath)...)
+	args = append(args, noStaleChapterArgs(factor)...)
+	args = append(args, enc.output...)
 	if hasAudio {
-		args = append(args, "-c:a", reencodeAudioCodecFor(outputPath, "aac"), "-b:a", "192k")
+		args = append(args, effectAudioArgs(opt, outputPath)...)
 	}
+	args = append(args, enc.extra...)
 	return Cmd{Args: append(args, "-y", outputPath)}
+}
+
+// timingEncode is the video side of speed and reverse: the chosen settings,
+// or the historical software tail.
+func timingEncode(opt Reencode, outputPath string) pictureEncode {
+	if opt.Video != nil {
+		return planPictureEncode(*opt.Video, opt.Color, outputPath)
+	}
+	if c := opt.Color; c.HDR() {
+		return pictureEncode{filter: c.FilterSuffix(), output: videoEncodeArgs(c, "22", "medium", outputPath)}
+	}
+	return pictureEncode{output: videoEncodeArgs(ColorProps{}, "23", "medium", outputPath)}
+}
+
+// chosenAudioFilter adds what the chosen audio encoder needs to a track's
+// filter chain.
+func chosenAudioFilter(filter string, opt Reencode, outputPath string) string {
+	if opt.Audio != nil && ResolveAudioCodec(opt.Audio.Codec, outputPath) == "libopus" {
+		return joinFilters(filter, opusLayouts)
+	}
+	return filter
+}
+
+// effectAudioArgs is the audio tail of the effects that re-encode audio:
+// the chosen settings, or AAC at 192k.
+func effectAudioArgs(opt Reencode, outputPath string) []string {
+	if opt.Audio != nil {
+		return blanketAudioArgs(*opt.Audio, outputPath, opt.SourceChannels, opt.TrackChannels...)
+	}
+	return []string{"-c:a", reencodeAudioCodecFor(outputPath, "aac"), "-b:a", "192k"}
 }
 
 // reverseAudioChains renders one reverse chain per audio stream, labelled
@@ -198,46 +214,33 @@ func reverseAudioChains(n int, videoDurSec float64) string {
 // video branch to 10-bit HEVC with the source's HDR signaling laid in via
 // setparams and the MP4-family hvc1 tag appended; omitting it keeps the
 // historical 8-bit x264 command.
-func BuildReverseCmd(inputPath string, hasAudio bool, audioStreams int, videoDurSec, audioDurSec float64, outputPath string, color ...ColorProps) Cmd {
-	c := hdrProps(color)
-	vf := "reverse"
-	if c.HDR() {
-		vf += "," + c.FilterSuffix()
-	}
+func BuildReverseCmd(inputPath string, hasAudio bool, audioStreams int, videoDurSec, audioDurSec float64, outputPath string, color ...EncodeOption) Cmd {
+	opt := encodeOption(color)
+	enc := timingEncode(opt, outputPath)
+	vf := joinFilters("reverse", enc.filter)
+	args := append(append([]string(nil), enc.input...), "-i", inputPath)
 	if !hasAudio {
-		base := []string{"-i", inputPath, "-vf", vf, "-sn", "-map_chapters", "-1"}
-		if c.HDR() {
-			return Cmd{
-				Args: appendHDRReencodeArgs(base, c, outputPath),
-			}
-		}
-		return Cmd{
-			Args: appendReencodeArgs(base, outputPath),
-		}
+		args = append(args, "-vf", vf, "-sn", "-map_chapters", "-1")
+		args = append(args, enc.output...)
+		args = append(args, unmappedAudioArgs(outputPath)...)
+		args = append(args, enc.extra...)
+		return Cmd{Args: append(args, "-y", outputPath)}
 	}
 	n := audioStreamCount(hasAudio, audioStreams)
-	graph := "[0:v]reverse[v];"
-	if c.HDR() {
-		graph = "[0:v]reverse," + c.FilterSuffix() + "[v];"
+	chains := reverseAudioChains(n, videoDurSec)
+	if opus := chosenAudioFilter("", opt, outputPath); opus != "" {
+		for i := 0; i < n; i++ {
+			chains = strings.Replace(chains, fmt.Sprintf("[a%d]", i), fmt.Sprintf(",%s[a%d]", opus, i), 1)
+		}
 	}
-	graph += reverseAudioChains(n, videoDurSec)
-	args := append([]string{
-		"-i", inputPath,
-		"-filter_complex", graph,
-		"-map", "[v]",
-	}, appendAudioMaps(nil, n)...)
+	args = append(args, "-filter_complex", "[0:v]"+vf+"[v];"+chains, "-map", "[v]")
+	args = appendAudioMaps(args, n)
 	// Chapters keep their original timestamps through the reverse; stale
 	// marks are worse than none.
 	args = append(args, "-map_chapters", "-1")
-	if c.HDR() {
-		args = append(args, videoEncodeArgs(c, "22", "medium", outputPath)...)
-	} else {
-		args = append(args, videoEncodeArgs(ColorProps{}, "23", "medium", outputPath)...)
-	}
-	args = append(args,
-		"-c:a", reencodeAudioCodecFor(outputPath, "aac"),
-		"-b:a", "192k",
-	)
+	args = append(args, enc.output...)
+	args = append(args, effectAudioArgs(opt, outputPath)...)
+	args = append(args, enc.extra...)
 	return Cmd{Args: append(args, "-y", outputPath)}
 }
 
@@ -263,27 +266,29 @@ func appendAudioMaps(args []string, n int) []string {
 // (no video stream to setpts): the same per-track atempo chains as
 // BuildSpeedCmd's audio branch, without the [0:v] graph that would fail
 // with "Stream specifier ':v' matches no streams".
-func BuildAudioSpeedCmd(inputPath string, factor float64, audioStreams int, outputPath string) Cmd {
+func BuildAudioSpeedCmd(inputPath string, factor float64, audioStreams int, outputPath string, choice ...EncodeOption) Cmd {
 	if factor < 0.25 || factor > 4.0 || math.IsNaN(factor) || math.IsInf(factor, 0) {
 		return Cmd{}
 	}
 	n := audioStreamCount(true, audioStreams)
-	args := []string{"-i", inputPath, "-filter_complex", audioFilterChains(atempoFilter(factor), n)}
+	opt := encodeOption(choice)
+	args := []string{"-i", inputPath, "-filter_complex", audioFilterChains(chosenAudioFilter(atempoFilter(factor), opt, outputPath), n)}
 	args = appendAudioMaps(args, n)
 	args = append(args, noStaleChapterArgs(factor)...)
-	args = append(args, "-c:a", reencodeAudioCodecFor(outputPath, "aac"), "-b:a", "192k")
+	args = append(args, effectAudioArgs(opt, outputPath)...)
 	return Cmd{Args: append(args, "-y", outputPath)}
 }
 
 // BuildAudioReverseCmd plays an audio-only file backwards (atempo-free
 // areverse per track); like BuildReverseCmd's audio branch it drops
 // chapters, whose timestamps no longer point at their content.
-func BuildAudioReverseCmd(inputPath string, audioStreams int, outputPath string) Cmd {
+func BuildAudioReverseCmd(inputPath string, audioStreams int, outputPath string, choice ...EncodeOption) Cmd {
 	n := audioStreamCount(true, audioStreams)
-	args := []string{"-i", inputPath, "-filter_complex", audioFilterChains("areverse", n)}
+	opt := encodeOption(choice)
+	args := []string{"-i", inputPath, "-filter_complex", audioFilterChains(chosenAudioFilter("areverse", opt, outputPath), n)}
 	args = appendAudioMaps(args, n)
 	args = append(args, "-map_chapters", "-1")
-	args = append(args, "-c:a", reencodeAudioCodecFor(outputPath, "aac"), "-b:a", "192k")
+	args = append(args, effectAudioArgs(opt, outputPath)...)
 	return Cmd{Args: append(args, "-y", outputPath)}
 }
 
@@ -335,7 +340,7 @@ func containerSupportsSubtitles(ext string) bool {
 // Zero values for targetI, targetTP, or targetLRA fall back to standard
 // streaming defaults (I=-16 LUFS, TP=-1.5 dBTP, LRA=11 LU). Non-finite values
 // return a zero Cmd.
-func BuildLoudnormCmd(inputPath string, hasVideo bool, audioStreams int, targetI, targetTP, targetLRA float64, outputPath string) Cmd {
+func BuildLoudnormCmd(inputPath string, hasVideo bool, audioStreams int, targetI, targetTP, targetLRA float64, outputPath string, choice ...EncodeOption) Cmd {
 	if math.IsNaN(targetI) || math.IsInf(targetI, 0) ||
 		math.IsNaN(targetTP) || math.IsInf(targetTP, 0) ||
 		math.IsNaN(targetLRA) || math.IsInf(targetLRA, 0) {
@@ -375,9 +380,15 @@ func BuildLoudnormCmd(inputPath string, hasVideo bool, audioStreams int, targetI
 	if hasVideo {
 		args = append(args, "-c:v", "copy")
 	}
-	args = append(args, "-af", filter, "-c:a", audioCodec)
-	if audioCodec != "flac" && audioCodec != "pcm_s16le" {
-		args = append(args, "-b:a", "192k")
+	opt := encodeOption(choice)
+	args = append(args, "-af", chosenAudioFilter(filter, opt, outputPath))
+	if opt.Audio != nil {
+		args = append(args, blanketAudioArgs(*opt.Audio, outputPath, opt.SourceChannels, opt.TrackChannels...)...)
+	} else {
+		args = append(args, "-c:a", audioCodec)
+		if audioCodec != "flac" && audioCodec != "pcm_s16le" {
+			args = append(args, "-b:a", "192k")
+		}
 	}
 	if keepSubs {
 		args = append(args, "-c:s", "copy")

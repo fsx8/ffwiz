@@ -2,7 +2,6 @@ package ffmpeg
 
 import (
 	"fmt"
-	"path/filepath"
 	"strings"
 )
 
@@ -58,14 +57,9 @@ func EscapeFilterPath(path string) string {
 //   - When subFile == "": burns the embedded subtitle stream at 0-based
 //     subtitle stream index subStreamIdx (`si=<subStreamIdx>`) from inputPath
 //     (caller should pass an absolute inputPath).
-func BuildBurnSubtitlesCmd(inputPath, subFile string, subStreamIdx int, outputPath string, layout StreamLayout, color ...ColorProps) Cmd {
-	return BuildBurnSubtitlesCmdWithEncoder(inputPath, subFile, subStreamIdx, outputPath, layout, HWEncoderNone, color...)
-}
-
-// BuildBurnSubtitlesCmdWithEncoder is BuildBurnSubtitlesCmd with an optional
-// hardware encoder override.
-func BuildBurnSubtitlesCmdWithEncoder(inputPath, subFile string, subStreamIdx int, outputPath string, layout StreamLayout, hw HWEncoder, color ...ColorProps) Cmd {
-	c := hdrProps(color)
+func BuildBurnSubtitlesCmd(inputPath, subFile string, subStreamIdx int, outputPath string, layout StreamLayout, color ...EncodeOption) Cmd {
+	opt := encodeOption(color)
+	c := opt.Color
 	mapped := !layout.empty()
 
 	var filter string
@@ -84,35 +78,25 @@ func BuildBurnSubtitlesCmdWithEncoder(inputPath, subFile string, subStreamIdx in
 	noSubs := layout
 	noSubs.SubtitleCodecs = nil
 
-	if hw != HWEncoderNone && !strings.EqualFold(filepath.Ext(outputPath), ".webm") {
-		preInput, hwVF, tail := hwVideoEncodeArgs(hw, c, "22", outputPath)
-		if len(tail) > 0 {
-			base := append(append([]string(nil), preInput...), "-i", inputPath)
-			args := appendPreservedStreams(base, outputPath, noSubs)
-			vf := filter
-			if hwVF != "" {
-				vf += "," + hwVF
-			}
-			args = append(args, "-vf", vf)
-			args = append(args, tail...)
-			if !mapped {
-				args = append(args, unmappedAudioArgs(outputPath)...)
-				args = append(args, "-sn")
-			}
-			return Cmd{Args: append(args, "-y", outputPath)}
+	var enc pictureEncode
+	if opt.Video != nil {
+		enc = planPictureEncode(*opt.Video, c, outputPath)
+		filter = joinFilters(filter, enc.filter)
+	} else {
+		if c.HDR() {
+			filter += "," + c.FilterSuffix()
 		}
+		enc.output = videoEncodeArgs(c, "22", "medium", outputPath)
 	}
 
-	if c.HDR() {
-		filter += "," + c.FilterSuffix()
-	}
-
-	args := appendPreservedStreams([]string{"-i", inputPath}, outputPath, noSubs)
+	args := append(append([]string(nil), enc.input...), "-i", inputPath)
+	args = appendPreservedStreams(args, outputPath, noSubs)
 	args = append(args, "-vf", filter)
-	args = append(args, videoEncodeArgs(c, "22", "medium", outputPath)...)
+	args = append(args, enc.output...)
 	if !mapped {
 		args = append(args, unmappedAudioArgs(outputPath)...)
 		args = append(args, "-sn")
 	}
+	args = append(args, enc.extra...)
 	return Cmd{Args: append(args, "-y", outputPath)}
 }

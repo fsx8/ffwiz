@@ -32,6 +32,7 @@ type BatchStreamInfo struct {
 	VideoCodecs    []string
 	AudioCodecs    []string
 	AudioLayouts   []string // channel layouts parallel to AudioCodecs
+	AudioChannels  []int    // channel counts parallel to AudioCodecs (0 = unknown)
 	SubtitleCodecs []string
 }
 
@@ -51,11 +52,26 @@ func isBatchAudioFormat(format string) bool {
 	return false
 }
 
-func BuildBatchConvertCmd(inputPath, outputPath, format string, quality BatchVideoQuality, hasAudio bool, streams BatchStreamInfo) Cmd {
+// BuildBatchConvertCmd converts one file of a batch. The re-encode presets
+// use x264 (VP9 for WebM) unless a Reencode supplies the encoder; its nil
+// Audio then keeps the source audio wherever the container allows it.
+func BuildBatchConvertCmd(inputPath, outputPath, format string, quality BatchVideoQuality, hasAudio bool, streams BatchStreamInfo, choice ...EncodeOption) Cmd {
+	opt := encodeOption(choice)
 	isVideo := isBatchVideoFormat(format)
 	isAudio := isBatchAudioFormat(format)
 
 	args := []string{"-i", inputPath}
+
+	var chosen *VideoSettings
+	hwDecode := false
+	if isVideo && opt.Video != nil && quality != QualitySame {
+		v := ResolveVideoForContainer(*opt.Video, outputPath)
+		chosen = &v
+		// Nothing filters the picture, so frames can stay on the GPU.
+		var input []string
+		input, hwDecode = encodeInputArgs([]VideoSettings{v})
+		args = append(input, args...)
+	}
 
 	switch {
 	case isVideo:
@@ -89,7 +105,11 @@ func BuildBatchConvertCmd(inputPath, outputPath, format string, quality BatchVid
 					mappedSubs++
 				}
 			}
-			if format == "webm" {
+			if chosen != nil {
+				args = append(args, videoArgs(*chosen, opt.Color, -1, isMP4Output(outputPath), hwDecode)...)
+				args = appendBatchAudio(args, opt.Audio, outputPath, hasAudio, streams)
+				args = append(args, chosen.ExtraArgs...)
+			} else if format == "webm" {
 				// -row-mt enables VP9's row-based multi-threading and -cpu-used 2
 				// avoids libvpx's very slow default (0/1) at equal quality.
 				args = append(args, "-c:v", "libvpx-vp9", "-crf", webmCRF(quality), "-b:v", "0", "-row-mt", "1", "-cpu-used", "2")
@@ -118,6 +138,43 @@ func BuildBatchConvertCmd(inputPath, outputPath, format string, quality BatchVid
 
 	args = append(args, "-y", outputPath)
 	return Cmd{Args: args}
+}
+
+// appendBatchAudio applies the chosen audio settings to every track; nil
+// keeps each track, converting only what the container cannot hold.
+func appendBatchAudio(args []string, audio *AudioSettings, outputPath string, hasAudio bool, streams BatchStreamInfo) []string {
+	if !hasAudio {
+		return append(args, "-an")
+	}
+	if len(streams.AudioCodecs) == 0 {
+		if audio != nil {
+			return append(args, blanketAudioArgs(*audio, outputPath, 0)...)
+		}
+		return append(args, unmappedAudioArgs(outputPath)...)
+	}
+	for i, source := range streams.AudioCodecs {
+		channels, layout := 0, ""
+		if i < len(streams.AudioChannels) {
+			channels = streams.AudioChannels[i]
+		}
+		if i < len(streams.AudioLayouts) {
+			layout = streams.AudioLayouts[i]
+		}
+		if audio != nil {
+			codec := ResolveAudioCodec(audio.Codec, outputPath)
+			args = append(args, audioArgs(*audio, codec, i, channels, layout)...)
+			continue
+		}
+		codec := NormalizeCodecForContainer(TrackAudio, "copy", source, outputPath)
+		args = append(args, fmt.Sprintf("-c:a:%d", i), codec)
+		if codec == "libopus" && layout == "5.1(side)" {
+			args = append(args, fmt.Sprintf("-filter:a:%d", i), "aformat=channel_layouts=5.1")
+		}
+	}
+	if audio != nil {
+		args = append(args, audio.ExtraArgs...)
+	}
+	return args
 }
 
 func appendAudio(args []string, hasAudio bool, codec, bitrate string) []string {

@@ -49,7 +49,7 @@ homebrew_casks:
   - name: ffwiz
     binaries:
       - ffwiz
-    caveats: "Requires ffmpeg (with ffprobe) in PATH: brew install ffmpeg"
+    caveats: "Requires ffmpeg (with ffprobe) in PATH: brew install ffmpeg. Burning in subtitles needs ffmpeg-full."
     homepage: https://github.com/fsx8/ffwiz
     description: A powerful and intuitive command-line video editor, built on FFmpeg.
     hooks:
@@ -68,6 +68,8 @@ homebrew_casks:
       name: goreleaserbot
       email: bot@goreleaser.com
 
+# Three variants, so nobody pulls drivers for a GPU they do not have: the
+# default carries the Intel drivers, -amd adds Mesa, -nvidia is Debian-based.
 dockers_v2:
   - id: ffwiz
     images:
@@ -78,6 +80,35 @@ dockers_v2:
     platforms:
       - linux/amd64
       - linux/arm64
+    labels:
+      "org.opencontainers.image.title": "ffwiz"
+      "org.opencontainers.image.description": "A powerful and intuitive command-line video editor, built on FFmpeg."
+      "org.opencontainers.image.source": "https://github.com/fsx8/ffwiz"
+      "org.opencontainers.image.licenses": "MIT"
+  - id: ffwiz-amd
+    build_args:
+      EXTRA_PACKAGES: mesa-va-gallium
+    images:
+      - ghcr.io/fsx8/ffwiz
+    tags:
+      - "v{{ .Version }}-amd"
+      - "{{ if not .Prerelease }}latest-amd{{ end }}"
+    platforms:
+      - linux/amd64
+    labels:
+      "org.opencontainers.image.title": "ffwiz"
+      "org.opencontainers.image.description": "A powerful and intuitive command-line video editor, built on FFmpeg."
+      "org.opencontainers.image.source": "https://github.com/fsx8/ffwiz"
+      "org.opencontainers.image.licenses": "MIT"
+  - id: ffwiz-nvidia
+    dockerfile: Dockerfile.nvidia
+    images:
+      - ghcr.io/fsx8/ffwiz
+    tags:
+      - "v{{ .Version }}-nvidia"
+      - "{{ if not .Prerelease }}latest-nvidia{{ end }}"
+    platforms:
+      - linux/amd64
     labels:
       "org.opencontainers.image.title": "ffwiz"
       "org.opencontainers.image.description": "A powerful and intuitive command-line video editor, built on FFmpeg."

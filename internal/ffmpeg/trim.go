@@ -42,27 +42,22 @@ func BuildTrimCmd(inputPath, start, end, outputPath string) Cmd {
 // compatibility) and re-encoding video at CRF 18 while preserving every audio
 // and container-compatible subtitle track via StreamLayout. HDR/10-bit sources
 // take the 10-bit HEVC branch via videoEncodeArgs and setparams.
-func BuildAccurateTrimCmd(inputPath, start, end, outputPath string, layout StreamLayout, color ...ColorProps) Cmd {
-	return BuildAccurateTrimCmdWithEncoder(inputPath, start, end, outputPath, layout, HWEncoderNone, color...)
-}
-
-// BuildAccurateTrimCmdWithEncoder is BuildAccurateTrimCmd with an optional
-// hardware encoder override.
-func BuildAccurateTrimCmdWithEncoder(inputPath, start, end, outputPath string, layout StreamLayout, hw HWEncoder, color ...ColorProps) Cmd {
-	c := hdrProps(color)
+func BuildAccurateTrimCmd(inputPath, start, end, outputPath string, layout StreamLayout, color ...EncodeOption) Cmd {
+	opt := encodeOption(color)
+	c := opt.Color
 	mapped := !layout.empty()
 	hasVideo := !mapped || layout.VideoIndex >= 0
 
-	var preInput []string
-	var hwVF string
-	var hwTail []string
-	if hasVideo && hw != HWEncoderNone && !strings.EqualFold(filepath.Ext(outputPath), ".webm") {
-		preInput, hwVF, hwTail = hwVideoEncodeArgs(hw, c, "18", outputPath)
-	}
-
+	// Nothing filters the picture here, so a VAAPI encode can keep the
+	// frames on the GPU from decode to encode.
+	var chosen *VideoSettings
 	var args []string
-	args = append(args, preInput...)
-
+	hwDecode := false
+	if opt.Video != nil && hasVideo {
+		v := ResolveVideoForContainer(*opt.Video, outputPath)
+		chosen = &v
+		args, hwDecode = encodeInputArgs([]VideoSettings{v})
+	}
 	// Hybrid seeking for frame-accurate re-encode:
 	//   - When start > 10s, fast-seek on the input side to (start - 10s) so
 	//     long files never decode hours of prefix, then fine-seek the final
@@ -99,21 +94,19 @@ func BuildAccurateTrimCmdWithEncoder(inputPath, start, end, outputPath string, l
 		args = append(args, "-ss", start, "-to", end)
 	}
 
-	if hasVideo {
-		if len(hwTail) > 0 {
-			if hwVF != "" {
-				args = append(args, "-vf", hwVF)
-			}
-			args = append(args, hwTail...)
-		} else {
-			if c.HDR() {
-				args = append(args, "-vf", c.FilterSuffix())
-			}
-			args = append(args, videoEncodeArgs(c, "18", "medium", outputPath)...)
+	if chosen != nil {
+		args = append(args, videoArgs(*chosen, c, -1, isMP4Output(outputPath), hwDecode)...)
+	} else if hasVideo {
+		if c.HDR() {
+			args = append(args, "-vf", c.FilterSuffix())
 		}
+		args = append(args, videoEncodeArgs(c, "18", "medium", outputPath)...)
 	}
 	if !mapped {
 		args = append(args, unmappedAudioArgs(outputPath)...)
+	}
+	if chosen != nil {
+		args = append(args, chosen.ExtraArgs...)
 	}
 	return Cmd{Args: append(args, "-y", outputPath)}
 }

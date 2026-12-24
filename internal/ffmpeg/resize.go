@@ -25,16 +25,9 @@ func ResizeOutputName(inputPath, label string) string {
 // with the source's HDR signaling laid in via setparams after the scale
 // filter and tagged hvc1 for MP4-family outputs; omitting it keeps the
 // historical 8-bit x264 command.
-func BuildResizeCmd(inputPath string, width, height int, outputPath string, layout StreamLayout, color ...ColorProps) Cmd {
-	return BuildResizeCmdWithEncoder(inputPath, width, height, outputPath, layout, HWEncoderNone, color...)
-}
-
-// BuildResizeCmdWithEncoder is BuildResizeCmd with an optional hardware
-// encoder override.
-func BuildResizeCmdWithEncoder(inputPath string, width, height int, outputPath string, layout StreamLayout, hw HWEncoder, color ...ColorProps) Cmd {
-	c := hdrProps(color)
+func BuildResizeCmd(inputPath string, width, height int, outputPath string, layout StreamLayout, color ...EncodeOption) Cmd {
 	filter := fmt.Sprintf("scale=w=%d:h=%d", width, height)
 	return Cmd{
-		Args: reencodeArgsWithEncoder([]string{"-i", inputPath}, filter, outputPath, c, layout, hw),
+		Args: reencodeArgs([]string{"-i", inputPath}, filter, outputPath, encodeOption(color), layout),
 	}
 }

@@ -155,11 +155,21 @@ func streamLayout(res *ffprobe.ProbeResult) ffx.StreamLayout {
 	for _, s := range res.StreamsOfType("audio") {
 		l.AudioCodecs = append(l.AudioCodecs, s.CodecName)
 		l.AudioLayouts = append(l.AudioLayouts, s.ChannelLayout)
+		l.AudioChannels = append(l.AudioChannels, s.Channels)
 	}
 	for _, s := range res.StreamsOfType("subtitle") {
 		l.SubtitleCodecs = append(l.SubtitleCodecs, s.CodecName)
 	}
 	return l
+}
+
+// widestAudio is the most channels any audio track has; 0 = unknown.
+func widestAudio(l ffx.StreamLayout) int {
+	n := 0
+	for _, c := range l.AudioChannels {
+		n = max(n, c)
+	}
+	return n
 }
 
 // colorProps converts a probed video stream into the generator input for
@@ -281,6 +291,20 @@ func hdrPreserveNoteFor(s ffprobe.Stream) string {
 			return "Note: source is " + describeColor(s.ColorTransfer, s.PixFmt) +
 				". It will be re-encoded in 10-bit HEVC with HDR signaling preserved, but no mastering-display metadata was found to forward."
 		}
+	}
+	return note
+}
+
+// preserveNoteWithCodec names the codec a 10-bit preserving note is about.
+// x265 is handed the mastering-display values explicitly and hevc_vaapi
+// carries them over from the decoded frames; other encoders are not verified
+// to, so they promise no more than the color signaling.
+func preserveNoteWithCodec(note string, v ffx.VideoSettings) string {
+	if c := v.Info().Codec; c != ffx.CodecHEVC {
+		note = strings.ReplaceAll(note, "10-bit HEVC", "10-bit "+c.Label())
+	}
+	if v.Encoder != "libx265" && v.Encoder != "hevc_vaapi" {
+		note = strings.ReplaceAll(note, "HDR metadata preserved", "HDR color signaling preserved")
 	}
 	return note
 }

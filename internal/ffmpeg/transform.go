@@ -62,13 +62,7 @@ func reencodeOutputName(inputPath, suffix string) string {
 // signaling laid in via setparams after the transform filter; omitting it
 // keeps the historical 8-bit x264 command. The same applies to flip and
 // crop below.
-func BuildRotateCmd(inputPath string, degrees int, outputPath string, layout StreamLayout, color ...ColorProps) Cmd {
-	return BuildRotateCmdWithEncoder(inputPath, degrees, outputPath, layout, HWEncoderNone, color...)
-}
-
-// BuildRotateCmdWithEncoder is BuildRotateCmd with an optional hardware
-// encoder override.
-func BuildRotateCmdWithEncoder(inputPath string, degrees int, outputPath string, layout StreamLayout, hw HWEncoder, color ...ColorProps) Cmd {
+func BuildRotateCmd(inputPath string, degrees int, outputPath string, layout StreamLayout, color ...EncodeOption) Cmd {
 	var filter string
 	switch degrees {
 	case 90:
@@ -81,20 +75,14 @@ func BuildRotateCmdWithEncoder(inputPath string, degrees int, outputPath string,
 		return Cmd{}
 	}
 	return Cmd{
-		Args: reencodeArgsWithEncoder([]string{"-i", inputPath}, filter, outputPath, hdrProps(color), layout, hw),
+		Args: reencodeArgs([]string{"-i", inputPath}, filter, outputPath, encodeOption(color), layout),
 	}
 }
 
 // BuildFlipCmd mirrors the video horizontally ("h") or vertically ("v") and
 // re-encodes it with the standard encoding tail. Any other direction yields
 // a zero Cmd.
-func BuildFlipCmd(inputPath, direction, outputPath string, layout StreamLayout, color ...ColorProps) Cmd {
-	return BuildFlipCmdWithEncoder(inputPath, direction, outputPath, layout, HWEncoderNone, color...)
-}
-
-// BuildFlipCmdWithEncoder is BuildFlipCmd with an optional hardware encoder
-// override.
-func BuildFlipCmdWithEncoder(inputPath, direction, outputPath string, layout StreamLayout, hw HWEncoder, color ...ColorProps) Cmd {
+func BuildFlipCmd(inputPath, direction, outputPath string, layout StreamLayout, color ...EncodeOption) Cmd {
 	var filter string
 	switch direction {
 	case "h":
@@ -105,7 +93,7 @@ func BuildFlipCmdWithEncoder(inputPath, direction, outputPath string, layout Str
 		return Cmd{}
 	}
 	return Cmd{
-		Args: reencodeArgsWithEncoder([]string{"-i", inputPath}, filter, outputPath, hdrProps(color), layout, hw),
+		Args: reencodeArgs([]string{"-i", inputPath}, filter, outputPath, encodeOption(color), layout),
 	}
 }
 
@@ -114,19 +102,13 @@ func BuildFlipCmdWithEncoder(inputPath, direction, outputPath string, layout Str
 // be non-negative; anything else yields a zero Cmd. x=0/y=0 (top-left
 // origin) is the most common crop and fully valid. Whether the window fits
 // the source is ffmpeg's job to reject.
-func BuildCropCmd(inputPath string, x, y, width, height int, outputPath string, layout StreamLayout, color ...ColorProps) Cmd {
-	return BuildCropCmdWithEncoder(inputPath, x, y, width, height, outputPath, layout, HWEncoderNone, color...)
-}
-
-// BuildCropCmdWithEncoder is BuildCropCmd with an optional hardware encoder
-// override.
-func BuildCropCmdWithEncoder(inputPath string, x, y, width, height int, outputPath string, layout StreamLayout, hw HWEncoder, color ...ColorProps) Cmd {
+func BuildCropCmd(inputPath string, x, y, width, height int, outputPath string, layout StreamLayout, color ...EncodeOption) Cmd {
 	if width <= 0 || height <= 0 || x < 0 || y < 0 {
 		return Cmd{}
 	}
 	filter := fmt.Sprintf("crop=w=%d:h=%d:x=%d:y=%d", width, height, x, y)
 	return Cmd{
-		Args: reencodeArgsWithEncoder([]string{"-i", inputPath}, filter, outputPath, hdrProps(color), layout, hw),
+		Args: reencodeArgs([]string{"-i", inputPath}, filter, outputPath, encodeOption(color), layout),
 	}
 }
 
@@ -145,38 +127,24 @@ func appendReencodeArgs(args []string, outputPath string) []string {
 // outputs), an SDR source keeps the historical 8-bit x264 command
 // byte-for-byte. A probed layout is mapped explicitly before the filter;
 // the zero layout keeps the implicit selection and the blanket -c:a copy.
-func reencodeArgs(args []string, filter, outputPath string, c ColorProps, l StreamLayout) []string {
-	return reencodeArgsWithEncoder(args, filter, outputPath, c, l, HWEncoderNone)
-}
-
-func reencodeArgsWithEncoder(args []string, filter, outputPath string, c ColorProps, l StreamLayout, hw HWEncoder) []string {
+func reencodeArgs(args []string, filter, outputPath string, opt Reencode, l StreamLayout) []string {
 	mapped := !l.empty()
+	c := opt.Color
+	if opt.Video != nil {
+		enc := planPictureEncode(*opt.Video, c, outputPath)
+		args = append(append([]string(nil), enc.input...), args...)
+		args = appendPreservedStreams(args, outputPath, l)
+		args = append(args, "-vf", joinFilters(filter, enc.filter))
+		args = append(args, enc.output...)
+		if !mapped {
+			args = append(args, unmappedAudioArgs(outputPath)...)
+		}
+		args = append(args, enc.extra...)
+		return append(args, "-y", outputPath)
+	}
 	crf := "23"
 	if c.HDR() {
 		crf = "22"
-	}
-	if hw != HWEncoderNone && !strings.EqualFold(filepath.Ext(outputPath), ".webm") {
-		preInput, hwVF, tail := hwVideoEncodeArgs(hw, c, crf, outputPath)
-		if len(tail) > 0 {
-			out := append(append([]string(nil), preInput...), args...)
-			out = appendPreservedStreams(out, outputPath, l)
-			vf := filter
-			if hwVF != "" {
-				if vf != "" {
-					vf += "," + hwVF
-				} else {
-					vf = hwVF
-				}
-			}
-			if vf != "" {
-				out = append(out, "-vf", vf)
-			}
-			out = append(out, tail...)
-			if !mapped {
-				out = append(out, unmappedAudioArgs(outputPath)...)
-			}
-			return append(out, "-y", outputPath)
-		}
 	}
 	args = appendPreservedStreams(args, outputPath, l)
 	if c.HDR() {

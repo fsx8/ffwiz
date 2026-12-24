@@ -32,6 +32,7 @@ type transformProbeMsg struct {
 }
 
 type transformWizard struct {
+	enc      encodeRows
 	cfg      Config
 	filePath string
 
@@ -97,6 +98,7 @@ func newTransformWizard(cfg Config, filePath string) *transformWizard {
 	out := newPathInput()
 
 	return &transformWizard{
+		enc:      newEncodeRows(cfg),
 		cfg:      cfg,
 		filePath: filePath,
 		modeList: l,
@@ -111,12 +113,15 @@ func newTransformWizard(cfg Config, filePath string) *transformWizard {
 	}
 }
 
-func (m *transformWizard) Init() tea.Cmd { return nil }
+func (m *transformWizard) Init() tea.Cmd { return m.enc.detect(m) }
 
 func (m *transformWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.modeList.SetSize(dim(msg.Width, 4), dim(msg.Height, 6))
+	case capsMsg:
+		m.enc.gotCaps(msg, m)
+		return m, nil
 	case transformProbeMsg:
 		return m.applyProbe(msg)
 	case spinner.TickMsg:
@@ -126,7 +131,7 @@ func (m *transformWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 	case tea.KeyMsg:
-		typing := (m.step == "output" && textInputFocused(m.out)) ||
+		typing := (m.step == "output" && textInputFocused(m.out)) || m.enc.typing() ||
 			(m.step == "crop" && textInputFocused(m.width, m.height, m.x, m.y))
 		switch msg.String() {
 		case "q":
@@ -137,16 +142,30 @@ func (m *transformWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.probeCancel()
 				m.probeCancel = nil
 			}
+			m.enc.cancelDetect()
 			return m, tea.Quit
 		case "ctrl+c":
 			if m.probeCancel != nil {
 				m.probeCancel()
 				m.probeCancel = nil
 			}
+			m.enc.cancelDetect()
 			return m, tea.Quit
+		}
+		if m.step == "encoder" {
+			_, cmd := m.enc.panelInput(msg, &m.step, &m.out, &m.guard)
+			return m, cmd
+		}
+		if m.step == "output" {
+			if handled, cmd := m.enc.outputKey(msg, &m.step, &m.out, m.outputPath()); handled {
+				return m, cmd
+			}
+		}
+		switch msg.String() {
 		case "esc":
 			switch m.step {
 			case "output":
+				m.enc.focus = 0
 				m.guard.armedFor = ""
 				m.err = ""
 				m.out.Blur()
@@ -222,7 +241,9 @@ func (m *transformWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.y, cmd = m.y.Update(msg)
 		}
 	case "output":
-		m.out, cmd = m.out.Update(msg)
+		if m.enc.focus == 0 {
+			m.out, cmd = m.out.Update(msg)
+		}
 	default:
 		m.modeList, cmd = m.modeList.Update(msg)
 	}
@@ -385,6 +406,7 @@ func (m *transformWizard) beginOutput() (tea.Model, tea.Cmd) {
 	case "crop":
 		m.out.SetValue(ffx.CropOutputName(m.filePath))
 	}
+	m.enc.reset(reencodeSpec(ffx.LevelMedium, m.hdr.props, m.hdr.note))
 	m.step = "output"
 	m.blurCrop()
 	m.out.Focus()
@@ -398,6 +420,10 @@ func (m *transformWizard) run() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.err = ""
+	if !m.enc.capsReady {
+		m.err = capsPendingMsg
+		return m, nil
+	}
 	outPath := resolveOutputPath(filepath.Dir(m.filePath), outName)
 	if m.guard.shouldWarn(outPath) {
 		return m, nil
@@ -406,28 +432,33 @@ func (m *transformWizard) run() (tea.Model, tea.Cmd) {
 	title := ""
 	switch m.mode {
 	case "rotate90":
-		cmd = ffx.BuildRotateCmd(m.filePath, 90, outPath, m.hdr.layout, m.hdr.props)
+		cmd = ffx.BuildRotateCmd(m.filePath, 90, outPath, m.hdr.layout, m.enc.option(outPath))
 		title = "Rotating video…"
 	case "rotate180":
-		cmd = ffx.BuildRotateCmd(m.filePath, 180, outPath, m.hdr.layout, m.hdr.props)
+		cmd = ffx.BuildRotateCmd(m.filePath, 180, outPath, m.hdr.layout, m.enc.option(outPath))
 		title = "Rotating video…"
 	case "rotate270":
-		cmd = ffx.BuildRotateCmd(m.filePath, 270, outPath, m.hdr.layout, m.hdr.props)
+		cmd = ffx.BuildRotateCmd(m.filePath, 270, outPath, m.hdr.layout, m.enc.option(outPath))
 		title = "Rotating video…"
 	case "fliph":
-		cmd = ffx.BuildFlipCmd(m.filePath, "h", outPath, m.hdr.layout, m.hdr.props)
+		cmd = ffx.BuildFlipCmd(m.filePath, "h", outPath, m.hdr.layout, m.enc.option(outPath))
 		title = "Flipping video…"
 	case "flipv":
-		cmd = ffx.BuildFlipCmd(m.filePath, "v", outPath, m.hdr.layout, m.hdr.props)
+		cmd = ffx.BuildFlipCmd(m.filePath, "v", outPath, m.hdr.layout, m.enc.option(outPath))
 		title = "Flipping video…"
 	case "crop":
-		cmd = ffx.BuildCropCmd(m.filePath, m.cropX, m.cropY, m.cropW, m.cropH, outPath, m.hdr.layout, m.hdr.props)
+		cmd = ffx.BuildCropCmd(m.filePath, m.cropX, m.cropY, m.cropW, m.cropH, outPath, m.hdr.layout, m.enc.option(outPath))
 		title = "Cropping video…"
 	}
 	if m.hdr.dur > 0 {
 		return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(m.hdr.dur*float64(time.Second))))
 	}
 	return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
+}
+
+// outputPath is where the output step would write right now.
+func (m *transformWizard) outputPath() string {
+	return resolveOutputPath(filepath.Dir(m.filePath), strings.TrimSpace(m.out.Value()))
 }
 
 func (m *transformWizard) refocusCrop() {
@@ -471,14 +502,10 @@ func (m *transformWizard) View() string {
 			errLine + "\n\n" +
 			lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
 				"Tab to switch fields • Enter to continue • Esc to go back • q to quit"))
+	case "encoder":
+		return m.style.Render(m.enc.panel.view())
 	case "output":
-		errLine := renderErrLine(m.err)
-		warnLine := renderWarnLine(m.guard)
-		noteLine := ""
-		if m.hdr.note != "" {
-			noteLine = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(m.hdr.note)
-		}
-		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + noteLine + "\n\nEnter to run • Esc to go back • q to quit")
+		return m.style.Render(m.enc.outputStep(m.out, m.outputPath(), renderErrLine(m.err), renderWarnLine(m.guard), ""))
 	default:
 		return m.style.Render(m.modeList.View() + "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
 			"Enter to select • Esc to go back • q to quit"))

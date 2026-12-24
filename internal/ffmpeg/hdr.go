@@ -236,8 +236,8 @@ func hvc1TagArgs(outputPath string) []string {
 	return nil
 }
 
-// hdrProps extracts the optional trailing ColorProps from a generator's
-// variadic slot; absent means "no probe data" and keeps the SDR command.
+// hdrProps extracts the optional trailing ColorProps of the generators that
+// have no encoder choice; absent means "no probe data".
 func hdrProps(color []ColorProps) ColorProps {
 	if len(color) > 0 {
 		return color[0]

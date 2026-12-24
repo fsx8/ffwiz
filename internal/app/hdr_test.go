@@ -130,9 +130,12 @@ func TestHDRConvertNote(t *testing.T) {
 		{"x264 crushes", []trackView{hdrVideo}, map[int]ffx.TrackActionInfo{
 			0: {Action: ffx.ActionConvert, Codec: "libx264 (H.264)"},
 		}, "8-bit SDR"},
-		{"vp9 crushes", []trackView{hdrVideo}, map[int]ffx.TrackActionInfo{
-			0: {Action: ffx.ActionConvert, Codec: "libvpx-vp9 (VP9)"},
+		{"vp8 crushes", []trackView{hdrVideo}, map[int]ffx.TrackActionInfo{
+			0: {Action: ffx.ActionConvert, Codec: "libvpx (VP8)"},
 		}, "8-bit SDR"},
+		{"vp9 keeps 10-bit", []trackView{hdrVideo}, map[int]ffx.TrackActionInfo{
+			0: {Action: ffx.ActionConvert, Codec: "libvpx-vp9 (VP9)"},
+		}, "10-bit VP9"},
 		{"x265 preserves", []trackView{hdrVideo}, map[int]ffx.TrackActionInfo{
 			0: {Action: ffx.ActionConvert, Codec: "libx265 (H.265/HEVC)"},
 		}, "10-bit HEVC"},

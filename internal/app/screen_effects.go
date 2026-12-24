@@ -29,14 +29,19 @@ type effectsAudioMsg struct {
 	fps          float64 // probed frame rate; 0 = unknown (reverse RAM estimate)
 	note         string  // HDR/10-bit note for the re-encoding ops; empty when N/A
 	props        ffx.ColorProps
+	channels     int // widest audio track; 0 = unknown
+	trackChans   []int
 	err          error
 	seq          int            // probe sequence this result belongs to (0 = synthetic)
 	owner        *effectsWizard // launching wizard; cross-instance results are dropped
 }
 
 type effectsWizard struct {
-	cfg      Config
-	filePath string
+	enc        encodeRows
+	channels   int   // widest audio track of the probed source
+	trackChans []int // channels of each audio track
+	cfg        Config
+	filePath   string
 
 	opList       list.Model
 	factorList   list.Model
@@ -46,7 +51,7 @@ type effectsWizard struct {
 	guard        overwriteGuard
 
 	op           string // "speed" | "reverse" | "mute" | "loudnorm"
-	step         string // "op" | "factor" | "custom" | "loudnorm" | "probing" | "output"
+	step         string // "op" | "factor" | "custom" | "loudnorm" | "probing" | "output" | "encoder"
 	factor       float64
 	loudnormI    float64
 	loudnormTP   float64
@@ -133,6 +138,7 @@ func newEffectsWizard(cfg Config, filePath string) *effectsWizard {
 	sp.Spinner = spinner.Dot
 
 	return &effectsWizard{
+		enc:          newEncodeRows(cfg),
 		cfg:          cfg,
 		filePath:     filePath,
 		opList:       ol,
@@ -149,7 +155,7 @@ func newEffectsWizard(cfg Config, filePath string) *effectsWizard {
 	}
 }
 
-func (m *effectsWizard) Init() tea.Cmd { return nil }
+func (m *effectsWizard) Init() tea.Cmd { return m.enc.detect(m) }
 
 func (m *effectsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -157,6 +163,9 @@ func (m *effectsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.opList.SetSize(dim(msg.Width, 4), dim(msg.Height, 6))
 		m.factorList.SetSize(dim(msg.Width, 4), dim(msg.Height, 6))
 		m.loudnormList.SetSize(dim(msg.Width, 4), dim(msg.Height, 6))
+	case capsMsg:
+		m.enc.gotCaps(msg, m)
+		return m, nil
 	case effectsAudioMsg:
 		return m.applyProbe(msg)
 	case spinner.TickMsg:
@@ -166,7 +175,7 @@ func (m *effectsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 	case tea.KeyMsg:
-		typing := (m.step == "output" && textInputFocused(m.out)) ||
+		typing := (m.step == "output" && textInputFocused(m.out)) || m.enc.typing() ||
 			(m.step == "custom" && textInputFocused(m.factorInput))
 		switch msg.String() {
 		case "q":
@@ -177,16 +186,30 @@ func (m *effectsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.probeCancel()
 				m.probeCancel = nil
 			}
+			m.enc.cancelDetect()
 			return m, tea.Quit
 		case "ctrl+c":
 			if m.probeCancel != nil {
 				m.probeCancel()
 				m.probeCancel = nil
 			}
+			m.enc.cancelDetect()
 			return m, tea.Quit
+		}
+		if m.step == "encoder" {
+			_, cmd := m.enc.panelInput(msg, &m.step, &m.out, &m.guard)
+			return m, cmd
+		}
+		if m.step == "output" {
+			if handled, cmd := m.enc.outputKey(msg, &m.step, &m.out, m.outputPath()); handled {
+				return m, cmd
+			}
+		}
+		switch msg.String() {
 		case "esc":
 			switch m.step {
 			case "output":
+				m.enc.focus = 0
 				m.guard.armedFor = ""
 				m.err = ""
 				m.out.Blur()
@@ -264,7 +287,9 @@ func (m *effectsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case "custom":
 		m.factorInput, cmd = m.factorInput.Update(msg)
 	case "output":
-		m.out, cmd = m.out.Update(msg)
+		if m.enc.focus == 0 {
+			m.out, cmd = m.out.Update(msg)
+		}
 	case "factor":
 		m.factorList, cmd = m.factorList.Update(msg)
 	case "loudnorm":
@@ -388,6 +413,8 @@ func (m *effectsWizard) probeCmd() tea.Cmd {
 		videoDur := 0.0
 		videoW, videoH := 0, 0
 		fps := 0.0
+		layout := streamLayout(res)
+		channels := widestAudio(layout)
 		if s := res.FirstVideo(); s != nil {
 			note = hdrPreserveNoteFor(*s)
 			props = colorProps(*s)
@@ -417,6 +444,8 @@ func (m *effectsWizard) probeCmd() tea.Cmd {
 			fps:          fps,
 			note:         note,
 			props:        props,
+			channels:     channels,
+			trackChans:   layout.AudioChannels,
 			seq:          seq,
 			owner:        m,
 		}
@@ -496,6 +525,8 @@ func (m *effectsWizard) applyProbe(msg effectsAudioMsg) (tea.Model, tea.Cmd) {
 	m.fps = msg.fps
 	m.hdrNote = msg.note
 	m.props = msg.props
+	m.channels = msg.channels
+	m.trackChans = msg.trackChans
 	// An audio-only file takes the audio-only speed/reverse/loudnorm branches;
 	// mute keeps the video stream, so with none it would produce an
 	// empty file — refuse it up front instead of failing in ffmpeg.
@@ -536,9 +567,36 @@ func (m *effectsWizard) beginOutput() (tea.Model, tea.Cmd) {
 	default:
 		m.out.SetValue(ffx.MuteOutputName(m.filePath))
 	}
+	m.enc.reset(m.encodeSpec())
 	m.step = "output"
 	m.out.Focus()
 	return m, textinput.Blink
+}
+
+// encodeSpec is what the chosen effect re-encodes: speed and reverse the
+// picture and the sound, loudness only the sound, mute nothing.
+func (m *effectsWizard) encodeSpec() encodeSpec {
+	spec := encodeSpec{
+		level:          ffx.LevelMedium,
+		audioDefault:   ffx.AudioSettings{Codec: "aac"},
+		sourceChannels: m.channels,
+		trackChannels:  m.trackChans,
+	}
+	switch m.op {
+	case "speed", "reverse":
+		spec.video, spec.audio = m.hasVideo, m.hasAudio
+		if m.hasVideo {
+			spec.color, spec.hdrNote = m.props, m.hdrNote
+		}
+	case "loudnorm":
+		spec.audio = true
+	}
+	return spec
+}
+
+// outputPath is where the output step would write right now.
+func (m *effectsWizard) outputPath() string {
+	return resolveOutputPath(filepath.Dir(m.filePath), strings.TrimSpace(m.out.Value()))
 }
 
 func (m *effectsWizard) run() (tea.Model, tea.Cmd) {
@@ -548,6 +606,10 @@ func (m *effectsWizard) run() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.err = ""
+	if m.enc.spec.video && !m.enc.capsReady {
+		m.err = capsPendingMsg
+		return m, nil
+	}
 	outPath := resolveOutputPath(filepath.Dir(m.filePath), outName)
 	if m.guard.shouldWarn(outPath) {
 		return m, nil
@@ -569,24 +631,24 @@ func (m *effectsWizard) run() (tea.Model, tea.Cmd) {
 	switch m.op {
 	case "speed":
 		if !m.hasVideo {
-			cmd = ffx.BuildAudioSpeedCmd(m.filePath, m.factor, m.audioStreams, outPath)
+			cmd = ffx.BuildAudioSpeedCmd(m.filePath, m.factor, m.audioStreams, outPath, m.enc.option(outPath))
 		} else {
-			cmd = ffx.BuildSpeedCmd(m.filePath, m.factor, m.hasAudio, m.audioStreams, outPath, m.props)
+			cmd = ffx.BuildSpeedCmd(m.filePath, m.factor, m.hasAudio, m.audioStreams, outPath, m.enc.option(outPath))
 		}
 		title = "Changing speed…"
 	case "reverse":
 		if !m.hasVideo {
-			cmd = ffx.BuildAudioReverseCmd(m.filePath, m.audioStreams, outPath)
+			cmd = ffx.BuildAudioReverseCmd(m.filePath, m.audioStreams, outPath, m.enc.option(outPath))
 			title = "Reversing audio…"
 		} else {
 			// Only the video duration is passed; the generator pins every
 			// audio chain to it, which is correct for longer and shorter
 			// source audio alike.
-			cmd = ffx.BuildReverseCmd(m.filePath, m.hasAudio, m.audioStreams, m.videoDur, 0, outPath, m.props)
+			cmd = ffx.BuildReverseCmd(m.filePath, m.hasAudio, m.audioStreams, m.videoDur, 0, outPath, m.enc.option(outPath))
 			title = "Reversing video…"
 		}
 	case "loudnorm":
-		cmd = ffx.BuildLoudnormCmd(m.filePath, m.hasVideo, m.audioStreams, m.loudnormI, m.loudnormTP, m.loudnormLRA, outPath)
+		cmd = ffx.BuildLoudnormCmd(m.filePath, m.hasVideo, m.audioStreams, m.loudnormI, m.loudnormTP, m.loudnormLRA, outPath, m.enc.option(outPath))
 		title = "Normalizing loudness…"
 	default:
 		cmd = ffx.BuildMuteCmd(m.filePath, outPath)
@@ -614,19 +676,18 @@ func (m *effectsWizard) View() string {
 	case "probing":
 		return m.style.Render(m.spin.View() + " Checking for audio…\n\n" +
 			lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("Esc to go back"))
+	case "encoder":
+		return m.style.Render(m.enc.panel.view())
 	case "output":
-		warnLine := renderWarnLine(m.guard)
-		noteLine := ""
+		extra := ""
 		if m.op == "loudnorm" {
 			msg := "Note: single-pass dynamic loudnorm (approximate vs two-pass linear)."
 			if m.hasVideo {
 				msg += " Video and subtitles are stream-copied."
 			}
-			noteLine = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(msg)
-		} else if m.hdrNote != "" {
-			noteLine = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(m.hdrNote)
+			extra = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(msg)
 		}
-		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + noteLine + "\n\nEnter to run • Esc to go back • q to quit")
+		return m.style.Render(m.enc.outputStep(m.out, m.outputPath(), errLine, renderWarnLine(m.guard), extra))
 	case "loudnorm":
 		return m.style.Render(m.loudnormList.View() + errLine + "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
 			"Enter to select • Esc to go back • q to quit"))
