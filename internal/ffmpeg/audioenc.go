@@ -60,14 +60,15 @@ func (s AudioSettings) OutputChannels(source int) int {
 
 // EffectiveBitrateKbps is the bitrate an encode of a source with that many
 // channels targets; 0 for lossless codecs. A chosen bitrate is held to what
-// the encoder accepts for the channels written (one when they are unknown).
+// the encoder accepts for the channels written; while those are unknown (Batch
+// before its per-file probes) it stands as chosen.
 func (s AudioSettings) EffectiveBitrateKbps(sourceChannels int) int {
 	if AudioCodecLossless(s.Codec) {
 		return 0
 	}
 	n := s.OutputChannels(sourceChannels)
 	if s.BitrateKbps > 0 {
-		if limit := maxKbpsPerChannel(s.Codec) * max(n, 1); limit > 0 {
+		if limit := maxKbpsPerChannel(s.Codec) * n; limit > 0 {
 			return min(s.BitrateKbps, limit)
 		}
 		return s.BitrateKbps

@@ -927,3 +927,12 @@ func TestResolveAudioCodecKeepsWhatTheContainerHolds(t *testing.T) {
 		}
 	}
 }
+
+func TestChosenBitrateIsOnlyCappedForKnownChannels(t *testing.T) {
+	s := AudioSettings{Codec: "libopus", BitrateKbps: 320}
+	for channels, want := range map[int]int{0: 320, 1: 256, 2: 320} {
+		if got := s.EffectiveBitrateKbps(channels); got != want {
+			t.Errorf("%d channels: %dk, want %dk", channels, got, want)
+		}
+	}
+}
