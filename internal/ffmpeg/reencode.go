@@ -135,7 +135,7 @@ func blanketAudioArgs(s AudioSettings, outputPath string, sourceChannels int, tr
 		return append(args, s.ExtraArgs...)
 	}
 	args := []string{"-c:a", s.Codec}
-	if br := s.EffectiveBitrateKbps(sourceChannels); br > 0 {
+	if br := s.commandBitrateKbps(sourceChannels); br > 0 {
 		args = append(args, "-b:a", strconv.Itoa(br)+"k")
 	}
 	if out := s.OutputChannels(sourceChannels); out > 0 && out != sourceChannels {

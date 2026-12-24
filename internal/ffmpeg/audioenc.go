@@ -96,13 +96,23 @@ func (s AudioSettings) EffectiveBitrateKbps(sourceChannels int) int {
 	return table[3]
 }
 
+// commandBitrateKbps is the bitrate a command asks for. A track whose channel
+// count is unknown (its probe failed) may be mono, so it gets that limit.
+func (s AudioSettings) commandBitrateKbps(sourceChannels int) int {
+	br := s.EffectiveBitrateKbps(sourceChannels)
+	if limit := maxKbpsPerChannel(s.Codec); limit > 0 && s.OutputChannels(sourceChannels) == 0 {
+		return min(br, limit)
+	}
+	return br
+}
+
 // audioArgs renders the output options of one audio encode. index is the
 // output audio stream index; codec is the container-resolved encoder.
 func audioArgs(s AudioSettings, codec string, index, sourceChannels int, sourceLayout string) []string {
 	s.Codec = codec
 	spec := fmt.Sprintf(":a:%d", index)
 	args := []string{"-c" + spec, codec}
-	if br := s.EffectiveBitrateKbps(sourceChannels); br > 0 {
+	if br := s.commandBitrateKbps(sourceChannels); br > 0 {
 		args = append(args, "-b"+spec, strconv.Itoa(br)+"k")
 	}
 	out := s.OutputChannels(sourceChannels)

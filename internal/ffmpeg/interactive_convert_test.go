@@ -936,3 +936,17 @@ func TestChosenBitrateIsOnlyCappedForKnownChannels(t *testing.T) {
 		}
 	}
 }
+
+// A failed probe leaves the channel count unknown; the command must still be
+// one a mono source accepts.
+func TestUnprobedCommandStaysWithinTheMonoLimit(t *testing.T) {
+	s := AudioSettings{Codec: "libopus", BitrateKbps: 320}
+	for name, args := range map[string][]string{
+		"blanket": blanketAudioArgs(s, "out.mkv", 0),
+		"track":   audioArgs(s, s.Codec, 0, 0, ""),
+	} {
+		if !slices.Contains(args, "256k") {
+			t.Errorf("%s: args = %v", name, args)
+		}
+	}
+}
