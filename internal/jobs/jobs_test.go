@@ -530,3 +530,25 @@ func TestSweepLeavesALaunchInProgressAlone(t *testing.T) {
 		t.Fatalf("status = %q", st.Status)
 	}
 }
+
+func TestFailedLaunchKeepsItsReasonDespiteAProbe(t *testing.T) {
+	store, err := OpenAt(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := store.CreateJob(Plan{Kind: KindSingle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, ok, err := TryLock(store.WorkerLockPath(j.Plan.ID)) // `ffwiz status`, for an instant
+	if err != nil || !ok {
+		t.Fatal("could not take the lock")
+	}
+	time.AfterFunc(100*time.Millisecond, func() { _ = probe.Unlock() })
+	if _, ok := store.closeDeadJob(j.Plan, StatusFailed, "no such file"); !ok {
+		t.Fatal("the failed launch stays queued")
+	}
+	if st, _ := store.LoadState(j.Plan.ID); st.Status != StatusFailed || st.Error != "no such file" {
+		t.Fatalf("state = %+v", st)
+	}
+}

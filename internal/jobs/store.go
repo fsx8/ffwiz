@@ -465,7 +465,7 @@ func (s *Store) Sweep() ([]Job, error) {
 // what the worker left behind. It reports false if the job is not dead after all.
 func (s *Store) closeDeadJob(plan Plan, status JobStatus, reason string) (State, bool) {
 	// Held so that a late worker cannot start meanwhile.
-	lock, ok, err := TryLock(s.WorkerLockPath(plan.ID))
+	lock, ok, err := tryLockWait(s.WorkerLockPath(plan.ID))
 	if err != nil || !ok {
 		return State{}, false
 	}
