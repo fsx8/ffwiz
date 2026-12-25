@@ -148,7 +148,17 @@ func blanketAudioArgs(s AudioSettings, outputPath string, sourceChannels int, tr
 // encode uses, so that an option an ffmpeg build or GPU rejects marks the
 // encoder unavailable instead of failing the user's job.
 func TrialEncodeArgs(e VideoEncoder, tenBit bool) []string {
+	return trialArgs(e, DefaultVideoSettings(e.Name), tenBit)
+}
+
+// TrialSpeedArgs is TrialEncodeArgs with the VAAPI speed setting in place.
+func TrialSpeedArgs(e VideoEncoder, tenBit bool) []string {
 	v := DefaultVideoSettings(e.Name)
+	v.SpeedDial = true
+	return trialArgs(e, v, tenBit)
+}
+
+func trialArgs(e VideoEncoder, v VideoSettings, tenBit bool) []string {
 	v.BitDepth = 8
 	if tenBit {
 		v.BitDepth = 10

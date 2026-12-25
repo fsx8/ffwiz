@@ -950,3 +950,28 @@ func TestUnprobedCommandStaysWithinTheMonoLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestVAAPISpeedBecomesCompressionLevel(t *testing.T) {
+	for _, c := range []struct {
+		encoder string
+		dial    bool
+		speed   string
+		want    bool
+	}{
+		{"hevc_vaapi", true, "", true},
+		{"hevc_vaapi", true, "fast", true},
+		{"hevc_vaapi", true, "balanced", false},
+		{"hevc_vaapi", false, "", false},
+		{"hevc_vaapi", false, "fast", false},
+		{"h264_vaapi", true, "", false},
+		{"h264_vaapi", true, "fast", true},
+	} {
+		v := DefaultVideoSettings(c.encoder)
+		v.SpeedDial, v.Speed = c.dial, c.speed
+		args := videoCodecArgs(v, ColorProps{}, 0, false, true)
+		i := slices.Index(args, "-compression_level:v:0")
+		if (i >= 0) != c.want || (c.want && args[i+1] != "7") {
+			t.Errorf("%s dial=%v speed=%q: %v", c.encoder, c.dial, c.speed, args)
+		}
+	}
+}

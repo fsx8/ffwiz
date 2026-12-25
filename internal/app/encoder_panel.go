@@ -246,7 +246,7 @@ func (p *encoderPanel) initInputs(extra []string) {
 func (p *encoderPanel) fields() []string {
 	if p.isVid {
 		f := []string{"codec", "engine", "quality"}
-		if len(p.video.Info().Speeds) > 0 {
+		if e := p.video.Info(); len(e.Speeds) > 0 && (e.Engine != ffx.EngineVAAPI || p.caps[e.Name].speedDial) {
 			f = append(f, "speed")
 		}
 		f = append(f, "advanced")
