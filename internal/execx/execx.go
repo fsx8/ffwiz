@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -143,9 +144,26 @@ type Runner interface {
 	RunStreaming(ctx context.Context, cmd Cmd, onStdout, onStderr func(line string)) (exitCode int, err error)
 }
 
-type runner struct{}
+type Options struct {
+	// KillOnParentDeath ensures child processes die if the parent process
+	// is hard-killed where the OS supports it (Linux Pdeathsig with a locked
+	// OS thread; Windows kill-on-close Job Object).
+	KillOnParentDeath bool
+	// HideWindow suppresses console windows for child processes on Windows.
+	HideWindow bool
+	// Dir sets the working directory of spawned commands when non-empty.
+	Dir string
+	// OnStart is called with the child PID right after Start succeeds.
+	OnStart func(pid int)
+}
+
+type runner struct {
+	opts Options
+}
 
 func New() Runner { return runner{} }
+
+func NewWithOptions(opts Options) Runner { return runner{opts: opts} }
 
 // waitDelay bounds os/exec's Wait once the process exits or the context
 // is cancelled: exec's managed copying goroutines get this long to reach
@@ -156,24 +174,44 @@ func New() Runner { return runner{} }
 // child and leave exec without copying goroutines to bound.
 const waitDelay = 5 * time.Second
 
-func prepareCmd(c *exec.Cmd) {
-	setProcessGroup(c)
+func (r runner) prepareCmd(c *exec.Cmd) {
+	if r.opts.Dir != "" {
+		c.Dir = r.opts.Dir
+	}
+	setProcessGroup(c, r.opts)
 	c.WaitDelay = waitDelay
 }
 
-func (runner) Run(ctx context.Context, cmd Cmd) (string, string, error) {
+func (r runner) Run(ctx context.Context, cmd Cmd) (string, string, error) {
+	if r.opts.KillOnParentDeath && needsLockedOSThread {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+	}
 	c := exec.CommandContext(ctx, cmd.Name, cmd.Args...)
-	prepareCmd(c)
+	r.prepareCmd(c)
 	var outBuf, errBuf bytes.Buffer
 	c.Stdout = &outBuf
 	c.Stderr = &errBuf
-	err := c.Run()
+	if err := c.Start(); err != nil {
+		return "", "", err
+	}
+	if r.opts.KillOnParentDeath {
+		attachChildToJob(c)
+	}
+	if r.opts.OnStart != nil && c.Process != nil {
+		r.opts.OnStart(c.Process.Pid)
+	}
+	err := c.Wait()
 	return outBuf.String(), errBuf.String(), err
 }
 
-func (runner) RunStreaming(ctx context.Context, cmd Cmd, onStdout, onStderr func(line string)) (int, error) {
+func (r runner) RunStreaming(ctx context.Context, cmd Cmd, onStdout, onStderr func(line string)) (int, error) {
+	if r.opts.KillOnParentDeath && needsLockedOSThread {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+	}
 	c := exec.CommandContext(ctx, cmd.Name, cmd.Args...)
-	prepareCmd(c)
+	r.prepareCmd(c)
 
 	// The child's output is routed through io.Pipes rather than
 	// StdoutPipe/StderrPipe. StdoutPipe would pass the pipe write-end to
@@ -212,6 +250,12 @@ func (runner) RunStreaming(ctx context.Context, cmd Cmd, onStdout, onStderr func
 			errW.Close()
 		}
 		return 0, err
+	}
+	if r.opts.KillOnParentDeath {
+		attachChildToJob(c)
+	}
+	if r.opts.OnStart != nil && c.Process != nil {
+		r.opts.OnStart(c.Process.Pid)
 	}
 
 	var wg sync.WaitGroup

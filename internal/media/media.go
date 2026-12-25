@@ -15,7 +15,20 @@ var mediaExtensions = map[string]struct{}{
 	".gif": {},
 }
 
+// TempOutputPrefix marks temporary outputs written by background jobs
+// before atomic rename to the final destination. Starting with "." also
+// hides them from dot-filtered directory listings on Unix.
+const TempOutputPrefix = ".ffwiz-tmp-"
+
+// IsTempOutputName reports whether name is a temporary background-job output.
+func IsTempOutputName(name string) bool {
+	return strings.HasPrefix(filepath.Base(name), TempOutputPrefix)
+}
+
 func IsMediaFile(path string) bool {
+	if IsTempOutputName(path) {
+		return false
+	}
 	_, ok := mediaExtensions[strings.ToLower(filepath.Ext(path))]
 	return ok
 }
