@@ -81,3 +81,21 @@ func TestJoinArgsRoundTripsBothQuotes(t *testing.T) {
 		t.Fatalf("round trip = %q, %v", got, err)
 	}
 }
+
+// The VAAPI speed setting is offered and applied on Intel only.
+func TestVAAPISpeedIsIntelOnly(t *testing.T) {
+	runner := hwProbeRunner{listed: allListed, ok: "hevc_vaapi"}
+	for _, intel := range []bool{true, false} {
+		env := linuxEnv(nil)
+		env.intel = intel
+		caps := detectEncoders(context.Background(), runner, env)
+		v := caps.adapt(ffx.DefaultVideoSettings("hevc_vaapi"))
+		if v.SpeedDial != intel {
+			t.Fatalf("intel=%v: SpeedDial = %v", intel, v.SpeedDial)
+		}
+		p := newVideoPanel("", caps, ffx.ColorProps{}, v)
+		if got := slices.Contains(p.fields(), "speed"); got != intel {
+			t.Fatalf("intel=%v: speed row shown = %v", intel, got)
+		}
+	}
+}

@@ -121,7 +121,7 @@ func (c encoderCaps) canTenBit(name string) bool {
 }
 
 // adapt keeps the settings within what the encoder can do here: the bit depth,
-// and whether frames may stay on the GPU.
+// whether frames may stay on the GPU, and whether it takes a speed setting.
 func (c encoderCaps) adapt(v ffx.VideoSettings) ffx.VideoSettings {
 	st, ok := c[v.Encoder]
 	if !ok {
@@ -131,6 +131,7 @@ func (c encoderCaps) adapt(v ffx.VideoSettings) ffx.VideoSettings {
 		v.BitDepth = 8
 	}
 	v.NoGPUFrames = st.noGPUFrames
+	v.SpeedDial = st.speedDial
 	return v
 }
 

@@ -102,7 +102,8 @@ type VideoEncoder struct {
 	HigherIsBetter bool
 	levels         [5]int
 	// Speeds lists the accepted speed values from fastest to slowest; empty
-	// when the encoder has no speed dial. SpeedName is its flag.
+	// when the encoder has no speed dial. SpeedName is its flag. VAAPI's are
+	// names for compression_level and apply only with VideoSettings.SpeedDial.
 	Speeds       []string
 	SpeedName    string
 	DefaultSpeed string
@@ -121,6 +122,18 @@ func (e VideoEncoder) Value(l QualityLevel) int {
 var nvencSpeeds = []string{"p1", "p2", "p3", "p4", "p5", "p6", "p7"}
 
 var x26xSpeeds = []string{"ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower"}
+
+// vaapiSpeeds: "fast" is vaapiFastLevel, "balanced" leaves the driver's own.
+var vaapiSpeeds = []string{"fast", "balanced"}
+
+// vaapiFastLevel is the fastest compression_level of Intel's driver; Mesa
+// reads the number as bit flags instead.
+//
+// The HEVC defaults are the fast ones: on an N150, "fast" VAAPI and "veryfast"
+// Quick Sync encoded 30-60% faster than the drivers' own choices at the same
+// VMAF, for up to 10% more size at low quality levels. H.264 gained only
+// 10-15% and lost about one VMAF point, so it keeps the slower defaults.
+const vaapiFastLevel = "7"
 
 // The levels aim at the same visual quality across encoders, anchored on
 // libx264's CRF values. libx265, libsvtav1, VAAPI and QSV were matched by
@@ -144,13 +157,13 @@ var videoEncoders = []VideoEncoder{
 		levels: [5]int{6, 10, 14, 18, 28}, Speeds: []string{"5", "4", "3", "2", "1", "0"}, SpeedName: "cpu-used", DefaultSpeed: "2"},
 
 	{Name: "h264_vaapi", Codec: CodecH264, Engine: EngineVAAPI, QualityName: "qp", MinValue: 1, MaxValue: 51,
-		levels: [5]int{20, 23, 27, 29, 36}},
+		levels: [5]int{20, 23, 27, 29, 36}, Speeds: vaapiSpeeds, SpeedName: "compression_level", DefaultSpeed: "balanced"},
 	{Name: "hevc_vaapi", Codec: CodecHEVC, Engine: EngineVAAPI, QualityName: "qp", MinValue: 1, MaxValue: 51,
-		levels: [5]int{20, 23, 27, 29, 36}, TenBit: true},
+		levels: [5]int{20, 23, 27, 29, 36}, Speeds: vaapiSpeeds, SpeedName: "compression_level", DefaultSpeed: "fast", TenBit: true},
 	{Name: "h264_qsv", Codec: CodecH264, Engine: EngineQSV, QualityName: "global_quality", MinValue: 1, MaxValue: 51,
 		levels: [5]int{22, 25, 29, 31, 39}, Speeds: []string{"veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"}, SpeedName: "preset", DefaultSpeed: "medium"},
 	{Name: "hevc_qsv", Codec: CodecHEVC, Engine: EngineQSV, QualityName: "global_quality", MinValue: 1, MaxValue: 51,
-		levels: [5]int{16, 20, 24, 27, 35}, Speeds: []string{"veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"}, SpeedName: "preset", DefaultSpeed: "medium", TenBit: true},
+		levels: [5]int{16, 20, 24, 27, 35}, Speeds: []string{"veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"}, SpeedName: "preset", DefaultSpeed: "veryfast", TenBit: true},
 	{Name: "h264_nvenc", Codec: CodecH264, Engine: EngineNVENC, QualityName: "cq", MinValue: 1, MaxValue: 51,
 		levels: [5]int{18, 23, 26, 28, 34}, Speeds: nvencSpeeds, SpeedName: "preset", DefaultSpeed: "p4"},
 	{Name: "hevc_nvenc", Codec: CodecHEVC, Engine: EngineNVENC, QualityName: "cq", MinValue: 1, MaxValue: 51,
@@ -202,7 +215,10 @@ type VideoSettings struct {
 	// frames on the GPU failed its trial on this machine; the GPU may still
 	// decode, but hands the frames back to system memory.
 	NoGPUFrames bool
-	ExtraArgs   []string // appended to the output options as typed
+	// SpeedDial is set from detection where the VAAPI driver reads
+	// compression_level as a speed.
+	SpeedDial bool
+	ExtraArgs []string // appended to the output options as typed
 }
 
 // DefaultVideoSettings is the starting point for an encoder.
@@ -448,7 +464,12 @@ func videoCodecArgs(s VideoSettings, c ColorProps, index int, tagHVC1, gpuFrames
 		if speed == "" {
 			speed = e.DefaultSpeed
 		}
-		args = append(args, plain(e.SpeedName), speed)
+		switch {
+		case e.Engine != EngineVAAPI:
+			args = append(args, plain(e.SpeedName), speed)
+		case s.SpeedDial && speed == "fast":
+			args = append(args, plain(e.SpeedName), vaapiFastLevel)
+		}
 	}
 
 	switch {

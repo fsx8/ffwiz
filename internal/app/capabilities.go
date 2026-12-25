@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
@@ -30,7 +31,9 @@ type encoderStatus struct {
 	// noGPUFrames means the NVIDIA pipeline that keeps frames on the GPU
 	// failed here, so they take the detour through system memory.
 	noGPUFrames bool
-	reason      string // why it is unavailable; "" when available or irrelevant
+	// speedDial means this VAAPI encoder takes a speed setting here.
+	speedDial bool
+	reason    string // why it is unavailable; "" when available or irrelevant
 }
 
 // encoderCaps maps encoder names to their status on this machine.
@@ -68,6 +71,8 @@ type hostEnv struct {
 	// nvidia is set where an NVIDIA GPU or the NVIDIA container image shows,
 	// so that NVENC's explanation is the one worth reading.
 	nvidia bool
+	// intel is set where the VAAPI render node is an Intel GPU.
+	intel bool
 	// openDevice reports why a render node cannot be used, or nil.
 	openDevice func(path string) error
 }
@@ -76,7 +81,9 @@ func currentHost() hostEnv {
 	_, dockerErr := os.Stat("/.dockerenv")
 	_, nvidiaErr := os.Stat("/dev/nvidiactl")
 	nvidia := nvidiaErr == nil || os.Getenv("NVIDIA_DRIVER_CAPABILITIES") != ""
-	return hostEnv{goos: runtime.GOOS, container: dockerErr == nil, nvidia: nvidia, openDevice: func(path string) error {
+	vendor, _ := os.ReadFile("/sys/class/drm/" + filepath.Base(ffx.VAAPIDevice) + "/device/vendor")
+	intel := strings.TrimSpace(string(vendor)) == "0x8086"
+	return hostEnv{goos: runtime.GOOS, container: dockerErr == nil, nvidia: nvidia, intel: intel, openDevice: func(path string) error {
 		f, err := os.OpenFile(path, os.O_RDWR, 0)
 		if err != nil {
 			return err
@@ -287,6 +294,13 @@ func probeEncoders(ctx context.Context, runner execx.Runner, env hostEnv) (encod
 					_, err = run(ffx.TrialGPUFrameArgs(e, true))
 				}
 				st.noGPUFrames = err != nil
+			}
+			if st.available && e.Engine == ffx.EngineVAAPI && env.intel {
+				_, err := run(ffx.TrialSpeedArgs(e, false))
+				if err == nil && st.tenBit {
+					_, err = run(ffx.TrialSpeedArgs(e, true))
+				}
+				st.speedDial = err == nil
 			}
 			mu.Lock()
 			caps[e.Name] = st
