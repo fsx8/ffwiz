@@ -128,7 +128,11 @@ func (m *screenshotWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "timestamp":
 				return m.applyTimestamp()
 			case "output":
-				return m.run()
+				return m.run(false)
+			}
+		default:
+			if m.step == "output" && isBgKey(msg, m.out.Focused()) {
+				return m.run(true)
 			}
 		}
 		if m.step == "probing" {
@@ -183,7 +187,7 @@ func (m *screenshotWizard) probeCmd() tea.Cmd {
 	// The parent context is created before the command is returned and
 	// stored as m.probeCancel, so ctrl+c aborts the probe instead of
 	// letting it run to completion behind a quitting screen.
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	ctx, cancel := context.WithTimeout(m.cfg.baseCtx(), probeTimeout)
 	m.probeCancel = cancel
 	return func() tea.Msg {
 		defer cancel()
@@ -217,7 +221,7 @@ func (m *screenshotWizard) applyDur(msg screenshotDurMsg) (tea.Model, tea.Cmd) {
 	return m, textinput.Blink
 }
 
-func (m *screenshotWizard) run() (tea.Model, tea.Cmd) {
+func (m *screenshotWizard) run(background bool) (tea.Model, tea.Cmd) {
 	outName := strings.TrimSpace(m.out.Value())
 	if outName == "" {
 		m.err = "output file is required"
@@ -225,6 +229,10 @@ func (m *screenshotWizard) run() (tea.Model, tea.Cmd) {
 	}
 	m.err = ""
 	outPath := resolveOutputPath(filepath.Dir(m.filePath), outName)
+	if conflict := checkOutputConflict(m.cfg, outPath); conflict != "" {
+		m.err = conflict
+		return m, nil
+	}
 	if m.guard.shouldWarn(outPath) {
 		return m, nil
 	}
@@ -238,6 +246,14 @@ func (m *screenshotWizard) run() (tea.Model, tea.Cmd) {
 		ts = strconv.FormatFloat(sec, 'f', -1, 64)
 	}
 	cmd := ffx.BuildScreenshotCmd(m.filePath, ts, outPath)
+	if background {
+		bgCmd, errMsg := launchSingleBackground(m.cfg, "Taking screenshot…", m.filePath, outPath, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, noProgressTotal)
+		if errMsg != "" {
+			m.err = errMsg
+			return m, nil
+		}
+		return m, bgCmd
+	}
 	// A single-frame grab has no meaningful output length: pin an
 	// indeterminate progress indicator (and skip the duration probe,
 	// which would also misread the input-side -ss as a trim).
@@ -259,7 +275,7 @@ func (m *screenshotWizard) View() string {
 				"Enter to continue • Esc to go back • q to quit"))
 	case "output":
 		warnLine := renderWarnLine(m.guard)
-		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + "\n\nEnter to run • Esc to go back • q to quit")
+		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + "\n\nEnter to run • Ctrl+B background • Esc to go back • q to quit")
 	default:
 		return m.style.Render(m.formatList.View() + "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
 			"Enter to select format • Esc to go back • q to quit"))

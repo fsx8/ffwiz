@@ -47,6 +47,7 @@ type hdrWarner struct {
 	audioStreams     int
 	audioBitrateKbps int
 	cancel           context.CancelFunc // aborts the in-flight probe (set by begin)
+	baseCtx          context.Context    // parent context for shutdown cancellation
 	seq              int                // increments per begin; results carry it (see hdrProbeMsg)
 }
 
@@ -67,7 +68,11 @@ func (h *hdrWarner) begin(prober ffprobe.Prober, path string, noteFor func(ffpro
 	h.audioStreams, h.audioBitrateKbps = 0, 0
 	h.seq++
 	seq := h.seq
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	parent := h.baseCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, probeTimeout)
 	h.cancel = cancel
 	return func() tea.Msg {
 		defer cancel()

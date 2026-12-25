@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"os"
 
 	"github.com/charmbracelet/bubbles/list"
@@ -25,10 +26,17 @@ type mainMenuModel struct {
 }
 
 func newMainMenu(cfg Config) *mainMenuModel {
+	bgDesc := "View progress, logs, cancel, retry, and queue settings"
+	if cfg.Store != nil {
+		if active, err := cfg.Store.ActiveJobs(); err == nil && len(active) > 0 {
+			bgDesc = fmt.Sprintf("%d active — %s", len(active), bgDesc)
+		}
+	}
 	items := []list.Item{
 		menuItem{title: "Process a Single Media File", desc: "Inspect, trim, extract audio, modify tracks", kind: "single"},
 		menuItem{title: "Join Multiple Videos", desc: "Concatenate multiple videos (handles res/sample rate)", kind: "join"},
 		menuItem{title: "Batch Convert Directory", desc: "Convert all media files in a folder", kind: "batch"},
+		menuItem{title: "Background Jobs", desc: bgDesc, kind: "jobs"},
 		menuItem{title: "Exit", desc: "", kind: "exit"},
 	}
 	l := list.New(items, list.NewDefaultDelegate(), 0, 0)
@@ -73,6 +81,8 @@ func (m *mainMenuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, push(newJoinWizard(m.cfg, workingDir()))
 				case "batch":
 					return m, push(newBatchWizard(m.cfg, workingDir()))
+				case "jobs":
+					return m, push(newJobsScreen(m.cfg))
 				case "exit":
 					return m, tea.Quit
 				}

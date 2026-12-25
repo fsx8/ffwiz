@@ -109,7 +109,7 @@ func (m *extractAudioWizard) Init() tea.Cmd {
 		if m.cfg.Prober == nil {
 			return audioCheckDoneMsg{err: errors.New("ffprobe unavailable")}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+		ctx, cancel := context.WithTimeout(m.cfg.baseCtx(), probeTimeout)
 		defer cancel()
 		res, err := m.cfg.Prober.Probe(ctx, m.filePath)
 		if err != nil || res == nil {
@@ -231,44 +231,11 @@ func (m *extractAudioWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.out.Focus()
 				return m, textinput.Blink
 			case "output":
-				fi, ok := m.formatList.SelectedItem().(extractFormatItem)
-				if !ok {
-					return m, nil
-				}
-				outName := strings.TrimSpace(m.out.Value())
-				if outName == "" {
-					m.err = "output file is required"
-					return m, nil
-				}
-				outPath := resolveOutputPath(filepath.Dir(m.filePath), outName)
-				tr, hasTrack := m.selectedTrack()
-				streamIdx := -1
-				if hasTrack {
-					streamIdx = tr.view.Track.Index
-				}
-				if fi.key == "copy" && hasTrack && !ffx.CanCopyAudioToOutput(tr.view.Track.Codec, outPath) {
-					nativeExt := ffx.CopyAudioExtFor(tr.view.Track.Codec)
-					m.err = fmt.Sprintf("cannot stream-copy %s into %s — use .%s or pick a re-encode format",
-						sanitizeDisplay(tr.view.Track.Codec), sanitizeDisplay(filepath.Ext(outPath)), nativeExt)
-					m.guard.armedFor = ""
-					return m, nil
-				}
-				m.err = ""
-				// -y is passed to ffmpeg; make overwriting explicit.
-				if m.guard.shouldWarn(outPath) {
-					return m, nil
-				}
-				// WAV keeps the source bit depth instead of always
-				// truncating to 16-bit PCM.
-				codec := ""
-				if fi.key == "wav" && hasTrack {
-					codec = ffx.WavCodecForDepth(tr.bits, tr.sampleFmt)
-				}
-				cmd := ffx.BuildExtractAudioCmd(m.filePath, fi.key, outPath, streamIdx, codec)
-				if m.dur > 0 {
-					return m, push(newExecScreen(m.cfg, "Extracting audio…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(m.dur*float64(time.Second))))
-				}
-				return m, push(newExecScreen(m.cfg, "Extracting audio…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
+				return m.launchExtract(false)
+			}
+		default:
+			if m.mode == "output" && isBgKey(msg, m.out.Focused()) {
+				return m.launchExtract(true)
 			}
 		}
 	}
@@ -327,6 +294,63 @@ func (m *extractAudioWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 }
 
+func (m *extractAudioWizard) launchExtract(background bool) (tea.Model, tea.Cmd) {
+	fi, ok := m.formatList.SelectedItem().(extractFormatItem)
+	if !ok {
+		return m, nil
+	}
+	outName := strings.TrimSpace(m.out.Value())
+	if outName == "" {
+		m.err = "output file is required"
+		return m, nil
+	}
+	outPath := resolveOutputPath(filepath.Dir(m.filePath), outName)
+	if conflict := checkOutputConflict(m.cfg, outPath); conflict != "" {
+		m.err = conflict
+		return m, nil
+	}
+	tr, hasTrack := m.selectedTrack()
+	streamIdx := -1
+	if hasTrack {
+		streamIdx = tr.view.Track.Index
+	}
+	if fi.key == "copy" && hasTrack && !ffx.CanCopyAudioToOutput(tr.view.Track.Codec, outPath) {
+		nativeExt := ffx.CopyAudioExtFor(tr.view.Track.Codec)
+		m.err = fmt.Sprintf("cannot stream-copy %s into %s — use .%s or pick a re-encode format",
+			sanitizeDisplay(tr.view.Track.Codec), sanitizeDisplay(filepath.Ext(outPath)), nativeExt)
+		m.guard.armedFor = ""
+		return m, nil
+	}
+	m.err = ""
+	// -y is passed to ffmpeg; make overwriting explicit.
+	if m.guard.shouldWarn(outPath) {
+		return m, nil
+	}
+	// WAV keeps the source bit depth instead of always
+	// truncating to 16-bit PCM.
+	codec := ""
+	if fi.key == "wav" && hasTrack {
+		codec = ffx.WavCodecForDepth(tr.bits, tr.sampleFmt)
+	}
+	cmd := ffx.BuildExtractAudioCmd(m.filePath, fi.key, outPath, streamIdx, codec)
+	expected := time.Duration(0)
+	if m.dur > 0 {
+		expected = time.Duration(m.dur * float64(time.Second))
+	}
+	if background {
+		bgCmd, errMsg := launchSingleBackground(m.cfg, "Extracting audio…", m.filePath, outPath, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected)
+		if errMsg != "" {
+			m.err = errMsg
+			return m, nil
+		}
+		return m, bgCmd
+	}
+	if expected > 0 {
+		return m, push(newExecScreen(m.cfg, "Extracting audio…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
+	}
+	return m, push(newExecScreen(m.cfg, "Extracting audio…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
+}
+
 func (m *extractAudioWizard) View() string {
 	if m.loading {
 		return m.style.Render(m.spin.View() + " Checking for audio…\n\nEsc to go back • q to quit")
@@ -347,7 +371,7 @@ func (m *extractAudioWizard) View() string {
 		if fi, ok := m.formatList.SelectedItem().(extractFormatItem); ok && fi.key == "copy" {
 			noteLine = "\n" + muted.Render("Lossless stream copy (-c:a copy); incompatible extensions are rejected.")
 		}
-		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + noteLine + "\n\nEnter to run • Esc to go back • q to quit")
+		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + noteLine + "\n\nEnter to run • Ctrl+B background • Esc to go back • q to quit")
 	default:
 		return m.style.Render(m.formatList.View() + "\n" + muted.Render("Enter to select format • Esc to go back • q to quit"))
 	}

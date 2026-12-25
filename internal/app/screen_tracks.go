@@ -160,9 +160,9 @@ func newAddList() list.Model {
 }
 
 func (m *tracksWizard) Init() tea.Cmd {
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	ctx, cancel := context.WithTimeout(m.cfg.baseCtx(), probeTimeout)
 	m.probeCancel = cancel
-	capsCtx, capsCancel := context.WithCancel(context.Background())
+	capsCtx, capsCancel := context.WithCancel(m.cfg.baseCtx())
 	m.capsCancel = capsCancel
 	var detect tea.Cmd
 	if !m.capsReady {
@@ -383,22 +383,9 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if km, ok := msg.(tea.KeyMsg); ok {
 			switch km.String() {
 			case "y", "enter":
-				outPath := m.outputPath()
-				// -y is passed to ffmpeg; make overwriting explicit.
-				if m.guard.shouldWarn(outPath) {
-					return m, nil
-				}
-				tracks := make([]ffx.Track, 0, len(m.tracks))
-				for _, tv := range m.tracks {
-					tracks = append(tracks, tv.Track)
-				}
-				cmd := ffx.BuildInteractiveConvertCmd(m.filePath, outPath, tracks, m.builtActions())
-				if cmd == nil {
-					m.err = "all tracks are removed; nothing to output"
-					m.step = "tracks"
-					return m, nil
-				}
-				return m, push(newExecScreen(m.cfg, "Converting…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, m.dur))
+				return m.launchTracks(false)
+			case "b", "ctrl+b":
+				return m.launchTracks(true)
 			case "c":
 				return m, copyCommandCmd(m.cfg, m.previewCommand())
 			case "n":
@@ -412,6 +399,37 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	return m, nil
+}
+
+func (m *tracksWizard) launchTracks(background bool) (tea.Model, tea.Cmd) {
+	outPath := m.outputPath()
+	if conflict := checkOutputConflict(m.cfg, outPath); conflict != "" {
+		m.err = conflict
+		return m, nil
+	}
+	// -y is passed to ffmpeg; make overwriting explicit.
+	if m.guard.shouldWarn(outPath) {
+		return m, nil
+	}
+	tracks := make([]ffx.Track, 0, len(m.tracks))
+	for _, tv := range m.tracks {
+		tracks = append(tracks, tv.Track)
+	}
+	cmd := ffx.BuildInteractiveConvertCmd(m.filePath, outPath, tracks, m.builtActions())
+	if cmd == nil {
+		m.err = "all tracks are removed; nothing to output"
+		m.step = "tracks"
+		return m, nil
+	}
+	if background {
+		bgCmd, errMsg := launchSingleBackground(m.cfg, "Converting…", m.filePath, outPath, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, m.dur)
+		if errMsg != "" {
+			m.err = errMsg
+			return m, nil
+		}
+		return m, bgCmd
+	}
+	return m, push(newExecScreen(m.cfg, "Converting…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, m.dur))
 }
 
 func (m *tracksWizard) updateTracksStep(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -824,7 +842,7 @@ func (m *tracksWizard) probeAddCmd(path string) tea.Cmd {
 	m.err = ""
 	m.addSeq++
 	seq := m.addSeq
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	ctx, cancel := context.WithTimeout(m.cfg.baseCtx(), probeTimeout)
 	m.addCancel = cancel
 	return func() tea.Msg {
 		if m.cfg.Prober == nil {
@@ -1181,7 +1199,7 @@ func (m *tracksWizard) View() string {
 		if m.copyStatus != "" {
 			copyLine = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Render(sanitizeDisplay(m.copyStatus))
 		}
-		return m.style.Render("Generated command:\n\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(sanitizeDisplay(cmdStr)) + errLine + warnLine + copyLine + "\n\nEnter/Y to run • C copy cmd • N to cancel • Esc to go back • q to quit")
+		return m.style.Render("Generated command:\n\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(sanitizeDisplay(cmdStr)) + errLine + warnLine + copyLine + "\n\nEnter/Y to run • b background • C copy cmd • N to cancel • Esc to go back • q to quit")
 	default:
 		return m.style.Render(m.tracksView())
 	}

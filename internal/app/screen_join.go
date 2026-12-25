@@ -22,6 +22,7 @@ import (
 	"github.com/fsx8/ffwiz/internal/execx"
 	ffx "github.com/fsx8/ffwiz/internal/ffmpeg"
 	"github.com/fsx8/ffwiz/internal/ffprobe"
+	"github.com/fsx8/ffwiz/internal/jobs"
 	"github.com/fsx8/ffwiz/internal/media"
 )
 
@@ -281,6 +282,10 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 			}
+		case "b", "ctrl+b":
+			if m.step == "confirm" {
+				return m.launchJoin(true)
+			}
 		case "enter":
 			if filtering {
 				break // let the list apply the filter
@@ -312,47 +317,7 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.step = "probing"
 				return m, tea.Batch(m.spin.Tick, m.probeCmd(m.selectedPaths()))
 			case "confirm":
-				if m.enc.spec.video && !m.enc.capsReady {
-					m.err = capsPendingMsg
-					return m, nil
-				}
-				outPath := m.outputPath()
-				// -y is passed to ffmpeg; make overwriting explicit.
-				if m.guard.shouldWarn(outPath) {
-					return m, nil
-				}
-				// The probe already measured every input: pin the
-				// summed duration as the progress total instead of
-				// re-probing every -i file in the exec screen.
-				var totalSec float64
-				for _, in := range m.inputs {
-					if in.DurationSec > 0 {
-						totalSec += in.DurationSec
-					}
-				}
-				expected := time.Duration(totalSec * float64(time.Second))
-				if ffx.CanLosslessJoin(m.inputs, outPath) {
-					listFile, err := os.CreateTemp("", "ffwiz-concat-*.txt")
-					if err == nil {
-						concatContent := ffx.FormatConcatList(m.absInputPaths())
-						_, werr := listFile.WriteString(concatContent)
-						cerr := listFile.Close()
-						if werr == nil && cerr == nil {
-							listPath := listFile.Name()
-							hasAudio := len(m.inputs) > 0 && m.inputs[0].HasAudio
-							cmd := ffx.BuildLosslessJoinCmd(listPath, outPath, hasAudio)
-							copyScript := m.previewCommand(outPath)
-							steps := []seqExecStep{
-								{title: "Joining videos (lossless copy)…", cmd: execx.Cmd{Name: "ffmpeg", Args: cmd.Args}},
-							}
-							cleanup := func() { _ = os.Remove(listPath) }
-							return m, push(newSeqExecScreen(m.cfg, steps, expected, cleanup, copyScript))
-						}
-						_ = os.Remove(listFile.Name())
-					}
-				}
-				cmd := ffx.BuildJoinCmd(m.inputs, outPath, m.encodeTarget(outPath))
-				return m, push(newExecScreen(m.cfg, "Joining videos…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
+				return m.launchJoin(false)
 			}
 		}
 	}
@@ -369,6 +334,75 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	m.list, cmd = m.list.Update(msg)
 	return m, cmd
+}
+
+func (m *joinWizard) launchJoin(background bool) (tea.Model, tea.Cmd) {
+	if m.enc.spec.video && !m.enc.capsReady {
+		m.err = capsPendingMsg
+		return m, nil
+	}
+	outPath := m.outputPath()
+	if conflict := checkOutputConflict(m.cfg, outPath); conflict != "" {
+		m.err = conflict
+		return m, nil
+	}
+	// -y is passed to ffmpeg; make overwriting explicit.
+	if m.guard.shouldWarn(outPath) {
+		return m, nil
+	}
+	// The probe already measured every input: pin the
+	// summed duration as the progress total instead of
+	// re-probing every -i file in the exec screen.
+	var totalSec float64
+	for _, in := range m.inputs {
+		if in.DurationSec > 0 {
+			totalSec += in.DurationSec
+		}
+	}
+	expected := time.Duration(totalSec * float64(time.Second))
+	inputLabel := fmt.Sprintf("%d videos", len(m.inputs))
+	if ffx.CanLosslessJoin(m.inputs, outPath) {
+		listFile, err := os.CreateTemp("", "ffwiz-concat-*.txt")
+		if err == nil {
+			concatContent := ffx.FormatConcatList(m.absInputPaths())
+			_, werr := listFile.WriteString(concatContent)
+			cerr := listFile.Close()
+			if werr == nil && cerr == nil {
+				listPath := listFile.Name()
+				hasAudio := len(m.inputs) > 0 && m.inputs[0].HasAudio
+				cmd := ffx.BuildLosslessJoinCmd(listPath, outPath, hasAudio)
+				copyScript := m.previewCommand(outPath)
+				if background {
+					planSteps := []jobs.PlanStep{
+						{Title: "Joining videos (lossless copy)…", Cmd: execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, ExpectedSec: expected.Seconds(), WritesOutput: true},
+					}
+					bgCmd, errMsg := launchSequenceBackground(m.cfg, "Joining videos (lossless copy)…", inputLabel, outPath, planSteps, []string{listPath}, copyScript)
+					if errMsg != "" {
+						_ = os.Remove(listPath)
+						m.err = errMsg
+						return m, nil
+					}
+					return m, bgCmd
+				}
+				steps := []seqExecStep{
+					{title: "Joining videos (lossless copy)…", cmd: execx.Cmd{Name: "ffmpeg", Args: cmd.Args}},
+				}
+				cleanup := func() { _ = os.Remove(listPath) }
+				return m, push(newSeqExecScreen(m.cfg, steps, expected, cleanup, copyScript))
+			}
+			_ = os.Remove(listFile.Name())
+		}
+	}
+	cmd := ffx.BuildJoinCmd(m.inputs, outPath, m.encodeTarget(outPath))
+	if background {
+		bgCmd, errMsg := launchSingleBackground(m.cfg, "Joining videos…", inputLabel, outPath, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected)
+		if errMsg != "" {
+			m.err = errMsg
+			return m, nil
+		}
+		return m, bgCmd
+	}
+	return m, push(newExecScreen(m.cfg, "Joining videos…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
 }
 
 func (m *joinWizard) View() string {
@@ -435,7 +469,7 @@ func (m *joinWizard) confirmView() string {
 		sb.WriteString("\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Render(sanitizeDisplay(m.copyStatus)))
 	}
 	sb.WriteString("\n\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
-		"Enter to run • c copy cmd • "+m.confirmHint(lossless)+"Esc to go back • q to quit"))
+		"Enter to run • b background • c copy cmd • "+m.confirmHint(lossless)+"Esc to go back • q to quit"))
 	return sb.String()
 }
 
@@ -564,7 +598,7 @@ func (m *joinWizard) probeCmd(selected []string) tea.Cmd {
 	// m.probeCancel); each individual probe gets its own
 	// probeTimeout budget underneath it, so joining many files on
 	// slow storage is not failed by one shared deadline.
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(m.cfg.baseCtx())
 	m.probeCancel = cancel
 	return func() tea.Msg {
 		defer cancel()

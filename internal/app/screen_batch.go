@@ -2,13 +2,9 @@ package app
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/list"
@@ -16,9 +12,9 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/fsx8/ffwiz/internal/execx"
 	ffx "github.com/fsx8/ffwiz/internal/ffmpeg"
 	"github.com/fsx8/ffwiz/internal/ffprobe"
+	"github.com/fsx8/ffwiz/internal/jobs"
 	"github.com/fsx8/ffwiz/internal/media"
 )
 
@@ -334,7 +330,7 @@ type batchRunModel struct {
 func newBatchRun(cfg Config, dir, format string, quality ffx.BatchVideoQuality) *batchRunModel {
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(cfg.baseCtx())
 	files, existingNames, _ := media.ListMediaFilesAndNames(dir)
 	m := &batchRunModel{
 		cfg:        cfg,
@@ -453,30 +449,6 @@ func dedupeBatchOutputName(canonical string, used map[string]bool) string {
 	}
 }
 
-// snapshotOutput reports whether path exists and its modification time,
-// taken before a conversion starts so a failed run can tell whether it
-// created or touched the file (see removePartialBatchOutput).
-func snapshotOutput(path string) (bool, time.Time) {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return false, time.Time{}
-	}
-	return true, fi.ModTime()
-}
-
-// removePartialBatchOutput deletes a batch output a failed conversion
-// created or modified, leaving pre-existing untouched files alone.
-func removePartialBatchOutput(path string, existed bool, modTime time.Time) {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return
-	}
-	if existed && fi.ModTime().Equal(modTime) {
-		return
-	}
-	_ = os.Remove(path)
-}
-
 func (m *batchRunModel) close() { m.enc.cancelDetect() }
 
 func (m *batchRunModel) Init() tea.Cmd {
@@ -557,8 +529,43 @@ func (m *batchRunModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.err = capsPendingMsg
 					return m, nil
 				}
+				if conflict := checkBatchConflict(m.cfg, m.dir, m.format); conflict != "" {
+					m.err = conflict
+					return m, nil
+				}
 				m.err = ""
 				return m, m.start()
+			case "b", "ctrl+b":
+				if m.enc.spec.video && !m.enc.capsReady {
+					m.err = capsPendingMsg
+					return m, nil
+				}
+				bp := jobs.BatchPlan{
+					Dir:     m.dir,
+					Format:  m.format,
+					Quality: m.quality,
+					Files:   m.files,
+					Workers: m.workers,
+				}
+				if m.enc.spec.video {
+					bp.HasVideoEncode = true
+					v := m.enc.chosenVideo(m.sampleOutput())
+					bp.Video = &v
+				}
+				if m.enc.spec.audio {
+					a := m.enc.chosenAudio()
+					if a.Codec != audioCopy {
+						bp.HasAudioEncode = true
+						bp.Audio = &a
+					}
+				}
+				cmd, errMsg := launchBatchBackground(m.cfg, bp)
+				if errMsg != "" {
+					m.err = errMsg
+					return m, nil
+				}
+				m.err = ""
+				return m, cmd
 			}
 			return m, nil
 		}
@@ -742,7 +749,7 @@ func (m *batchRunModel) preflightView() string {
 		sb.WriteString(renderErrLine(m.err))
 	}
 	sb.WriteString("\n\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
-		"Enter to start • "+m.enc.hint()+"Esc to go back • q to quit"))
+		"Enter to start • b background • "+m.enc.hint()+"Esc to go back • q to quit"))
 	return sb.String()
 }
 
@@ -779,422 +786,78 @@ func skipsConversion(format string, quality ffx.BatchVideoQuality) bool {
 }
 
 // batchConcurrency returns the worker count for a batch conversion.
-// Single-threaded or I/O-bound workloads (stream copy, audio encoders, GIF)
-// scale cleanly across up to 4 workers; multi-threaded video re-encodes
-// saturate cores on their own and run 1 at a time (2 on 8+ core hosts).
 func batchConcurrency(format string, quality ffx.BatchVideoQuality) int {
-	cpus := runtime.NumCPU()
-	if cpus < 1 {
-		cpus = 1
-	}
-	if quality == ffx.QualitySame || isAudioFormat(format) || format == "gif" {
-		if cpus > 4 {
-			return 4
-		}
-		return cpus
-	}
-	if cpus >= 8 {
-		return 2
-	}
-	return 1
+	return jobs.BatchConcurrency(format, quality)
 }
 
-// gifSinglePassMaxDur bounds the single-pass split+palettegen+paletteuse GIF
-// optimization so long videos fall back to the memory-bounded two-pass flow.
-const gifSinglePassMaxDur = 60 * time.Second
-
-// runBatchCmd converts every media file in the directory using a bounded
-// worker pool. Files that cannot have the target format (e.g. audio-only files
-// for video targets), that already have it (without an explicit quality preset),
-// or that are the tool's own earlier batch outputs are skipped; failures are
-// logged with the ffmpeg stderr for diagnosis.
+// runBatchCmd converts every media file in the directory using the shared
+// UI-free jobs.RunBatch implementation.
 func (m *batchRunModel) runBatchCmd() tea.Cmd {
 	cfg := m.cfg
-	dir := m.dir
-	format := m.format
-	quality := m.quality
+	plan := jobs.BatchPlan{
+		Dir:     m.dir,
+		Format:  m.format,
+		Quality: m.quality,
+		Files:   m.files,
+		Workers: m.workers,
+	}
 	probeT := m.probeT
 	if probeT <= 0 {
 		probeT = probeTimeout
 	}
-	prefetched := m.files
-	workerOverride := m.workers
 	// A snapshot: each file gets the choice resolved for its own color format.
 	choice := m.enc
+	m.cfg.teardownAdd()
 	return func() tea.Msg {
+		defer m.cfg.teardownDone()
 		defer close(m.exitCh) // quitters wait on this before the process exits
-		files := prefetched
-		if files == nil {
-			var err error
-			files, err = media.ListMediaFiles(dir)
-			if err != nil {
-				return batchStatusMsg{err: err}
-			}
-		}
-		sendProg := func(p batchProgMsg) {
-			select {
-			case m.progCh <- p:
-			default:
-			}
-		}
-
-		var mu sync.Mutex
-		okCount, failCount, skippedCount, warnedCount := 0, 0, 0, 0
-		statuses := make([]string, len(files))
-		var tail []string
-		addTail := func(line string) {
-			if line == "" {
-				return
-			}
-			clean := sanitizeDisplay(line)
-			mu.Lock()
-			if len(tail) < 400 {
-				tail = append(tail, clean)
-			}
-			mu.Unlock()
-		}
-		cancelled := false
-		total := len(files)
-		if total > 0 {
-			sendProg(batchProgMsg{name: "", idx: 0, total: total})
-		}
-
-		// Pre-filter and assign deterministic output names before fanning out
-		// to workers so collision suffixes (a_2_batch.mkv) never depend on
-		// goroutine scheduling.
-		type batchJob struct {
-			idx     int
-			name    string
-			inPath  string
-			outName string
-			outPath string
-		}
-		usedOutputs := map[string]bool{}
-		jobs := make([]batchJob, 0, len(files))
-		for i, f := range files {
-			if isOwnBatchOutput(f) {
-				skippedCount++
-				statuses[i] = "skipped " + f + " (previous batch output)"
-				continue
-			}
-			if strings.TrimPrefix(strings.ToLower(filepath.Ext(f)), ".") == format && skipsConversion(format, quality) {
-				skippedCount++
-				statuses[i] = "skipped " + f + " (already " + format + ")"
-				continue
-			}
-			inPath := filepath.Join(dir, f)
-			outName := dedupeBatchOutputName(ffx.BatchOutputName(inPath, format), usedOutputs)
-			usedOutputs[outName] = true
-			jobs = append(jobs, batchJob{
-				idx:     i,
-				name:    f,
-				inPath:  inPath,
-				outName: outName,
-				outPath: filepath.Join(dir, outName),
-			})
-		}
-
-		workers := workerOverride
-		if workers <= 0 {
-			workers = batchConcurrency(format, quality)
-		}
-		if workers > len(jobs) && len(jobs) > 0 {
-			workers = len(jobs)
-		}
-		if workers < 1 {
-			workers = 1
-		}
-
-		processJob := func(job batchJob) {
-			if m.ctx.Err() != nil {
-				mu.Lock()
-				cancelled = true
-				mu.Unlock()
-				return
-			}
-			f := job.name
-			inPath := job.inPath
-			outName := job.outName
-			outPath := job.outPath
-
-			// A missing prober fails the file like an unreadable one
-			// instead of panicking mid-run. Each probe carries its own
-			// timeout so a hung ffprobe (e.g. a stale network mount)
-			// fails that one file instead of stalling the whole batch.
-			var res *ffprobe.ProbeResult
-			var perr error
-			if cfg.Prober == nil {
-				perr = errors.New("ffprobe unavailable")
-			} else {
-				pctx, pcancel := context.WithTimeout(m.ctx, probeT)
-				res, perr = cfg.Prober.Probe(pctx, inPath)
-				pcancel()
-			}
-			if perr != nil {
-				mu.Lock()
-				failCount++
-				if errors.Is(perr, context.DeadlineExceeded) {
-					statuses[job.idx] = "probe timed out " + f
-				} else {
-					statuses[job.idx] = "probe failed " + f
+		res := jobs.RunBatch(m.ctx, cfg.Runner, cfg.Prober, plan, jobs.BatchRunOptions{
+			UseTempOutput: false,
+			ProbeTimeout:  probeT,
+			ResolveEncode: func(outPath string, color ffx.ColorProps) ffx.Reencode {
+				if !choice.spec.video {
+					return ffx.Reencode{Color: color}
 				}
-				mu.Unlock()
-				if errors.Is(perr, context.DeadlineExceeded) {
-					addTail("probe timed out: " + f)
-					m.logf("batch: probe timed out for %s: %v", inPath, perr)
-				} else {
-					addTail("probe failed: " + f)
-					m.logf("batch: probe failed for %s: %v", inPath, perr)
-				}
-				return
-			}
-			hasAudio, hasVideo := res.HasAudio(), res.HasVideo()
-
-			if isAudioFormat(format) {
-				if !hasAudio {
-					mu.Lock()
-					skippedCount++
-					statuses[job.idx] = "skipped " + f + " (no audio)"
-					mu.Unlock()
-					return
-				}
-			} else if !hasVideo {
-				mu.Lock()
-				skippedCount++
-				statuses[job.idx] = "skipped " + f + " (no video)"
-				mu.Unlock()
-				return
-			}
-
-			// A re-encode preset crushes HDR/10-bit sources to 8-bit SDR;
-			// count and log each one so the summary can surface the color
-			// loss and it cannot be mistaken for a failure. Stream copies
-			// (QualitySame) keep the source untouched, and audio/gif
-			// targets never carry the video into the output.
-			var encode ffx.Reencode
-			if choice.spec.video {
 				fileChoice := choice
-				if s := res.FirstVideo(); s != nil {
-					fileChoice.spec.color = colorProps(*s)
+				fileChoice.spec.color = color
+				return fileChoice.option(outPath)
+			},
+			OnProgress: func(p jobs.BatchProgress) {
+				select {
+				case m.progCh <- batchProgMsg{
+					name:  p.Name,
+					idx:   p.Idx,
+					total: p.Total,
+					stage: p.Stage,
+					pct:   p.Pct,
+					speed: p.Speed,
+				}:
+				default:
 				}
-				encode = fileChoice.option(outPath)
-			}
-			if isVideoFormat(format) && quality != ffx.QualitySame {
-				if s := res.FirstVideo(); s != nil && ffx.IsHDRVideo(s.PixFmt, s.ColorTransfer) &&
-					(encode.Video == nil || !ffx.ResolveVideoForContainer(*encode.Video, outPath).TenBit(encode.Color)) {
-					mu.Lock()
-					warnedCount++
-					mu.Unlock()
-					addTail(fmt.Sprintf("note: %s is HDR/10-bit (%s); re-encoded to 8-bit SDR", f, s.PixFmt))
-					m.logf("batch: %s is HDR/10-bit (%s, %s) and will be re-encoded to 8-bit SDR", f, s.PixFmt, s.ColorTransfer)
+			},
+			OnLog: func(line string) {
+				if cfg.Logger != nil {
+					cfg.Logger.Printf("%s", line)
 				}
-			}
-
-			outExisted, outModTime := snapshotOutput(outPath)
-
-			fileDur := time.Duration(0)
-			if d, ok := res.Duration(); ok {
-				fileDur = time.Duration(d * float64(time.Second))
-			}
-
-			stderrLog := func(line string) {
-				addTail(line)
-				if line != "" && m.cfg.Logger != nil {
-					m.cfg.Logger.Printf("%s", line)
-				}
-			}
-			newTracker := func() (*ffx.ProgressTracker, func(line string)) {
-				tr := &ffx.ProgressTracker{}
-				return tr, func(line string) {
-					if s, ok := tr.Observe(line); ok && strings.HasPrefix(strings.TrimSpace(line), "progress=") {
-						sendProg(batchProgMsg{name: f, idx: job.idx + 1, pct: s.Percent(fileDur), speed: s.Speed})
-					}
-				}
-			}
-
-			if format == "gif" {
-				// Short clips (<= 60s) use a single-pass split filtergraph so
-				// the video is decoded and Lanczos-scaled only once.
-				if fileDur > 0 && fileDur <= gifSinglePassMaxDur {
-					_, onProg := newTracker()
-					args := ffx.AddProgressArgs(ffx.BuildGifSinglePassCmd(inPath, outPath).Args)
-					if exitCode, err := cfg.Runner.RunStreaming(m.ctx, execx.Cmd{Name: "ffmpeg", Args: args}, onProg, stderrLog); err != nil {
-						if exitCode != 0 {
-							removePartialBatchOutput(outPath, outExisted, outModTime)
-						}
-						mu.Lock()
-						failCount++
-						statuses[job.idx] = "failed gif for " + f
-						if m.ctx.Err() != nil {
-							cancelled = true
-						}
-						mu.Unlock()
-						m.logf("batch: gif conversion failed for %s: %v", inPath, err)
-						return
-					}
-					mu.Lock()
-					okCount++
-					statuses[job.idx] = "converted " + f + " -> " + outName
-					mu.Unlock()
-					return
-				}
-
-				// Longer or unknown-duration clips use the memory-bounded
-				// two-pass palette flow.
-				paletteFile, terr := os.CreateTemp(dir, "palette_*.png")
-				if terr != nil {
-					mu.Lock()
-					failCount++
-					statuses[job.idx] = "failed palette for " + f
-					mu.Unlock()
-					m.logf("batch: palette temp file failed for %s: %v", inPath, terr)
-					return
-				}
-				palette := paletteFile.Name()
-				_ = paletteFile.Close()
-				removePalette := func() { _ = os.Remove(palette) }
-				sendProg(batchProgMsg{name: f, idx: job.idx + 1, stage: "palette"})
-				_, onProg := newTracker()
-				args := ffx.AddProgressArgs(ffx.BuildGifPaletteCmd(inPath, palette).Args)
-				if _, err := cfg.Runner.RunStreaming(m.ctx, execx.Cmd{Name: "ffmpeg", Args: args}, onProg, stderrLog); err != nil {
-					removePalette()
-					mu.Lock()
-					failCount++
-					statuses[job.idx] = "failed palette for " + f
-					if m.ctx.Err() != nil {
-						cancelled = true
-					}
-					mu.Unlock()
-					m.logf("batch: palette generation failed for %s: %v", inPath, err)
-					return
-				}
-				_, onProg = newTracker()
-				args = ffx.AddProgressArgs(ffx.BuildGifFromPaletteCmd(inPath, palette, outPath).Args)
-				if exitCode, err := cfg.Runner.RunStreaming(m.ctx, execx.Cmd{Name: "ffmpeg", Args: args}, onProg, stderrLog); err != nil {
-					removePalette()
-					// Exit 0 with an error is ErrWaitDelay (a
-					// grandchild held the pipes): the output is
-					// complete and must survive, as in finishRun.
-					if exitCode != 0 {
-						removePartialBatchOutput(outPath, outExisted, outModTime)
-					}
-					mu.Lock()
-					failCount++
-					statuses[job.idx] = "failed gif for " + f
-					if m.ctx.Err() != nil {
-						cancelled = true
-					}
-					mu.Unlock()
-					m.logf("batch: gif conversion failed for %s: %v", inPath, err)
-					return
-				}
-				removePalette()
-				mu.Lock()
-				okCount++
-				statuses[job.idx] = "converted " + f + " -> " + outName
-				mu.Unlock()
-				return
-			}
-
-			// The copy preset adapts per target container, which needs the
-			// source stream layout the probe just delivered.
-			info := batchStreamInfo(res)
-			cmd := ffx.BuildBatchConvertCmd(inPath, outPath, format, quality, hasAudio, info, encode)
-			_, onProg := newTracker()
-			args := ffx.AddProgressArgs(cmd.Args)
-			if exitCode, err := cfg.Runner.RunStreaming(m.ctx, execx.Cmd{Name: "ffmpeg", Args: args}, onProg, stderrLog); err != nil {
-				if exitCode != 0 {
-					removePartialBatchOutput(outPath, outExisted, outModTime)
-				}
-				mu.Lock()
-				failCount++
-				statuses[job.idx] = "failed " + f
-				if m.ctx.Err() != nil {
-					cancelled = true
-				}
-				mu.Unlock()
-				m.logf("batch: conversion failed for %s: %v", inPath, err)
-				return
-			}
-			mu.Lock()
-			okCount++
-			statuses[job.idx] = "converted " + f + " -> " + outName
-			mu.Unlock()
+			},
+		})
+		return batchStatusMsg{
+			ok:        res.OK,
+			fail:      res.Fail,
+			skipped:   res.Skipped,
+			warned:    res.Warned,
+			last:      res.Last,
+			tail:      res.Tail,
+			err:       res.Err,
+			cancelled: res.Cancelled,
 		}
-
-		if workers == 1 {
-			for _, job := range jobs {
-				if m.ctx.Err() != nil {
-					cancelled = true
-					break
-				}
-				processJob(job)
-			}
-		} else {
-			jobCh := make(chan batchJob, len(jobs))
-			for _, job := range jobs {
-				jobCh <- job
-			}
-			close(jobCh)
-			var wg sync.WaitGroup
-			wg.Add(workers)
-			for w := 0; w < workers; w++ {
-				go func() {
-					defer wg.Done()
-					for job := range jobCh {
-						if m.ctx.Err() != nil {
-							mu.Lock()
-							cancelled = true
-							mu.Unlock()
-							return
-						}
-						processJob(job)
-					}
-				}()
-			}
-			wg.Wait()
-		}
-
-		last := ""
-		if cancelled {
-			last = "cancelled"
-		} else {
-			for i := len(statuses) - 1; i >= 0; i-- {
-				if statuses[i] != "" {
-					last = statuses[i]
-					break
-				}
-			}
-		}
-		return batchStatusMsg{ok: okCount, fail: failCount, skipped: skippedCount, warned: warnedCount, last: last, tail: tail, cancelled: cancelled}
 	}
 }
 
 func isAudioFormat(format string) bool {
-	switch format {
-	case "mp3", "flac", "wav":
-		return true
-	default:
-		return false
-	}
+	return jobs.IsBatchAudioFormat(format)
 }
 
-// batchStreamInfo collects the probe-derived stream layout the copy preset
-// adapts to. Video codecs follow the same order as `-map 0:V?` (playable
-// video streams in stream order — attached cover art is excluded there and
-// must be excluded here so the per-stream `-c:v:<i>` indexes stay aligned).
 func batchStreamInfo(res *ffprobe.ProbeResult) ffx.BatchStreamInfo {
-	var info ffx.BatchStreamInfo
-	for _, s := range res.VideoStreams() {
-		info.VideoCodecs = append(info.VideoCodecs, s.CodecName)
-	}
-	for _, s := range res.StreamsOfType("audio") {
-		info.AudioCodecs = append(info.AudioCodecs, s.CodecName)
-		info.AudioLayouts = append(info.AudioLayouts, s.ChannelLayout)
-		info.AudioChannels = append(info.AudioChannels, s.Channels)
-	}
-	for _, s := range res.StreamsOfType("subtitle") {
-		info.SubtitleCodecs = append(info.SubtitleCodecs, s.CodecName)
-	}
-	return info
+	return jobs.BatchStreamInfo(res)
 }

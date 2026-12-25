@@ -173,7 +173,11 @@ func (m *resizeWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "custom":
 				return m.applyCustom()
 			case "output":
-				return m.run()
+				return m.run(false)
+			}
+		default:
+			if m.step == "output" && isBgKey(msg, m.out.Focused()) {
+				return m.run(true)
 			}
 		case "tab", "down":
 			if m.step == "custom" {
@@ -278,6 +282,7 @@ func (m *resizeWizard) beginProbe(width, height int, label string) (tea.Model, t
 	m.step = "probing"
 	m.width.Blur()
 	m.height.Blur()
+	m.hdr.baseCtx = m.cfg.baseCtx()
 	return m, tea.Batch(m.spin.Tick, m.hdr.begin(m.cfg.Prober, m.filePath, hdrPreserveNoteFor))
 }
 
@@ -304,7 +309,7 @@ func (m *resizeWizard) beginOutput() (tea.Model, tea.Cmd) {
 	return m, textinput.Blink
 }
 
-func (m *resizeWizard) run() (tea.Model, tea.Cmd) {
+func (m *resizeWizard) run(background bool) (tea.Model, tea.Cmd) {
 	outName := strings.TrimSpace(m.out.Value())
 	if outName == "" {
 		m.err = "output file is required"
@@ -316,12 +321,28 @@ func (m *resizeWizard) run() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	outPath := resolveOutputPath(filepath.Dir(m.filePath), outName)
+	if conflict := checkOutputConflict(m.cfg, outPath); conflict != "" {
+		m.err = conflict
+		return m, nil
+	}
 	if m.guard.shouldWarn(outPath) {
 		return m, nil
 	}
 	cmd := ffx.BuildResizeCmd(m.filePath, m.outWidth, m.outHeight, outPath, m.hdr.layout, m.enc.option(outPath))
+	expected := time.Duration(0)
 	if m.hdr.dur > 0 {
-		return m, push(newExecScreen(m.cfg, "Resizing video…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(m.hdr.dur*float64(time.Second))))
+		expected = time.Duration(m.hdr.dur * float64(time.Second))
+	}
+	if background {
+		bgCmd, errMsg := launchSingleBackground(m.cfg, "Resizing video…", m.filePath, outPath, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected)
+		if errMsg != "" {
+			m.err = errMsg
+			return m, nil
+		}
+		return m, bgCmd
+	}
+	if expected > 0 {
+		return m, push(newExecScreen(m.cfg, "Resizing video…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
 	}
 	return m, push(newExecScreen(m.cfg, "Resizing video…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 }

@@ -17,6 +17,7 @@ import (
 
 	"github.com/fsx8/ffwiz/internal/execx"
 	ffx "github.com/fsx8/ffwiz/internal/ffmpeg"
+	"github.com/fsx8/ffwiz/internal/jobs"
 )
 
 type compressWizard struct {
@@ -212,7 +213,11 @@ func (m *compressWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "speed":
 				return m.selectSpeed()
 			case "output":
-				return m.run()
+				return m.run(false)
+			}
+		default:
+			if m.step == "output" && isBgKey(msg, m.out.Focused()) {
+				return m.run(true)
 			}
 		}
 		if m.step == "probing" {
@@ -262,6 +267,7 @@ func (m *compressWizard) selectQuality() (tea.Model, tea.Cmd) {
 func (m *compressWizard) beginProbe() (tea.Model, tea.Cmd) {
 	m.step = "probing"
 	m.probed = false
+	m.hdr.baseCtx = m.cfg.baseCtx()
 	return m, tea.Batch(m.spin.Tick, m.hdr.begin(m.cfg.Prober, m.filePath, hdrPreserveNoteFor))
 }
 
@@ -359,7 +365,7 @@ func (m *compressWizard) encodeCmd(outPath string) ffx.Cmd {
 	return ffx.BuildEncodeCmd(m.filePath, outPath, *choice.Video, choice.Audio, m.hdr.layout, m.hdr.props)
 }
 
-func (m *compressWizard) run() (tea.Model, tea.Cmd) {
+func (m *compressWizard) run(background bool) (tea.Model, tea.Cmd) {
 	outName := strings.TrimSpace(m.out.Value())
 	if outName == "" {
 		m.err = "output file is required"
@@ -367,6 +373,10 @@ func (m *compressWizard) run() (tea.Model, tea.Cmd) {
 	}
 	m.err = ""
 	outPath := resolveOutputPath(filepath.Dir(m.filePath), outName)
+	if conflict := checkOutputConflict(m.cfg, outPath); conflict != "" {
+		m.err = conflict
+		return m, nil
+	}
 	if m.guard.shouldWarn(outPath) {
 		return m, nil
 	}
@@ -374,6 +384,14 @@ func (m *compressWizard) run() (tea.Model, tea.Cmd) {
 		expected := time.Duration(m.hdr.dur * float64(time.Second))
 		if !m.hdr.hasVideo {
 			cmd := ffx.BuildAudioTargetSizeCmd(m.filePath, m.plan.AudioBitrateKbps, outPath)
+			if background {
+				bgCmd, errMsg := launchSingleBackground(m.cfg, "Compressing audio…", m.filePath, outPath, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected)
+				if errMsg != "" {
+					m.err = errMsg
+					return m, nil
+				}
+				return m, bgCmd
+			}
 			return m, push(newExecScreen(m.cfg, "Compressing audio…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
 		}
 		tmpDir, err := os.MkdirTemp("", "ffwiz-passlog-*")
@@ -393,6 +411,19 @@ func (m *compressWizard) run() (tea.Model, tea.Cmd) {
 			execx.Cmd{Name: "ffmpeg", Args: cp2.Args},
 			passPlaceholder,
 		)
+		if background {
+			planSteps := []jobs.PlanStep{
+				{Title: "Compressing video (pass 1/2)…", Cmd: execx.Cmd{Name: "ffmpeg", Args: p1.Args}, ExpectedSec: expected.Seconds(), WritesOutput: false},
+				{Title: "Compressing video (pass 2/2)…", Cmd: execx.Cmd{Name: "ffmpeg", Args: p2.Args}, ExpectedSec: expected.Seconds(), WritesOutput: true},
+			}
+			bgCmd, errMsg := launchSequenceBackground(m.cfg, "Compressing video (2-pass)…", filepath.Base(m.filePath), outPath, planSteps, []string{tmpDir}, copyScript)
+			if errMsg != "" {
+				_ = os.RemoveAll(tmpDir)
+				m.err = errMsg
+				return m, nil
+			}
+			return m, bgCmd
+		}
 		steps := []seqExecStep{
 			{title: "Compressing video (pass 1/2)…", cmd: execx.Cmd{Name: "ffmpeg", Args: p1.Args}},
 			{title: "Compressing video (pass 2/2)…", cmd: execx.Cmd{Name: "ffmpeg", Args: p2.Args}},
@@ -401,8 +432,20 @@ func (m *compressWizard) run() (tea.Model, tea.Cmd) {
 		return m, push(newSeqExecScreen(m.cfg, steps, expected, cleanup, copyScript))
 	}
 	cmd := m.encodeCmd(outPath)
+	expected := time.Duration(0)
 	if m.hdr.dur > 0 {
-		return m, push(newExecScreen(m.cfg, "Compressing video…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(m.hdr.dur*float64(time.Second))))
+		expected = time.Duration(m.hdr.dur * float64(time.Second))
+	}
+	if background {
+		bgCmd, errMsg := launchSingleBackground(m.cfg, "Compressing video…", m.filePath, outPath, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected)
+		if errMsg != "" {
+			m.err = errMsg
+			return m, nil
+		}
+		return m, bgCmd
+	}
+	if expected > 0 {
+		return m, push(newExecScreen(m.cfg, "Compressing video…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
 	}
 	return m, push(newExecScreen(m.cfg, "Compressing video…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 }
@@ -451,5 +494,5 @@ func (m *compressWizard) targetOutputView() string {
 		noteLine = "\n" + styleWarn.Render(m.hdr.note)
 	}
 	return "Output file:\n\n" + m.out.View() + infoLine + renderErrLine(m.err) + renderWarnLine(m.guard) + noteLine +
-		"\n\nEnter to run • Esc to go back • q to quit"
+		"\n\nEnter to run • Ctrl+B background • Esc to go back • q to quit"
 }

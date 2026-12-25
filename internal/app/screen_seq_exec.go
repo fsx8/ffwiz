@@ -16,6 +16,7 @@ import (
 
 	"github.com/fsx8/ffwiz/internal/execx"
 	ffx "github.com/fsx8/ffwiz/internal/ffmpeg"
+	"github.com/fsx8/ffwiz/internal/jobs"
 )
 
 // seqExecStep is one ffmpeg invocation in a multi-pass run (e.g. 2-pass ABR).
@@ -80,7 +81,7 @@ type seqExecModel struct {
 func newSeqExecScreen(cfg Config, steps []seqExecStep, expectedTotal time.Duration, cleanup func(), copyText ...string) *seqExecModel {
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(cfg.baseCtx())
 	title := "Running…"
 	var cmd execx.Cmd
 	if len(steps) > 0 {
@@ -135,48 +136,47 @@ func (m *seqExecModel) Init() tea.Cmd {
 	if m.cfg.Runner == nil {
 		m.finishRun(execDoneMsg{err: errors.New("no runner configured")})
 	} else {
+		m.cfg.teardownAdd()
 		go m.runSequence()
 	}
 	return tea.Batch(m.spin.Tick, pollSeqExec(m))
 }
 
 func (m *seqExecModel) runSequence() {
-	var finalRes execDoneMsg
-	for i, step := range m.steps {
-		if m.ctx.Err() != nil {
-			finalRes = execDoneMsg{exitCode: -1, err: m.ctx.Err()}
-			break
-		}
-		m.stepCh <- seqStepStartMsg{index: i, title: step.title, cmd: step.cmd}
-		streamCmd := execx.Cmd{Name: step.cmd.Name, Args: ffx.AddProgressArgs(step.cmd.Args)}
-		if m.cfg.Logger != nil {
-			m.cfg.Logger.Printf("=== %s: %s", step.title, step.cmd.String())
-		}
-		exitCode, err := m.cfg.Runner.RunStreaming(m.ctx, streamCmd,
-			func(line string) {
-				select {
-				case m.progCh <- line:
-				default:
-				}
-			},
-			func(line string) {
-				if line != "" {
-					m.tailBuf = appendBoundedLine(m.tailBuf, line, execTailLines)
-				}
-				select {
-				case m.lineCh <- line:
-				default:
-				}
-				if m.cfg.Logger != nil {
-					m.cfg.Logger.Printf("%s", line)
-				}
-			})
-		if err != nil {
-			finalRes = execDoneMsg{exitCode: exitCode, err: err}
-			break
-		}
+	defer m.cfg.teardownDone()
+	planSteps := make([]jobs.PlanStep, len(m.steps))
+	for i, s := range m.steps {
+		planSteps[i] = jobs.PlanStep{Title: s.title, Cmd: s.cmd}
 	}
-	m.finishRun(finalRes)
+	res := jobs.RunSteps(m.ctx, m.cfg.Runner, planSteps, jobs.StepsRunOptions{
+		UseTempOutput: false,
+		FinalOutput:   m.outPath,
+		OnStepStart: func(i int, step jobs.PlanStep) {
+			m.stepCh <- seqStepStartMsg{index: i, title: step.Title, cmd: step.Cmd}
+			if m.cfg.Logger != nil {
+				m.cfg.Logger.Printf("=== %s: %s", step.Title, step.Cmd.String())
+			}
+		},
+		OnProgress: func(line string) {
+			select {
+			case m.progCh <- line:
+			default:
+			}
+		},
+		OnStderr: func(line string) {
+			if line != "" {
+				m.tailBuf = appendBoundedLine(m.tailBuf, line, execTailLines)
+			}
+			select {
+			case m.lineCh <- line:
+			default:
+			}
+			if m.cfg.Logger != nil {
+				m.cfg.Logger.Printf("%s", line)
+			}
+		},
+	})
+	m.finishRun(execDoneMsg{exitCode: res.ExitCode, err: res.Err})
 }
 
 func (m *seqExecModel) finishRun(res execDoneMsg) {

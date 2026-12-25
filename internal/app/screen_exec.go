@@ -18,6 +18,7 @@ import (
 	"github.com/fsx8/ffwiz/internal/execx"
 	ffx "github.com/fsx8/ffwiz/internal/ffmpeg"
 	ffprobe "github.com/fsx8/ffwiz/internal/ffprobe"
+	"github.com/fsx8/ffwiz/internal/jobs"
 )
 
 type execLineMsg struct{ line string }
@@ -122,7 +123,7 @@ const noProgressTotal time.Duration = -1
 func newExecScreen(cfg Config, title string, cmd execx.Cmd, expectedTotal ...time.Duration) *execModel {
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(cfg.baseCtx())
 	m := &execModel{
 		cfg:        cfg,
 		title:      title,
@@ -180,33 +181,36 @@ func (m *execModel) Init() tea.Cmd {
 		// run immediately instead.
 		m.finishRun(execDoneMsg{err: errors.New("no runner configured")})
 	} else {
+		m.cfg.teardownAdd()
 		go func() {
-			exitCode, err := m.cfg.Runner.RunStreaming(m.ctx, streamCmd,
-				func(line string) {
+			defer m.cfg.teardownDone()
+			step := jobs.PlanStep{
+				Title: m.title,
+				Cmd:   m.cmd,
+			}
+			res := jobs.RunSteps(m.ctx, m.cfg.Runner, []jobs.PlanStep{step}, jobs.StepsRunOptions{
+				UseTempOutput: false,
+				FinalOutput:   m.outPath,
+				OnProgress: func(line string) {
 					select {
 					case m.progCh <- line:
 					default:
 					}
 				},
-				func(line string) {
-					// Blank lines are never displayed (execLineMsg
-					// skips them); keeping them out of the tail keeps
-					// the done-time merge aligned.
+				OnStderr: func(line string) {
 					if line != "" {
 						m.tailBuf = appendBoundedLine(m.tailBuf, line, execTailLines)
 					}
 					select {
 					case m.lineCh <- line:
 					default:
-						// Drop if UI can't keep up; the tail above
-						// still carries the last lines to the done
-						// handler, and the log file has every line.
 					}
 					if m.cfg.Logger != nil {
 						m.cfg.Logger.Printf("%s", line)
 					}
-				})
-			m.finishRun(execDoneMsg{exitCode: exitCode, err: err})
+				},
+			})
+			m.finishRun(execDoneMsg{exitCode: res.ExitCode, err: res.Err})
 		}()
 	}
 

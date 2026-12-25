@@ -276,7 +276,11 @@ func (m *effectsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "loudnorm":
 				return m.selectLoudnorm()
 			case "output":
-				return m.run()
+				return m.runMode(false)
+			}
+		default:
+			if m.step == "output" && isBgKey(msg, m.out.Focused()) {
+				return m.runMode(true)
 			}
 		}
 		if m.step == "probing" {
@@ -402,7 +406,7 @@ func (m *effectsWizard) probeCmd() tea.Cmd {
 	if prober == nil {
 		return func() tea.Msg { return effectsAudioMsg{err: errors.New("no prober available"), seq: seq, owner: m} }
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	ctx, cancel := context.WithTimeout(m.cfg.baseCtx(), probeTimeout)
 	m.probeCancel = cancel
 	return func() tea.Msg {
 		defer cancel()
@@ -602,6 +606,10 @@ func (m *effectsWizard) outputPath() string {
 }
 
 func (m *effectsWizard) run() (tea.Model, tea.Cmd) {
+	return m.runMode(false)
+}
+
+func (m *effectsWizard) runMode(background bool) (tea.Model, tea.Cmd) {
 	outName := strings.TrimSpace(m.out.Value())
 	if outName == "" {
 		m.err = "output file is required"
@@ -613,6 +621,10 @@ func (m *effectsWizard) run() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	outPath := resolveOutputPath(filepath.Dir(m.filePath), outName)
+	if conflict := checkOutputConflict(m.cfg, outPath); conflict != "" {
+		m.err = conflict
+		return m, nil
+	}
 	if m.guard.shouldWarn(outPath) {
 		return m, nil
 	}
@@ -656,12 +668,24 @@ func (m *effectsWizard) run() (tea.Model, tea.Cmd) {
 		cmd = ffx.BuildMuteCmd(m.filePath, outPath)
 		title = "Muting audio…"
 	}
+	expected := time.Duration(0)
 	if m.videoDur > 0 {
 		expectedSec := m.videoDur
 		if m.op == "speed" && m.factor > 0 {
 			expectedSec /= m.factor
 		}
-		return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(expectedSec*float64(time.Second))))
+		expected = time.Duration(expectedSec * float64(time.Second))
+	}
+	if background {
+		bgCmd, errMsg := launchSingleBackground(m.cfg, title, m.filePath, outPath, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected)
+		if errMsg != "" {
+			m.err = errMsg
+			return m, nil
+		}
+		return m, bgCmd
+	}
+	if expected > 0 {
+		return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
 	}
 	return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 }

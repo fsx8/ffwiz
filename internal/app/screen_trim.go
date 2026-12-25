@@ -30,10 +30,11 @@ type trimKeyframesMsg struct {
 }
 
 type trimPending struct {
-	startSec float64
-	endSec   float64
-	outPath  string
-	accurate bool
+	startSec   float64
+	endSec     float64
+	outPath    string
+	accurate   bool
+	background bool
 }
 
 type trimWizard struct {
@@ -85,6 +86,7 @@ func newTrimWizard(cfg Config, filePath string) *trimWizard {
 }
 
 func (m *trimWizard) Init() tea.Cmd {
+	m.hdr.baseCtx = m.cfg.baseCtx()
 	return tea.Batch(textinput.Blink, m.enc.detect(m),
 		m.hdr.begin(m.cfg.Prober, m.filePath, hdrPreserveNoteFor))
 }
@@ -195,33 +197,11 @@ func (m *trimWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, nil
 			}
-			if m.accurate && !m.enc.capsReady {
-				m.err = capsPendingMsg
-				return m, nil
+			return m.beginTrim(false)
+		default:
+			if isBgKey(msg, textInputFocused(m.start, m.end, m.out)) {
+				return m.beginTrim(true)
 			}
-			start := strings.TrimSpace(m.start.Value())
-			end := strings.TrimSpace(m.end.Value())
-			outName := strings.TrimSpace(m.out.Value())
-			if start == "" || end == "" || outName == "" {
-				m.err = "start, end, and output are required"
-				return m, nil
-			}
-			if err := ffx.ValidateTrim(start, end); err != nil {
-				m.err = err.Error()
-				m.guard.armedFor = ""
-				return m, nil
-			}
-			m.err = ""
-			outPath := resolveOutputPath(filepath.Dir(m.filePath), outName)
-			// -y is passed to ffmpeg; make overwriting explicit.
-			if m.guard.shouldWarn(outPath) {
-				return m, nil
-			}
-			startSec, _ := ffx.ParseTimeSpec(start)
-			endSec, _ := ffx.ParseTimeSpec(end)
-			m.pending = trimPending{startSec: startSec, endSec: endSec, outPath: outPath, accurate: m.accurate}
-			m.step = "snapping"
-			return m, tea.Batch(m.spin.Tick, m.probeKeyframesCmd())
 		}
 	case spinner.TickMsg:
 		if m.step == "snapping" {
@@ -270,7 +250,7 @@ func (m *trimWizard) probeKeyframesCmd() tea.Cmd {
 		}
 		return func() tea.Msg { return trimKeyframesMsg{probeErr: pErr, seq: seq, owner: m} }
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(m.cfg.baseCtx())
 	m.probeCancel = cancel
 	return func() tea.Msg {
 		defer cancel()
@@ -398,7 +378,49 @@ func (m *trimWizard) startTrim(msg trimKeyframesMsg) (tea.Model, tea.Cmd) {
 	m.step = "form"
 	m.pending = trimPending{}
 	m.probeCancel = nil // the probe closure already deferred its own cancel
+	if p.background {
+		bgCmd, errMsg := launchSingleBackground(m.cfg, title, m.filePath, p.outPath, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected)
+		if errMsg != "" {
+			m.err = errMsg
+			return m, nil
+		}
+		return m, bgCmd
+	}
 	return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
+}
+
+func (m *trimWizard) beginTrim(background bool) (tea.Model, tea.Cmd) {
+	if m.accurate && !m.enc.capsReady {
+		m.err = capsPendingMsg
+		return m, nil
+	}
+	start := strings.TrimSpace(m.start.Value())
+	end := strings.TrimSpace(m.end.Value())
+	outName := strings.TrimSpace(m.out.Value())
+	if start == "" || end == "" || outName == "" {
+		m.err = "start, end, and output are required"
+		return m, nil
+	}
+	if err := ffx.ValidateTrim(start, end); err != nil {
+		m.err = err.Error()
+		m.guard.armedFor = ""
+		return m, nil
+	}
+	m.err = ""
+	outPath := resolveOutputPath(filepath.Dir(m.filePath), outName)
+	if conflict := checkOutputConflict(m.cfg, outPath); conflict != "" {
+		m.err = conflict
+		return m, nil
+	}
+	// -y is passed to ffmpeg; make overwriting explicit.
+	if m.guard.shouldWarn(outPath) {
+		return m, nil
+	}
+	startSec, _ := ffx.ParseTimeSpec(start)
+	endSec, _ := ffx.ParseTimeSpec(end)
+	m.pending = trimPending{startSec: startSec, endSec: endSec, outPath: outPath, accurate: m.accurate, background: background}
+	m.step = "snapping"
+	return m, tea.Batch(m.spin.Tick, m.probeKeyframesCmd())
 }
 
 // fieldCount is the number of focusable form rows; the video choice only
@@ -467,7 +489,7 @@ func (m *trimWizard) View() string {
 		muted.Render("  "+tradeoff) + "\n" +
 		m.videoLines() +
 		errLine + warnLine + "\n\n" +
-		muted.Render("Tab to switch fields • Space/Ctrl+T toggles mode • Enter to run • Esc to go back • Ctrl+C to quit")
+		muted.Render("Tab to switch fields • Space/Ctrl+T toggles mode • Enter to run • Ctrl+B background • Esc to go back • Ctrl+C to quit")
 	return m.style.Render(s)
 }
 
