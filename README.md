@@ -37,9 +37,9 @@ A powerful and user-friendly TUI (Bubble Tea) for converting, manipulating, and 
 
 - **Inspect Media Properties**: View detailed information about video and audio streams, including codecs, resolution, frame rate, bitrates, and more.
 - **Convert & Transcode**: Convert videos and audio to a wide range of popular formats (MP4, MKV, WebM, MP3, FLAC, WAV, GIF) with simple quality presets.
-- **Video Editing**: Resize (2160p/1080p/720p/480p presets or custom, aspect-preserving), crop, rotate (90°/180°/270°) and flip, compress with quality presets on a hardware or software encoder, change speed (0.25x–4x, audio pitch-corrected), reverse, and losslessly mute — every operation with a live progress bar.
+- **Video Editing**: Resize (2160p/1080p/720p/480p presets or custom, aspect-preserving), crop, rotate (90°/180°/270°) and flip, compress with quality presets on a hardware or software encoder, change speed (0.25x–4x, audio pitch-corrected), reverse, losslessly mute, normalize loudness, and burn in subtitles — every operation with a live progress bar.
 - **Join Videos (Concatenate)**: Combine two or more videos into a single file. The tool automatically handles differences in resolution and audio sample rates for a seamless join.
-- **Trim (Cut) Videos**: Easily cut a video to a specific start and end time without re-encoding for fast, lossless clips.
+- **Trim (Cut) Videos**: Easily cut a video to a specific start and end time without re-encoding for fast, lossless clips, or re-encode for a frame-accurate cut.
 - **Interactive Track Editing**: Keep/remove/convert individual video/audio/subtitle tracks and generate an FFmpeg command deterministically.
 - **Screenshots**: Grab a single frame as PNG or JPG at any timestamp.
 - **Metadata Editor**: Edit title/artist/comment tags or strip all metadata (including per-stream language/title tags) via lossless remux.
@@ -194,25 +194,27 @@ ffwiz ~/Videos/        # open the join/batch wizards for a folder
 ffwiz status           # list background jobs (supports [id], --watch, --json)
 ffwiz cancel <id>      # cancel a running or queued background job
 ffwiz logs <id>        # print the ffmpeg log for a background job
+ffwiz --print compress video.mp4   # only print the ffmpeg command
 ```
 
 > **Note:** Subcommand names (`status`, `cancel`, `logs`) take precedence over same-named files in the current directory. To open a file literally named `status`, pass `./status` or `-path status`.
 
 A session walks through a handful of small screens:
 
-1. **Main Menu** — process a single file, join multiple videos, or batch-convert a directory.
+1. **Main Menu** — process a single file, join multiple videos, batch-convert a directory, or manage background jobs.
 2. **File Picker** — browse media files in the working directory or type any path; type-to-filter included.
 3. **Action screen** — depending on your choice:
    - **Inspect** — full ffprobe summary: container, duration, overall bitrate, and one line per stream (codec, resolution, fps / sample rate, channels).
    - **Modify Tracks** — keep (`k`) / remove (`r`) / convert (`c`) each video/audio/subtitle track (bulk: `Shift+K`/`Shift+R` act on all tracks, `Shift+C` converts every track of the selected type with one codec pick), add external subtitle/audio files as new tracks with `a` (browse, pick, the imported entry shows as `NEW`; `r` on it removes it again), pick codecs (H.265, H.264, AV1, VP9, VP8 for video; AAC, E-AC-3, AC-3, Opus, MP3, Vorbis, FLAC for audio; SRT/ASS/mov_text for subtitles) and tune them under **Encoder settings** (see [Encoders and hardware acceleration](#-encoders-and-hardware-acceleration)), see stream titles in the list, and preview the exact generated FFmpeg command before anything runs.
-   - **Trim** — lossless cut with `-c copy`; the start automatically snaps to the previous keyframe (probed via ffprobe), so mid-GOP cuts never drop or shorten the video track, and output-side seeking keeps older FFmpeg builds (e.g. 4.x) compatible.
-   - **Extract Audio** — rip the audio track to MP3, FLAC or WAV; files without audio are detected up front.
+   - **Trim** — lossless cut with `-c copy`; the start automatically snaps to the previous keyframe (probed via ffprobe), so mid-GOP cuts never drop or shorten the video track, and output-side seeking keeps older FFmpeg builds (e.g. 4.x) compatible. The frame-accurate mode re-encodes instead and starts exactly where you ask.
+   - **Extract Audio** — rip an audio track losslessly (stream copy) or to MP3, FLAC or WAV; files without audio are detected up front.
    - **Resize** — 2160p/1080p/720p/480p presets or custom width/height; the free dimension auto-adjusts (even, aspect-preserving). Audio is copied.
    - **Rotate / Flip / Crop** — 90°/180°/270° rotation, horizontal/vertical mirror, or region cropping (fields pre-filled with a centered suggestion from the probe).
    - **Compress** — pick a quality (High…Extreme) or a target size in MB. The output step shows the video and audio settings it will use; change them there (engine, codec, quality, speed, audio conversion). Audio is copied unless you choose otherwise.
-   - **Speed / Reverse / Mute** — speed change 0.25x–4x (`setpts` + chained `atempo`, pitch-corrected audio), reverse playback, or lossless mute (`-c copy -an`).
+   - **Speed / Reverse / Mute / Loudness** — speed change 0.25x–4x (`setpts` + chained `atempo`, pitch-corrected audio), reverse playback, lossless mute (`-c copy -an`), or loudness normalization (-16, -14 or -23 LUFS).
    - **Take Screenshot** — grab a single frame at any timestamp as PNG or JPG.
    - **Edit Metadata** — edit title/artist/comment tags, or strip all metadata (global plus per-stream language/title) via lossless remux.
+   - **Burn-in Subtitles** — draw an embedded text track or an external `.srt`/`.ass`/`.ssa`/`.vtt` file into the picture.
    - **Join** — multi-select videos with `Space` (selection order = playback order); targets are normalized automatically — scale/pad to the first input's geometry, resample audio — then concatenated, with a confirmation step previewing the whole command.
    - **Batch Convert** — convert every media file in a directory: MP4/MKV/MOV/AVI/WebM with High/Medium/Low presets on the encoder shown before the run (or stream-copy), audio-only targets, and high-quality palette-based GIFs; files without matching streams are skipped gracefully.
 4. **Execution View** — live progress bar (`%`, processed/total, ETA, encode speed), streamed stderr for diagnosis, everything logged to `ffmpeg_log.txt`, and guaranteed no orphaned processes when you cancel (`Esc` / `Ctrl+C`).
@@ -267,7 +269,10 @@ If that terminal is closed, the line goes to the one you used last, or appears t
 
 - Jobs run one at a time, in order. Change the limit, start a job right away, retry one or turn the line off in **Background Jobs** in the main menu.
 - The output gets its name only when it is complete. A failed or cancelled job leaves an existing file untouched.
+- Two runs never write to the same file: ffwiz refuses the second one, also from another window.
 - After a crash or reboot a job is shown as `interrupted`. Nothing restarts by itself; retry starts from the beginning.
+- **Linux:** some systems are set to end everything at logout (`KillUserProcesses=yes`). ffwiz warns you when you start a job there.
+- **Windows:** surviving an SSH logout and the line in the terminal are not tested yet.
 - **Docker:** after you quit ffwiz, the container stays until the jobs are done. Detach with `Ctrl+P` `Ctrl+Q` and check with `docker exec <container> ffwiz status`. Stopping the container stops the jobs.
 
 ## ⚡ Encoders and hardware acceleration
@@ -331,7 +336,7 @@ go test ./...
 go test -tags=integration ./...           # self-skips if ffmpeg/fixtures are absent
 ```
 
-Both tiers run in CI on every push.
+Both tiers run in CI on Linux on every push. Windows and macOS run the unit tests and start, cancel and kill real background workers.
 
 ### Automated PR review
 

@@ -24,7 +24,7 @@
 
 - `cmd/ffwiz/`: Application entrypoint (flag parsing, `-version`, `-path`, `--print`, `status`/`cancel`/`logs`/`__worker` subcommands, SIGHUP/SIGTERM/SIGINT teardown, Docker PID 1 wait/reap)
 - `internal/app/`: Bubble Tea screens and navigation (stack-based: menus + wizards + exec view + Background Jobs screen)
-- `internal/jobs/`: UI-free job runner (`RunSteps`, `RunBatch` shared by foreground screens and background workers), versioned plan/state storage (`0700` per-job dirs under `$XDG_STATE_HOME/ffwiz` / platform equivalent), OS file locks (`flock`/`LockFileEx`), lock-based queue, detached worker launcher, completion-line TTY delivery, crash sweep (`interrupted`), and logind check
+- `internal/jobs/`: UI-free job runner (`RunSteps`, `RunBatch` shared by foreground screens and background workers), versioned plan/state storage (`0700` per-job dirs under `$XDG_STATE_HOME/ffwiz` / platform equivalent), OS file locks (`flock`/`LockFileEx`), lock-based queue, detached worker launcher, completion-line TTY delivery, output reservations of foreground runs, crash sweep (`interrupted`), and logind check
 - `internal/ffmpeg/`: Deterministic FFmpeg argument generation (one file per feature, no subprocesses here)
 - `internal/ffprobe/`: ffprobe JSON parsing and probing
 - Encoder settings: `ffmpeg/encoders.go` (the table of video encoders and `VideoSettings` -> args) and `ffmpeg/audioenc.go` (`AudioSettings`) are the single source for encode flags in Modify Tracks and Compress; `app/capabilities.go` verifies hardware encoders with trial encodes and explains failures; `app/encoder_panel.go` is the shared settings UI. `app/encode_rows.go` is the "Video:/Audio:" rows every other re-encoding screen shows (default codec rule in `defaultCodec`); their generators take the choice as a trailing `ffmpeg.Reencode`, and a plain `ColorProps` there keeps the historical software command (used by `--print`)
@@ -73,7 +73,7 @@ go run ./cmd/ffwiz            # or: go build ./cmd/ffwiz
 ### Error Handling
 
 - Errors are logged to `ffmpeg_log.txt` in the working directory
-- Ctrl+C, SIGHUP, and SIGTERM cancel in-flight foreground ffmpeg/ffprobe children; screens show streamed stderr in a viewport. Quitting while a command runs is structural: the screen's cancel command (and main's signal teardown WaitGroup) blocks until the process group is dead and partial outputs/temp files are removed before the program exits, and `execx.RunStreaming` drains pipes through exec-managed copiers so a grandchild holding them can only delay return by `execx`'s WaitDelay, never hang it
+- Ctrl+C, SIGHUP, and SIGTERM cancel in-flight foreground ffmpeg/ffprobe children; screens show streamed stderr in a viewport. Quitting while a command runs is structural: the screen's cancel command (and main's `execx.InFlight` wait) blocks until the process group is dead and partial outputs/temp files are removed before the program exits, and `execx.RunStreaming` drains pipes through exec-managed copiers so a grandchild holding them can only delay return by `execx`'s WaitDelay, never hang it
 - Progress flags are added at execution sites via `ffmpeg.AddProgressArgs`, never inside the deterministic generators themselves
 
 ### Testing
@@ -83,7 +83,7 @@ Two-tier contract: unit tests assert on generated arguments and model state with
 - `go test ./...` — deterministic command/argument generation tests; no FFmpeg execution
 - `go test -tags=integration ./...` — end-to-end tests that run real ffmpeg/ffprobe through every feature (trim, join, track editing, batch/GIF, progress parsing) plus a remux scenario matrix over `hdr4k.mkv` (remove/convert audio, keep/remove subtitles, metadata/tag preservation, mkv→mp4/webm container adaptation); they self-skip when tools or fixtures are missing
 - `scripts/testmedia.sh` — regenerates the deterministic fixture set into `testmedia/` (gitignored; lavfi sources, ~25s to build). Includes `hdr4k.mkv`: 4K HEVC 10-bit HDR10 with DTS 5.1 + EAC3 5.1 + AAC and 4 subtitle tracks, plus `hdr_small.mkv`: 480x270 HEVC 10-bit HDR10 + stereo AAC for the fast HDR re-encode tests (both lay the HDR signaling in via the `setparams` filter, never the `-color_*` flags). Note: ffmpeg can only ENCODE DTS core (`-strict -2`, experimental encoder) — DTS-HD MA is decode-only upstream; a true HD-MA sample would have to be supplied manually
-- CI: `.github/workflows/tests.yml` runs both tiers on every push/PR (installs ffmpeg + generates fixtures)
+- CI: `.github/workflows/tests.yml` runs both tiers on Linux on every push/PR (installs ffmpeg + generates fixtures; FFmpeg 4.4, the distro version and 8); Windows and macOS jobs run the unit tests and the detach test. macOS runners are sometimes unavailable, which shows as a cancelled job after 15 minutes
 - Automated PR review: CodeRabbit + Greptile (GitHub Apps, free OSS tiers) and Codex review every PR — config lives in `.coderabbit.yaml` (quiet profile; path instructions mirror the invariants above). Until the repo reaches 10 stars, CodeRabbit must be triggered manually per PR with `@coderabbitai review`
 - Before handing back work: `gofmt -l .`, `go vet ./...`, `go build ./...`, `go test ./...`
 
