@@ -64,17 +64,16 @@ func AcquireQueueSlot(ctx context.Context, store *Store, jobID string, loadCfg f
 			return nil, false, nil
 		}
 
-		limit := loadCfg().Concurrency
-		if limit < 1 {
-			limit = 1
-		}
+		limit := clampConcurrency(loadCfg().Concurrency)
 
 		all, err := store.ListJobs()
 		if err == nil {
 			pos := QueuePosition(all, jobID)
 			if pos >= 0 {
 				used := 0
-				for i := 0; i < limit; i++ {
+				// All slots: after the limit was lowered, running jobs may
+				// still hold higher ones.
+				for i := range MaxConcurrency {
 					if IsLocked(store.QueueSlotLockPath(i)) {
 						used++
 					}

@@ -13,7 +13,7 @@ import (
 )
 
 func TestPlanAndStateRoundTrip(t *testing.T) {
-	store, err := OpenAt(t.TempDir())
+	store, err := OpenAt(filepath.Join(t.TempDir(), "state"))
 	if err != nil {
 		t.Fatalf("OpenAt: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestQueueOrderAndDeadWaiters(t *testing.T) {
 }
 
 func TestAcquireQueueSlotStartNowAndCancel(t *testing.T) {
-	store, err := OpenAt(t.TempDir())
+	store, err := OpenAt(filepath.Join(t.TempDir(), "state"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestStatusAndCompletionFormatting(t *testing.T) {
 }
 
 func TestSweepMarksInterruptedAndCleansTemps(t *testing.T) {
-	store, err := OpenAt(t.TempDir())
+	store, err := OpenAt(filepath.Join(t.TempDir(), "state"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +301,7 @@ func TestSweepMarksInterruptedAndCleansTemps(t *testing.T) {
 }
 
 func TestHasActiveOutputConflict(t *testing.T) {
-	store, err := OpenAt(t.TempDir())
+	store, err := OpenAt(filepath.Join(t.TempDir(), "state"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +326,7 @@ func TestHasActiveOutputConflict(t *testing.T) {
 }
 
 func TestPruneHistoryKeepsBoundedFinishedAndAllActive(t *testing.T) {
-	store, err := OpenAt(t.TempDir())
+	store, err := OpenAt(filepath.Join(t.TempDir(), "state"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,7 +412,7 @@ func TestRetryPlanRecreatesTempPaths(t *testing.T) {
 }
 
 func TestCorruptStateIsSweptAsInterrupted(t *testing.T) {
-	store, err := OpenAt(t.TempDir())
+	store, err := OpenAt(filepath.Join(t.TempDir(), "state"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,5 +444,89 @@ func TestTempOutputPathFitsLongNames(t *testing.T) {
 	}
 	if tmp == filepath.Base(TempOutputPath("12", "/v/y"+name[1:])) {
 		t.Fatal("two outputs of one job share a temp name")
+	}
+}
+
+func TestRelativeStateAndConfigDirsAreAbsolute(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv(EnvStateDir, "state")
+	t.Setenv(EnvConfigDir, "config")
+	store, err := Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(store.Root()) || !filepath.IsAbs(ConfigDir()) {
+		t.Fatalf("state %q, config %q", store.Root(), ConfigDir())
+	}
+	j, err := store.CreateJob(Plan{Kind: KindSingle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir()) // what a worker does
+	if _, err := store.LoadPlan(j.Plan.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoweredLimitCountsJobsInHigherSlots(t *testing.T) {
+	store, err := OpenAt(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Started while the limit was 3; the job in slot 0 has finished since.
+	high, ok, err := TryLock(store.QueueSlotLockPath(2))
+	if err != nil || !ok {
+		t.Fatal("could not lock slot 2")
+	}
+	j, err := store.CreateJob(Plan{Kind: KindSingle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, _, err := TryLock(store.WorkerLockPath(j.Plan.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.Unlock()
+
+	one := func() Config { return Config{Concurrency: 1} }
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	if _, _, err := AcquireQueueSlot(ctx, store, j.Plan.ID, one); err == nil {
+		t.Fatal("a second job started although the limit is 1")
+	}
+	_ = high.Unlock()
+	slot, _, err := AcquireQueueSlot(context.Background(), store, j.Plan.ID, one)
+	if err != nil || slot == nil {
+		t.Fatalf("slot = %v, %v", slot, err)
+	}
+	_ = slot.Unlock()
+}
+
+func TestSweepLeavesALaunchInProgressAlone(t *testing.T) {
+	store, err := OpenAt(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	launch, ok, err := TryLock(store.submitLockPath()) // what StartJob holds
+	if err != nil || !ok {
+		t.Fatal("could not take the submit lock")
+	}
+	j, err := store.CreateJob(Plan{Kind: KindSingle, SubmittedAt: time.Now().Add(-time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Sweep(); err != nil || len(got) != 0 {
+		t.Fatalf("a slow launch was swept: %+v, %v", got, err)
+	}
+	_ = launch.Unlock()
+	if got, err := store.Sweep(); err != nil || len(got) != 1 {
+		t.Fatalf("Sweep = %+v, %v", got, err)
+	}
+	// A worker that shows up after all must neither run nor wait forever.
+	if code := RunWorker(store, j.Plan.ID); code != 0 {
+		t.Fatalf("exit code %d", code)
+	}
+	if st, _ := store.LoadState(j.Plan.ID); st.Status != StatusInterrupted {
+		t.Fatalf("status = %q", st.Status)
 	}
 }

@@ -155,6 +155,8 @@ type Options struct {
 	Dir string
 	// OnStart is called with the child PID right after Start succeeds.
 	OnStart func(pid int)
+	// OnExit is called with the same PID once the child is gone.
+	OnExit func(pid int)
 }
 
 type runner struct {
@@ -200,6 +202,9 @@ func (r runner) Run(ctx context.Context, cmd Cmd) (string, string, error) {
 	}
 	if r.opts.OnStart != nil && c.Process != nil {
 		r.opts.OnStart(c.Process.Pid)
+	}
+	if r.opts.OnExit != nil && c.Process != nil {
+		defer r.opts.OnExit(c.Process.Pid)
 	}
 	err := c.Wait()
 	return outBuf.String(), errBuf.String(), err
@@ -256,6 +261,9 @@ func (r runner) RunStreaming(ctx context.Context, cmd Cmd, onStdout, onStderr fu
 	}
 	if r.opts.OnStart != nil && c.Process != nil {
 		r.opts.OnStart(c.Process.Pid)
+	}
+	if r.opts.OnExit != nil && c.Process != nil {
+		defer r.opts.OnExit(c.Process.Pid)
 	}
 
 	var wg sync.WaitGroup

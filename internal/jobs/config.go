@@ -27,9 +27,7 @@ func LoadConfigFrom(path string) Config {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return DefaultConfig()
 	}
-	if cfg.Concurrency < 1 {
-		cfg.Concurrency = 1
-	}
+	cfg.Concurrency = clampConcurrency(cfg.Concurrency)
 	return cfg
 }
 
@@ -40,9 +38,7 @@ func SaveConfig(cfg Config) error {
 
 // SaveConfigTo writes cfg atomically to path.
 func SaveConfigTo(path string, cfg Config) error {
-	if cfg.Concurrency < 1 {
-		cfg.Concurrency = 1
-	}
+	cfg.Concurrency = clampConcurrency(cfg.Concurrency)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -53,6 +49,8 @@ func SaveConfigTo(path string, cfg Config) error {
 	data = append(data, '\n')
 	return AtomicWriteFile(path, data, 0o600)
 }
+
+func clampConcurrency(n int) int { return min(max(n, 1), MaxConcurrency) }
 
 // IsNotExist reports whether err is os.ErrNotExist.
 func IsNotExist(err error) bool {

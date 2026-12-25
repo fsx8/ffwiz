@@ -54,7 +54,7 @@ func TestSubcommandsDoNotCreateFFmpegLog(t *testing.T) {
 	}
 	defer func() { _ = os.Chdir(origWD) }()
 
-	stateDir := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "state")
 	t.Setenv(jobs.EnvStateDir, stateDir)
 
 	var out, errBuf bytes.Buffer

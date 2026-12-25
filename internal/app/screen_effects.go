@@ -69,9 +69,10 @@ type effectsWizard struct {
 	probing      bool
 	spin         spinner.Model
 
-	probeCancel   context.CancelFunc // cancels the in-flight probe on ctrl+c
-	probeSeq      int                // increments per probe; stale results are dropped
-	reverseWarned bool               // reverse-RAM warning already shown for this output step
+	probeCancel       context.CancelFunc // cancels the in-flight probe on ctrl+c
+	probeSeq          int                // increments per probe; stale results are dropped
+	reverseWarned     bool               // reverse-RAM warning already shown for this output step
+	reverseBackground bool               // the run waiting for that warning is a background run
 
 	err   string
 	style lipgloss.Style
@@ -562,7 +563,7 @@ func (m *effectsWizard) applyProbe(msg effectsAudioMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *effectsWizard) beginOutput() (tea.Model, tea.Cmd) {
-	m.reverseWarned = false
+	m.reverseWarned, m.reverseBackground = false, false
 	switch m.op {
 	case "speed":
 		m.out.SetValue(ffx.SpeedOutputName(m.filePath, m.factor))
@@ -625,20 +626,26 @@ func (m *effectsWizard) runMode(background bool) (tea.Model, tea.Cmd) {
 		m.err = conflict
 		return m, nil
 	}
-	if m.guard.shouldWarn(outPath) {
-		return m, nil
-	}
 	// Reversing buffers the whole decoded clip in ffmpeg's RAM; warn
 	// once (Enter again to proceed) when the estimate enters swap
 	// territory, instead of letting the OOM killer end the run.
 	if m.op == "reverse" && m.hasVideo && !m.reverseWarned {
 		if est := reverseMemEstimateBytes(m.videoW, m.videoH, m.videoDur, m.fps); est > reverseMemWarnBytes {
-			m.reverseWarned = true
+			m.reverseWarned, m.reverseBackground = true, background
+			how := ""
+			if background {
+				how = " in the background"
+			}
 			m.err = "Reversing buffers the whole clip in RAM (~" +
 				strconv.FormatFloat(float64(est)/float64(1<<30), 'f', 1, 64) +
-				" GB estimated). Enter again to continue, or Esc to trim a shorter section first."
+				" GB estimated). Enter again to continue" + how + ", or Esc to trim a shorter section first."
 			return m, nil
 		}
+	}
+	background = background || m.reverseBackground
+	m.reverseBackground = false
+	if m.guard.shouldWarn(outPath, &background) {
+		return m, nil
 	}
 	var cmd ffx.Cmd
 	title := ""

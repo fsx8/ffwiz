@@ -47,6 +47,9 @@ func RunWorker(store *Store, jobID string) int {
 	if err != nil {
 		st = State{Version: StateVersion, ID: jobID, Status: StatusQueued}
 	}
+	if st.Status.IsTerminal() {
+		return 0 // given up on before this worker got going
+	}
 	st.PID = os.Getpid()
 	st.StepCount = len(plan.Steps)
 	_ = store.SaveState(st)
@@ -160,8 +163,13 @@ func RunWorker(store *Store, jobID string) int {
 		OnStart: func(pid int) {
 			startTime := processStartTime(pid)
 			stateMu.Lock()
-			st.ChildPID = pid
-			st.ChildStartTime = startTime
+			st.Children = append(slices.Clone(st.Children), ChildProc{PID: pid, StartTime: startTime})
+			flushStateLocked(true)
+			stateMu.Unlock()
+		},
+		OnExit: func(pid int) {
+			stateMu.Lock()
+			st.Children = slices.DeleteFunc(slices.Clone(st.Children), func(c ChildProc) bool { return c.PID == pid })
 			flushStateLocked(true)
 			stateMu.Unlock()
 		},
@@ -209,8 +217,7 @@ func RunWorker(store *Store, jobID string) int {
 			},
 		})
 		stateMu.Lock()
-		st.ChildPID = 0
-		st.ChildStartTime = 0
+		st.Children = nil
 		st.TempOutputs = nil
 		st.BatchOK = res.OK
 		st.BatchFail = res.Fail
@@ -301,8 +308,7 @@ func RunWorker(store *Store, jobID string) int {
 	})
 
 	stateMu.Lock()
-	st.ChildPID = 0
-	st.ChildStartTime = 0
+	st.Children = nil
 	st.TempOutputs = nil
 	st.ExitCode = res.ExitCode
 	st.FinishedAt = time.Now()

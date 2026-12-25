@@ -325,7 +325,7 @@ func (m *resizeWizard) run(background bool) (tea.Model, tea.Cmd) {
 		m.err = conflict
 		return m, nil
 	}
-	if m.guard.shouldWarn(outPath) {
+	if m.guard.shouldWarn(outPath, &background) {
 		return m, nil
 	}
 	cmd := ffx.BuildResizeCmd(m.filePath, m.outWidth, m.outHeight, outPath, m.hdr.layout, m.enc.option(outPath))

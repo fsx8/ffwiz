@@ -24,18 +24,30 @@ func Open() (*Store, error) {
 	return OpenAt(StateDir())
 }
 
-// OpenAt opens a Store rooted at dir, creating it with 0700 permissions.
+// OpenAt opens a Store rooted at dir, creating it with 0700 permissions. It
+// refuses a directory other users can write to: its plans are commands we run.
 func OpenAt(dir string) (*Store, error) {
+	// Workers change their directory, so a relative path would not stay valid.
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	check := checkOwnDir
 	if dir == tempFallbackDir("state") {
-		if err := checkPrivateDir(dir); err != nil {
+		check = checkPrivateDir
+	}
+	if err := check(dir); err != nil {
+		return nil, err
+	}
+	for _, name := range []string{"jobs", "queue", "tui"} {
+		sub := filepath.Join(dir, name)
+		if err := os.MkdirAll(sub, 0o700); err != nil {
 			return nil, err
 		}
-	}
-	for _, sub := range []string{dir, filepath.Join(dir, "jobs"), filepath.Join(dir, "queue"), filepath.Join(dir, "tui")} {
-		if err := os.MkdirAll(sub, 0o700); err != nil {
+		if err := checkPrivateDir(sub); err != nil {
 			return nil, err
 		}
 	}
@@ -75,6 +87,8 @@ func (s *Store) LogPath(id string) string {
 func (s *Store) QueueSlotLockPath(slot int) string {
 	return filepath.Join(s.root, "queue", fmt.Sprintf("slot-%d.lock", slot))
 }
+
+func (s *Store) submitLockPath() string { return filepath.Join(s.root, "submit.lock") }
 
 func (s *Store) tuiLockPath(tty string) string {
 	h := sha256.Sum256([]byte(tty))
@@ -120,6 +134,8 @@ func (s *Store) nextID() (string, error) {
 	for {
 		if _, err := os.Stat(s.JobDir(strconv.Itoa(next))); errors.Is(err, os.ErrNotExist) {
 			break
+		} else if err != nil {
+			return "", err
 		}
 		next++
 	}
@@ -298,8 +314,8 @@ func (s *Store) HasActiveOutputConflict(outPath string) (string, bool) {
 			return j.Plan.ID, true
 		}
 		if j.Plan.Kind == KindBatch && j.Plan.Batch != nil {
-			batchDir := NormalizePath(j.Plan.Batch.Dir)
-			if batchDir != "" && NormalizePath(filepath.Dir(outPath)) == batchDir {
+			batchDir := normalizeDir(j.Plan.Batch.Dir)
+			if batchDir != "" && filepath.Dir(norm) == batchDir {
 				// Any file in the same directory with the batch's target
 				// extension could collide with the running batch.
 				if strings.EqualFold(strings.TrimPrefix(filepath.Ext(outPath), "."), j.Plan.Batch.Format) {
@@ -314,7 +330,7 @@ func (s *Store) HasActiveOutputConflict(outPath string) (string, bool) {
 // HasActiveBatchConflict reports whether any live background job targets the
 // same directory and format as a new batch job, or writes into dir.
 func (s *Store) HasActiveBatchConflict(dir, format string) (string, bool) {
-	normDir := NormalizePath(dir)
+	normDir := normalizeDir(dir)
 	if normDir == "" {
 		return "", false
 	}
@@ -324,17 +340,37 @@ func (s *Store) HasActiveBatchConflict(dir, format string) (string, bool) {
 	}
 	for _, j := range active {
 		if j.Plan.Kind == KindBatch && j.Plan.Batch != nil {
-			if NormalizePath(j.Plan.Batch.Dir) == normDir && strings.EqualFold(j.Plan.Batch.Format, format) {
+			if normalizeDir(j.Plan.Batch.Dir) == normDir && strings.EqualFold(j.Plan.Batch.Format, format) {
 				return j.Plan.ID, true
 			}
 		} else if j.Plan.OutputPath != "" {
-			if NormalizePath(filepath.Dir(j.Plan.OutputPath)) == normDir &&
+			if filepath.Dir(NormalizePath(j.Plan.OutputPath)) == normDir &&
 				strings.EqualFold(strings.TrimPrefix(filepath.Ext(j.Plan.OutputPath), "."), format) {
 				return j.Plan.ID, true
 			}
 		}
 	}
 	return "", false
+}
+
+// ConflictError reports that a live job already writes to the same output.
+type ConflictError struct{ JobID string }
+
+func (e ConflictError) Error() string {
+	return fmt.Sprintf("output is already targeted by active background job #%s", e.JobID)
+}
+
+func (s *Store) checkConflict(plan Plan) error {
+	id, conflict := "", false
+	if plan.Batch != nil {
+		id, conflict = s.HasActiveBatchConflict(plan.Batch.Dir, plan.Batch.Format)
+	} else {
+		id, conflict = s.HasActiveOutputConflict(plan.OutputPath)
+	}
+	if conflict {
+		return ConflictError{JobID: id}
+	}
+	return nil
 }
 
 // RequestCancel creates the cancel request file polled by the worker.
@@ -411,9 +447,10 @@ func (s *Store) Sweep() ([]Job, error) {
 		if !j.State.Status.IsActive() || j.Alive {
 			continue
 		}
-		// Give a freshly-submitted job a brief grace window before declaring it
-		// dead in case Sweep races with a concurrent StartWorker handshake.
-		if j.State.Status == StatusQueued && j.State.PID == 0 && time.Since(j.Plan.SubmittedAt) < 5*time.Second {
+		// Not dead but still starting: StartJob holds the lock until the worker
+		// is alive. The grace period covers a launcher that was killed meanwhile.
+		if j.State.Status == StatusQueued && j.State.PID == 0 &&
+			(IsLocked(s.submitLockPath()) || time.Since(j.Plan.SubmittedAt) < 5*time.Second) {
 			continue
 		}
 		// Acquire the worker lock briefly to prevent racing with a late start.
@@ -427,8 +464,8 @@ func (s *Store) Sweep() ([]Job, error) {
 			_ = lock.Unlock()
 			continue
 		}
-		if st.ChildPID > 0 && st.ChildStartTime > 0 {
-			verifyAndKillOrphan(st.ChildPID, st.ChildStartTime)
+		for _, c := range st.Children {
+			verifyAndKillOrphan(c.PID, c.StartTime)
 		}
 		for _, tp := range st.TempOutputs {
 			_ = os.Remove(tp)
@@ -436,6 +473,7 @@ func (s *Store) Sweep() ([]Job, error) {
 		if j.Plan.Kind != KindBatch && j.Plan.OutputPath != "" {
 			_ = os.Remove(TempOutputPath(j.Plan.ID, j.Plan.OutputPath))
 		}
+		st.Children = nil
 		st.TempOutputs = nil
 		for _, tp := range j.Plan.TempPaths {
 			if tp != "" {

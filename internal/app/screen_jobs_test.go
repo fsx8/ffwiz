@@ -1,6 +1,8 @@
 package app
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -30,7 +32,7 @@ func TestIsBgKeyRespectsTyping(t *testing.T) {
 }
 
 func TestJobsScreenSettingsAndCancelConfirm(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "state")
 	cfgDir := t.TempDir()
 	t.Setenv(jobs.EnvStateDir, stateDir)
 	t.Setenv(jobs.EnvConfigDir, cfgDir)
@@ -126,5 +128,70 @@ func TestJobsListScrollsToTheCursor(t *testing.T) {
 		if !utf8.ValidString(view) {
 			t.Fatal("a file name was cut inside a character")
 		}
+	}
+}
+
+func TestJobsScreenReportsFailedSettingsSave(t *testing.T) {
+	blocked := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(jobs.EnvConfigDir, blocked) // a file, so nothing can be saved in it
+	store, err := jobs.OpenAt(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"+", "n"} {
+		m := newJobsScreen(Config{Store: store})
+		m.Update(keyMsg(key))
+		if m.jobCfg != jobs.DefaultConfig() || m.statusMsg != "" || !strings.Contains(m.View(), "could not save settings") {
+			t.Fatalf("%q: config %+v, view:\n%s", key, m.jobCfg, m.View())
+		}
+	}
+}
+
+// Confirming a warning with Enter must start the background run that was asked
+// for, not a normal one that dies with the terminal.
+func TestWarningsKeepBackgroundMode(t *testing.T) {
+	jobs.WorkerExecutable = filepath.Join(t.TempDir(), "missing") // enough to see the attempt
+	defer func() { jobs.WorkerExecutable = "" }()
+	store, err := jobs.OpenAt(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "out.mp4")
+	if err := os.WriteFile(out, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newWizard := func() *effectsWizard {
+		m := newEffectsWizard(Config{Store: store}, "in.mp4")
+		m.step, m.op = "output", "reverse"
+		m.hasVideo, m.videoW, m.videoH, m.videoDur, m.fps = true, 3840, 2160, 600, 60
+		m.enc.capsReady = true
+		m.out.SetValue(out)
+		return m
+	}
+
+	m := newWizard()
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlG})
+	if !strings.Contains(m.err, "continue in the background") {
+		t.Fatalf("memory warning = %q", m.err)
+	}
+	m.Update(keyMsg("enter"))
+	if !strings.Contains(m.View(), "overwrite in the") {
+		t.Fatalf("overwrite warning missing:\n%s", m.View())
+	}
+	m.Update(keyMsg("enter"))
+	if !strings.Contains(m.err, "failed to start background job") {
+		t.Fatalf("Enter did not start a background run: %q", m.err)
+	}
+
+	// Another file name is another run.
+	m = newWizard()
+	m.reverseWarned = true
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlG})
+	m.out.SetValue(filepath.Join(filepath.Dir(out), "new.mp4"))
+	if _, cmd := m.Update(keyMsg("enter")); cmd == nil || m.err != "" {
+		t.Fatalf("expected a normal run, err %q", m.err)
 	}
 }

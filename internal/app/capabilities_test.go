@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/fsx8/ffwiz/internal/execx"
@@ -268,5 +269,28 @@ func TestContainerOverrideOfAudioIsSaid(t *testing.T) {
 	e := encodeRows{spec: encodeSpec{audio: true}, audio: &ffx.AudioSettings{Codec: "libopus"}}
 	if got := e.notes("a.flac"); !strings.Contains(got, "cannot hold Opus") {
 		t.Fatalf("notes = %q", got)
+	}
+}
+
+type countingRunner struct {
+	hwProbeRunner
+	runs   *atomic.Int32
+	onExit func() // like execx's own runner, not usable as a map key
+}
+
+func (r countingRunner) Run(ctx context.Context, cmd execx.Cmd) (string, string, error) {
+	r.runs.Add(1)
+	return r.hwProbeRunner.Run(ctx, cmd)
+}
+
+// The app's runner must be one the detection can be cached for.
+func TestEncoderDetectionIsCachedForTheTrackedRunner(t *testing.T) {
+	var runs atomic.Int32
+	r := execx.Tracked(countingRunner{hwProbeRunner{listed: allListed}, &runs, func() {}}, &execx.InFlight{})
+	cachedEncoderCaps(context.Background(), r)
+	first := runs.Load()
+	cachedEncoderCaps(context.Background(), r)
+	if first == 0 || runs.Load() != first {
+		t.Fatalf("%d commands, then %d more", first, runs.Load()-first)
 	}
 }

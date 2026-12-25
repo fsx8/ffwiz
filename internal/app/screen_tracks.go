@@ -408,7 +408,7 @@ func (m *tracksWizard) launchTracks(background bool) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	// -y is passed to ffmpeg; make overwriting explicit.
-	if m.guard.shouldWarn(outPath) {
+	if m.guard.shouldWarn(outPath, &background) {
 		return m, nil
 	}
 	tracks := make([]ffx.Track, 0, len(m.tracks))

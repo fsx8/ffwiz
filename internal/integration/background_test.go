@@ -56,7 +56,7 @@ func buildFFWizBinary(t *testing.T) string {
 func isolatedStore(t *testing.T) (*jobs.Store, string) {
 	t.Helper()
 	bin := buildFFWizBinary(t)
-	stateDir := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "state")
 	cfgDir := t.TempDir()
 	t.Setenv(jobs.EnvStateDir, stateDir)
 	t.Setenv(jobs.EnvConfigDir, cfgDir)
@@ -328,7 +328,7 @@ func TestNormalRunSIGHUPAndSIGTERMNoOrphanOrPartial(t *testing.T) {
 			cmd := exec.Command(bin, localIn)
 			cmd.Dir = work
 			cmd.Env = append(os.Environ(),
-				jobs.EnvStateDir+"="+t.TempDir(),
+				jobs.EnvStateDir+"="+filepath.Join(t.TempDir(), "state"),
 				jobs.EnvConfigDir+"="+t.TempDir(),
 				jobs.EnvTTYDirs+"=",
 				"TERM=xterm-256color",

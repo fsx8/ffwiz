@@ -413,7 +413,7 @@ func (m *trimWizard) beginTrim(background bool) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	// -y is passed to ffmpeg; make overwriting explicit.
-	if m.guard.shouldWarn(outPath) {
+	if m.guard.shouldWarn(outPath, &background) {
 		return m, nil
 	}
 	startSec, _ := ffx.ParseTimeSpec(start)

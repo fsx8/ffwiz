@@ -213,18 +213,9 @@ func (m *jobsScreen) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "r":
 			if j, ok := m.selectedJob(); ok && m.store != nil &&
 				(j.State.Status == jobs.StatusFailed || j.State.Status == jobs.StatusCancelled || j.State.Status == jobs.StatusInterrupted) {
-				id, conflict := "", false
-				if j.Plan.Batch != nil {
-					id, conflict = m.store.HasActiveBatchConflict(j.Plan.Batch.Dir, j.Plan.Batch.Format)
-				} else {
-					id, conflict = m.store.HasActiveOutputConflict(j.Plan.OutputPath)
-				}
-				if conflict {
-					m.errMsg = fmt.Sprintf("output is already targeted by active job #%s", id)
-					return m, nil
-				}
 				newJob, err := jobs.Retry(m.store, j.Plan)
 				if err != nil {
+					m.statusMsg = ""
 					m.errMsg = "retry failed: " + err.Error()
 				} else {
 					m.statusMsg = fmt.Sprintf("Retried as job #%s.", newJob.Plan.ID)
@@ -237,28 +228,28 @@ func (m *jobsScreen) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		case "+", "=":
-			if !m.detail && m.jobCfg.Concurrency < 8 {
-				m.jobCfg.Concurrency++
-				_ = jobs.SaveConfig(m.jobCfg)
-				m.statusMsg = fmt.Sprintf("Queue limit set to %d.", m.jobCfg.Concurrency)
+			if !m.detail && m.jobCfg.Concurrency < jobs.MaxConcurrency {
+				next := m.jobCfg
+				next.Concurrency++
+				m.saveSettings(next, fmt.Sprintf("Queue limit set to %d.", next.Concurrency))
 			}
 			return m, nil
 		case "-":
 			if !m.detail && m.jobCfg.Concurrency > 1 {
-				m.jobCfg.Concurrency--
-				_ = jobs.SaveConfig(m.jobCfg)
-				m.statusMsg = fmt.Sprintf("Queue limit set to %d.", m.jobCfg.Concurrency)
+				next := m.jobCfg
+				next.Concurrency--
+				m.saveSettings(next, fmt.Sprintf("Queue limit set to %d.", next.Concurrency))
 			}
 			return m, nil
 		case "n":
 			if !m.detail {
-				m.jobCfg.NotifyOnComplete = !m.jobCfg.NotifyOnComplete
-				_ = jobs.SaveConfig(m.jobCfg)
+				next := m.jobCfg
+				next.NotifyOnComplete = !next.NotifyOnComplete
 				state := "off"
-				if m.jobCfg.NotifyOnComplete {
+				if next.NotifyOnComplete {
 					state = "on"
 				}
-				m.statusMsg = "Completion line: " + state
+				m.saveSettings(next, "Completion line: "+state)
 			}
 			return m, nil
 		}
@@ -270,6 +261,17 @@ func (m *jobsScreen) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 	return m, nil
+}
+
+// saveSettings applies next only if it could be written: workers read the file.
+func (m *jobsScreen) saveSettings(next jobs.Config, done string) {
+	if err := jobs.SaveConfig(next); err != nil {
+		m.statusMsg = ""
+		m.errMsg = "could not save settings: " + err.Error()
+		return
+	}
+	m.jobCfg = next
+	m.statusMsg, m.errMsg = done, ""
 }
 
 func (m *jobsScreen) View() string {

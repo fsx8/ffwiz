@@ -323,7 +323,7 @@ func (m *extractAudioWizard) launchExtract(background bool) (tea.Model, tea.Cmd)
 	}
 	m.err = ""
 	// -y is passed to ffmpeg; make overwriting explicit.
-	if m.guard.shouldWarn(outPath) {
+	if m.guard.shouldWarn(outPath, &background) {
 		return m, nil
 	}
 	// WAV keeps the source bit depth instead of always

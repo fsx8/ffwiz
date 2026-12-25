@@ -44,7 +44,7 @@ func InDocker() bool {
 //  4. Fallback if unwritable: <TempDir>/ffwiz-state-<uid> (or ffwiz-state on Windows).
 func StateDir() string {
 	if env := strings.TrimSpace(os.Getenv(EnvStateDir)); env != "" {
-		return env
+		return absPath(env)
 	}
 	var primary string
 	switch runtime.GOOS {
@@ -60,7 +60,7 @@ func StateDir() string {
 		}
 	default:
 		xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME"))
-		if xdg != "" {
+		if filepath.IsAbs(xdg) { // the XDG spec says to ignore relative paths
 			primary = filepath.Join(xdg, "ffwiz")
 		} else if InDocker() {
 			return dockerFallbackDir("state")
@@ -77,7 +77,7 @@ func StateDir() string {
 // ConfigDir resolves the directory for ffwiz user config (config.json).
 func ConfigDir() string {
 	if env := strings.TrimSpace(os.Getenv(EnvConfigDir)); env != "" {
-		return env
+		return absPath(env)
 	}
 	if runtime.GOOS == "linux" && InDocker() && strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")) == "" {
 		return dockerFallbackDir("config")
@@ -89,6 +89,21 @@ func ConfigDir() string {
 		}
 	}
 	return tempFallbackDir("config")
+}
+
+// normalizeDir is NormalizePath for a directory, whose files count, not its name.
+func normalizeDir(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	return filepath.Dir(NormalizePath(filepath.Join(dir, "x")))
+}
+
+func absPath(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return p
 }
 
 func dockerFallbackDir(kind string) string {
@@ -129,7 +144,9 @@ func TempOutputPath(jobID, finalPath string) string {
 	return filepath.Join(dir, media.TempOutputPrefix+jobID+"-"+hex.EncodeToString(sum[:4])+filepath.Ext(base))
 }
 
-// NormalizePath canonicalizes a path for conflict comparison.
+// NormalizePath canonicalizes a path for conflict comparison. The path itself
+// may not exist yet and, as an output, replaces a link instead of following it;
+// links in its directory are resolved.
 func NormalizePath(p string) string {
 	if p == "" {
 		return ""
@@ -138,6 +155,9 @@ func NormalizePath(p string) string {
 		p = abs
 	}
 	p = filepath.Clean(p)
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(p)); err == nil {
+		p = filepath.Join(dir, filepath.Base(p))
+	}
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		p = strings.ToLower(p)
 	}

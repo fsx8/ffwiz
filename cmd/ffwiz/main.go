@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -127,7 +126,9 @@ func main() {
 		logger = log.New(logFile, "", log.LstdFlags)
 	}
 
-	runner := execx.New()
+	// Every child process counts, so that shutdown also waits for probes.
+	var teardown execx.InFlight
+	runner := execx.Tracked(execx.New(), &teardown)
 	prober := ffprobe.NewCached(ffprobe.New(runner))
 
 	if err := app.CheckFFmpegFFprobe(context.Background(), runner); err != nil {
@@ -168,7 +169,6 @@ func main() {
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	defer baseCancel()
-	var teardownWG sync.WaitGroup
 
 	model := app.New(app.Config{
 		Logger:         logger,
@@ -176,7 +176,7 @@ func main() {
 		Prober:         prober,
 		InitialPath:    absInitial,
 		BaseCtx:        baseCtx,
-		Teardown:       &teardownWG,
+		Teardown:       &teardown,
 		Store:          store,
 		InitialNotices: initialNotices,
 	})
@@ -197,7 +197,7 @@ func main() {
 		case <-sigCh:
 			gotSignal.Store(true)
 			baseCancel()
-			waitWithTimeout(&teardownWG, 5*time.Second)
+			teardown.Wait(5 * time.Second)
 			prog.Kill()
 		case <-baseCtx.Done():
 		}
@@ -205,7 +205,7 @@ func main() {
 
 	_, runErr := prog.Run()
 	baseCancel()
-	waitWithTimeout(&teardownWG, 5*time.Second)
+	teardown.Wait(5 * time.Second)
 	<-sigDone
 
 	mainProcess := store != nil && isContainerMain()
@@ -244,18 +244,6 @@ func takeNotices(store *jobs.Store) []string {
 		_ = store.MarkNotified(j.Plan.ID)
 	}
 	return lines
-}
-
-func waitWithTimeout(wg *sync.WaitGroup, timeout time.Duration) {
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(timeout):
-	}
 }
 
 // isContainerMain reports whether the container ends when ffwiz exits: it is

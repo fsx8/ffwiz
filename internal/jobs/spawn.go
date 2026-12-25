@@ -15,7 +15,8 @@ var WorkerExecutable string
 
 // StartJob creates a job record in store and spawns a detached background
 // worker, confirming that the worker acquired its lock (or finished cleanly)
-// before returning.
+// before returning. It returns a ConflictError if a live job already writes to
+// the same output.
 func StartJob(store *Store, plan Plan) (Job, error) {
 	if store == nil {
 		return Job{}, errors.New("job store unavailable")
@@ -30,6 +31,17 @@ func StartJob(store *Store, plan Plan) (Job, error) {
 	}
 	if len(plan.OriginPIDs) == 0 {
 		plan.OriginPIDs = currentOriginPIDs()
+	}
+
+	// Held until the worker is alive, because only live jobs count as a
+	// conflict: otherwise two submissions at once would both pass the check.
+	submit, err := Lock(store.submitLockPath())
+	if err != nil {
+		return Job{}, err
+	}
+	defer submit.Unlock()
+	if err := store.checkConflict(plan); err != nil {
+		return Job{}, err
 	}
 
 	job, err := store.CreateJob(plan)
@@ -65,6 +77,7 @@ func StartWorker(store *Store, jobID string) error {
 	}
 
 	env := withEnv(os.Environ(), EnvStateDir, store.Root())
+	env = withEnv(env, EnvConfigDir, ConfigDir())
 	cmd, err := startDetachedWorker(exe, []string{"__worker", "--job", jobID}, env)
 	if err != nil {
 		return fmt.Errorf("start background worker: %w", err)

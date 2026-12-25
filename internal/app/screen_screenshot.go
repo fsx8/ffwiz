@@ -233,7 +233,7 @@ func (m *screenshotWizard) run(background bool) (tea.Model, tea.Cmd) {
 		m.err = conflict
 		return m, nil
 	}
-	if m.guard.shouldWarn(outPath) {
+	if m.guard.shouldWarn(outPath, &background) {
 		return m, nil
 	}
 	// Pass the canonical rendering of the parsed timestamp, not the raw

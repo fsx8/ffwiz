@@ -435,7 +435,7 @@ func (m *transformWizard) run(background bool) (tea.Model, tea.Cmd) {
 		m.err = conflict
 		return m, nil
 	}
-	if m.guard.shouldWarn(outPath) {
+	if m.guard.shouldWarn(outPath, &background) {
 		return m, nil
 	}
 	var cmd ffx.Cmd

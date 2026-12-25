@@ -347,7 +347,7 @@ func (m *joinWizard) launchJoin(background bool) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	// -y is passed to ffmpeg; make overwriting explicit.
-	if m.guard.shouldWarn(outPath) {
+	if m.guard.shouldWarn(outPath, &background) {
 		return m, nil
 	}
 	// The probe already measured every input: pin the

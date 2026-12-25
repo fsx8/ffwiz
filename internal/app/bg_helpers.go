@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"time"
@@ -40,7 +41,7 @@ func checkOutputConflict(cfg Config, outPath string) string {
 		return ""
 	}
 	if id, conflict := cfg.Store.HasActiveOutputConflict(outPath); conflict {
-		return fmt.Sprintf("output is already targeted by active background job #%s", id)
+		return jobs.ConflictError{JobID: id}.Error()
 	}
 	return ""
 }
@@ -57,18 +58,19 @@ func checkBatchConflict(cfg Config, dir, format string) string {
 	return ""
 }
 
+func startError(err error) string {
+	if conflict := (jobs.ConflictError{}); errors.As(err, &conflict) {
+		return conflict.Error()
+	}
+	return "failed to start background job: " + err.Error()
+}
+
 // launchSingleBackground starts a single-step ffmpeg command as a detached
 // background job and returns the confirmation screen push command.
 func launchSingleBackground(cfg Config, title, inputPath, outPath string, cmd execx.Cmd, expected time.Duration) (tea.Cmd, string) {
-	if msg := checkOutputConflict(cfg, outPath); msg != "" {
-		return nil, msg
-	}
 	store, err := resolveStore(cfg)
 	if err != nil {
 		return nil, "could not open background job store: " + err.Error()
-	}
-	if id, conflict := store.HasActiveOutputConflict(outPath); conflict {
-		return nil, fmt.Sprintf("output is already targeted by active background job #%s", id)
 	}
 	step := jobs.PlanStep{
 		Title:         title,
@@ -94,7 +96,7 @@ func launchSingleBackground(cfg Config, title, inputPath, outPath string, cmd ex
 	}
 	job, err := jobs.StartJob(store, plan)
 	if err != nil {
-		return nil, "failed to start background job: " + err.Error()
+		return nil, startError(err)
 	}
 	return push(newBgStartedScreen(cfg, job)), ""
 }
@@ -102,15 +104,9 @@ func launchSingleBackground(cfg Config, title, inputPath, outPath string, cmd ex
 // launchSequenceBackground starts a multi-step ffmpeg job (e.g. 2-pass ABR or
 // lossless concat join) as a detached background job.
 func launchSequenceBackground(cfg Config, title, inputLabel, outPath string, steps []jobs.PlanStep, tempPaths []string, tempFiles map[string]string, copyText string) (tea.Cmd, string) {
-	if msg := checkOutputConflict(cfg, outPath); msg != "" {
-		return nil, msg
-	}
 	store, err := resolveStore(cfg)
 	if err != nil {
 		return nil, "could not open background job store: " + err.Error()
-	}
-	if id, conflict := store.HasActiveOutputConflict(outPath); conflict {
-		return nil, fmt.Sprintf("output is already targeted by active background job #%s", id)
 	}
 	plan := jobs.Plan{
 		Kind:       jobs.KindSequence,
@@ -125,22 +121,16 @@ func launchSequenceBackground(cfg Config, title, inputLabel, outPath string, ste
 	}
 	job, err := jobs.StartJob(store, plan)
 	if err != nil {
-		return nil, "failed to start background job: " + err.Error()
+		return nil, startError(err)
 	}
 	return push(newBgStartedScreen(cfg, job)), ""
 }
 
 // launchBatchBackground starts a batch conversion as a detached background job.
 func launchBatchBackground(cfg Config, bp jobs.BatchPlan) (tea.Cmd, string) {
-	if msg := checkBatchConflict(cfg, bp.Dir, bp.Format); msg != "" {
-		return nil, msg
-	}
 	store, err := resolveStore(cfg)
 	if err != nil {
 		return nil, "could not open background job store: " + err.Error()
-	}
-	if id, conflict := store.HasActiveBatchConflict(bp.Dir, bp.Format); conflict {
-		return nil, fmt.Sprintf("directory/format conflicts with active background job #%s", id)
 	}
 	dirName := filepath.Base(bp.Dir)
 	if dirName == "" || dirName == "." {
@@ -156,7 +146,7 @@ func launchBatchBackground(cfg Config, bp jobs.BatchPlan) (tea.Cmd, string) {
 	}
 	job, err := jobs.StartJob(store, plan)
 	if err != nil {
-		return nil, "failed to start background job: " + err.Error()
+		return nil, startError(err)
 	}
 	return push(newBgStartedScreen(cfg, job)), ""
 }

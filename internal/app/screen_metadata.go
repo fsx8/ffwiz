@@ -378,7 +378,7 @@ func (m *metadataWizard) runTags(background bool) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	// -y is passed to ffmpeg; make overwriting explicit.
-	if m.guard.shouldWarn(outPath) {
+	if m.guard.shouldWarn(outPath, &background) {
 		return m, nil
 	}
 	cmd := ffx.BuildSetMetadataCmd(m.filePath, m.collectedTags(), outPath)
@@ -425,7 +425,7 @@ func (m *metadataWizard) runStrip(background bool) (tea.Model, tea.Cmd) {
 		m.err = conflict
 		return m, nil
 	}
-	if m.guard.shouldWarn(outPath) {
+	if m.guard.shouldWarn(outPath, &background) {
 		return m, nil
 	}
 	cmd := ffx.BuildStripMetadataCmd(m.filePath, m.streamCount, outPath)

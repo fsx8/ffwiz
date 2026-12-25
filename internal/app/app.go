@@ -21,9 +21,9 @@ type Config struct {
 	// every active ffmpeg, ffprobe, and encoder-detection child is terminated
 	// cleanly without orphaning. Defaults to context.Background() when nil.
 	BaseCtx context.Context
-	// Teardown tracks in-flight foreground runners so signal shutdown waits
+	// Teardown tracks in-flight foreground runs so signal shutdown waits
 	// for child death and partial-output/temp-file cleanup before exiting.
-	Teardown *sync.WaitGroup
+	Teardown *execx.InFlight
 	// Store provides access to background jobs state. Optional (nil disables
 	// background-job conflict checks in isolated unit tests).
 	Store *jobs.Store
@@ -41,7 +41,7 @@ func (c Config) baseCtx() context.Context {
 
 func (c Config) teardownAdd() {
 	if c.Teardown != nil {
-		c.Teardown.Add(1)
+		c.Teardown.Add()
 	}
 }
 

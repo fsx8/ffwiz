@@ -11,6 +11,8 @@ const (
 	PlanVersion  = 1
 	StateVersion = 1
 	MaxHistory   = 50
+	// MaxConcurrency bounds the queue limit.
+	MaxConcurrency = 8
 )
 
 type JobKind string
@@ -94,15 +96,22 @@ type Plan struct {
 	SubmittedAt time.Time `json:"submitted_at"`
 }
 
+// ChildProc identifies a process of a job. The start time guards against a
+// PID that was reused; only macOS needs and records it.
+type ChildProc struct {
+	PID       int   `json:"pid"`
+	StartTime int64 `json:"start_time,omitempty"`
+}
+
 // State is the mutable runtime state of a job, written atomically by the worker.
 type State struct {
 	Version int       `json:"version"`
 	ID      string    `json:"id"`
 	Status  JobStatus `json:"status"`
 
-	PID            int   `json:"pid,omitempty"`
-	ChildPID       int   `json:"child_pid,omitempty"`
-	ChildStartTime int64 `json:"child_start_time,omitempty"`
+	PID int `json:"pid,omitempty"`
+	// Children are the running ffmpeg/ffprobe processes; Batch has several.
+	Children []ChildProc `json:"children,omitempty"`
 
 	StartedAt  time.Time `json:"started_at,omitempty"`
 	FinishedAt time.Time `json:"finished_at,omitempty"`
