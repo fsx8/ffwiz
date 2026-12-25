@@ -137,11 +137,11 @@ func ensureWritableDir(dir string) error {
 // Starting with media.TempOutputPrefix (".ffwiz-tmp-") ensures directory
 // listings and Batch ignore it. The name is hashed because a prefix on top of
 // an already long file name could exceed the filesystem's limit.
-func TempOutputPath(jobID, finalPath string) string {
+func TempOutputPath(tag, finalPath string) string {
 	dir := filepath.Dir(finalPath)
 	base := filepath.Base(finalPath)
 	sum := sha256.Sum256([]byte(base))
-	return filepath.Join(dir, media.TempOutputPrefix+jobID+"-"+hex.EncodeToString(sum[:4])+filepath.Ext(base))
+	return filepath.Join(dir, media.TempOutputPrefix+tag+"-"+hex.EncodeToString(sum[:4])+filepath.Ext(base))
 }
 
 // NormalizePath canonicalizes a path for conflict comparison. The path itself

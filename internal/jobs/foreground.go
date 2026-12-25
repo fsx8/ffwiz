@@ -69,6 +69,19 @@ func reservedPlanPath(lockPath string) string {
 	return strings.TrimSuffix(lockPath, ".lock") + ".json"
 }
 
+// reservationLocks does not use filepath.Glob, which would misread a state
+// directory with brackets in its name.
+func (s *Store) reservationLocks() []string {
+	var locks []string
+	entries, _ := os.ReadDir(s.foregroundDir())
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".lock") {
+			locks = append(locks, filepath.Join(s.foregroundDir(), e.Name()))
+		}
+	}
+	return locks
+}
+
 // livePlans returns what live jobs and foreground runs are writing.
 func (s *Store) livePlans() []Plan {
 	var plans []Plan
@@ -76,8 +89,7 @@ func (s *Store) livePlans() []Plan {
 	for _, j := range active {
 		plans = append(plans, j.Plan)
 	}
-	locks, _ := filepath.Glob(filepath.Join(s.foregroundDir(), "*.lock"))
-	for _, path := range locks {
+	for _, path := range s.reservationLocks() {
 		if !IsLocked(path) {
 			continue
 		}
@@ -92,8 +104,7 @@ func (s *Store) livePlans() []Plan {
 // dropDeadReservations removes what crashed runs left behind. The caller holds
 // the submit lock, so no reservation is being made.
 func (s *Store) dropDeadReservations() {
-	locks, _ := filepath.Glob(filepath.Join(s.foregroundDir(), "*.lock"))
-	for _, path := range locks {
+	for _, path := range s.reservationLocks() {
 		if !IsLocked(path) {
 			_ = os.Remove(reservedPlanPath(path))
 			_ = os.Remove(path)

@@ -76,8 +76,11 @@ type BatchPlan struct {
 
 // Plan is the immutable, versioned specification of a background job.
 type Plan struct {
-	Version    int        `json:"version"`
-	ID         string     `json:"id"`
+	Version int    `json:"version"`
+	ID      string `json:"id"`
+	// TempTag names the job's unfinished files. The ID alone is not unique in a
+	// folder: two containers that share it each count their jobs from 1.
+	TempTag    string     `json:"temp_tag"`
 	Kind       JobKind    `json:"kind"`
 	Title      string     `json:"title"`
 	InputLabel string     `json:"input_label"`

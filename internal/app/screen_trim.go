@@ -35,6 +35,7 @@ type trimPending struct {
 	outPath    string
 	accurate   bool
 	background bool
+	overwrite  bool // the output existed, and the user confirmed that
 }
 
 type trimWizard struct {
@@ -313,6 +314,14 @@ func (m *trimWizard) probeKeyframesCmd() tea.Cmd {
 // the legacy behavior — rather than blocking the user.
 func (m *trimWizard) startTrim(msg trimKeyframesMsg) (tea.Model, tea.Cmd) {
 	p := m.pending
+	// Somebody else, such as a background job, may have finished a file under
+	// this name while the probe ran.
+	if !p.overwrite && m.guard.shouldWarn(p.outPath, &p.background) {
+		m.step = "form"
+		m.pending = trimPending{}
+		m.probeCancel = nil
+		return m, nil
+	}
 	if msg.dur > 0 && p.startSec >= msg.dur-0.05 {
 		m.step = "form"
 		m.err = fmt.Sprintf("start %s is at or after the end of the file (%s) — nothing to cut",
@@ -418,7 +427,7 @@ func (m *trimWizard) beginTrim(background bool) (tea.Model, tea.Cmd) {
 	}
 	startSec, _ := ffx.ParseTimeSpec(start)
 	endSec, _ := ffx.ParseTimeSpec(end)
-	m.pending = trimPending{startSec: startSec, endSec: endSec, outPath: outPath, accurate: m.accurate, background: background}
+	m.pending = trimPending{startSec: startSec, endSec: endSec, outPath: outPath, accurate: m.accurate, background: background, overwrite: outputExists(outPath)}
 	m.step = "snapping"
 	return m, tea.Batch(m.spin.Tick, m.probeKeyframesCmd())
 }

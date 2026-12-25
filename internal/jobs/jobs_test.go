@@ -421,7 +421,7 @@ func TestCorruptStateIsSweptAsInterrupted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	partial := TempOutputPath(j.Plan.ID, out)
+	partial := TempOutputPath(j.Plan.TempTag, out)
 	if err := os.WriteFile(partial, []byte("partial"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -550,5 +550,24 @@ func TestFailedLaunchKeepsItsReasonDespiteAProbe(t *testing.T) {
 	}
 	if st, _ := store.LoadState(j.Plan.ID); st.Status != StatusFailed || st.Error != "no such file" {
 		t.Fatalf("state = %+v", st)
+	}
+}
+
+func TestUnfinishedFilesOfSeparateStoresDiffer(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out.mp4")
+	names := map[string]bool{}
+	for range 2 { // such as two containers with one media folder
+		store, err := OpenAt(filepath.Join(t.TempDir(), "state"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		j, err := store.CreateJob(Plan{Kind: KindSingle, OutputPath: out})
+		if err != nil {
+			t.Fatal(err)
+		}
+		names[TempOutputPath(j.Plan.TempTag, out)] = true
+	}
+	if len(names) != 2 {
+		t.Fatalf("both jobs write to %v", names)
 	}
 }

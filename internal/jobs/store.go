@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -155,6 +156,7 @@ func (s *Store) CreateJob(plan Plan) (Job, error) {
 	now := time.Now()
 	plan.Version = PlanVersion
 	plan.ID = id
+	plan.TempTag = id + "-" + strings.ToLower(rand.Text()[:8])
 	if plan.SubmittedAt.IsZero() {
 		plan.SubmittedAt = now
 	}
@@ -478,7 +480,7 @@ func (s *Store) closeDeadJob(plan Plan, status JobStatus, reason string) (State,
 		_ = os.Remove(tp)
 	}
 	if plan.Kind != KindBatch && plan.OutputPath != "" {
-		_ = os.Remove(TempOutputPath(plan.ID, plan.OutputPath))
+		_ = os.Remove(TempOutputPath(plan.TempTag, plan.OutputPath))
 	}
 	removeAll(plan.TempPaths)
 	st.Children, st.TempOutputs = nil, nil

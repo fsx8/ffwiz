@@ -14,7 +14,7 @@ import (
 // StepsRunOptions configures RunSteps for foreground or background execution.
 type StepsRunOptions struct {
 	UseTempOutput bool
-	JobID         string
+	TempTag       string // Plan.TempTag
 	FinalOutput   string
 	TempPaths     []string
 
@@ -84,7 +84,7 @@ func RunSteps(ctx context.Context, runner execx.Runner, steps []PlanStep, opts S
 		tmpOut      string
 	)
 	if opts.UseTempOutput && finalOut != "" {
-		tmpOut = TempOutputPath(opts.JobID, finalOut)
+		tmpOut = TempOutputPath(opts.TempTag, finalOut)
 	} else if finalOut != "" {
 		if fi, err := os.Stat(finalOut); err == nil {
 			outExisted, outModified = true, fi.ModTime()

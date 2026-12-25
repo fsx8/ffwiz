@@ -257,3 +257,63 @@ func TestForegroundRunRefusesAnOutputInUse(t *testing.T) {
 		t.Fatal("ffmpeg was started")
 	}
 }
+
+func TestRetryAsksBeforeOverwriting(t *testing.T) {
+	jobs.WorkerExecutable = filepath.Join(t.TempDir(), "missing") // enough to see the attempt
+	defer func() { jobs.WorkerExecutable = "" }()
+	store, err := jobs.OpenAt(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "out.mp4")
+	j, err := store.CreateJob(jobs.Plan{Kind: jobs.KindSingle, OutputPath: out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j.State.Status = jobs.StatusCancelled
+	if err := store.SaveState(j.State); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(out, nil, 0o600); err != nil { // by a later run
+		t.Fatal(err)
+	}
+	m := newJobsScreen(Config{Store: store})
+	m.Update(keyMsg("r"))
+	if m.errMsg != "" || !strings.Contains(m.View(), "will overwrite the existing") {
+		t.Fatalf("no question asked:\n%s", m.View())
+	}
+	m.Update(keyMsg("n"))
+	if m.errMsg != "" || !m.jobCfg.NotifyOnComplete {
+		t.Fatal("any other key must only abort")
+	}
+	m.Update(keyMsg("r"))
+	m.Update(keyMsg("y"))
+	if !strings.Contains(m.errMsg, "retry failed") {
+		t.Fatalf("y did not retry: %q", m.errMsg)
+	}
+}
+
+func TestTrimAsksAboutAFileThatAppearedDuringTheProbe(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out.mp4")
+	m := newTrimWizard(Config{Prober: &fakeProber{}}, "in.mp4")
+	m.start.SetValue("0")
+	m.end.SetValue("5")
+	m.out.SetValue(out)
+	m.beginTrim(true)
+	if m.step != "snapping" {
+		t.Fatalf("step = %q, err %q", m.step, m.err)
+	}
+	if err := os.WriteFile(out, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, cmd := m.startTrim(trimKeyframesMsg{keyframes: []float64{0}, dur: 10}); cmd != nil || m.step != "form" {
+		t.Fatal("the new file would be overwritten")
+	}
+	if m.guard.armedFor != out || !m.guard.background {
+		t.Fatalf("guard = %+v", m.guard)
+	}
+	m.beginTrim(false) // Enter confirms, still in the background
+	if m.step != "snapping" || !m.pending.background || !m.pending.overwrite {
+		t.Fatalf("pending = %+v", m.pending)
+	}
+}

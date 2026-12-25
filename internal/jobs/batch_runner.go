@@ -49,7 +49,7 @@ type BatchResult struct {
 // BatchRunOptions configures RunBatch for foreground or background use.
 type BatchRunOptions struct {
 	UseTempOutput bool
-	JobID         string
+	TempTag       string // Plan.TempTag
 	ProbeTimeout  time.Duration
 
 	// ResolveEncode optionally computes per-file ffx.Reencode (used by the
@@ -394,7 +394,7 @@ func RunBatch(ctx context.Context, runner execx.Runner, prober ffprobe.Prober, p
 		var outExisted bool
 		var outModTime time.Time
 		if opts.UseTempOutput {
-			writePath = TempOutputPath(opts.JobID, finalOutPath)
+			writePath = TempOutputPath(opts.TempTag, finalOutPath)
 			tempOutput(writePath, true)
 			defer tempOutput(writePath, false)
 		} else {

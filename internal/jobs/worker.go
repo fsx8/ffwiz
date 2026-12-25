@@ -180,7 +180,7 @@ func RunWorker(store *Store, jobID string) int {
 		logFile.Printf("=== Batch conversion: dir=%s format=%s", plan.Batch.Dir, plan.Batch.Format)
 		res := RunBatch(runCtx, runner, prober, *plan.Batch, BatchRunOptions{
 			UseTempOutput: true,
-			JobID:         jobID,
+			TempTag:       plan.TempTag,
 			OnLog: func(line string) {
 				logFile.WriteLine(line)
 			},
@@ -261,7 +261,7 @@ func RunWorker(store *Store, jobID string) int {
 
 	res := RunSteps(runCtx, runner, plan.Steps, StepsRunOptions{
 		UseTempOutput: true,
-		JobID:         jobID,
+		TempTag:       plan.TempTag,
 		FinalOutput:   plan.OutputPath,
 		TempPaths:     plan.TempPaths,
 		OnStepStart: func(idx int, step PlanStep) {

@@ -90,7 +90,7 @@ Two-tier contract: unit tests assert on generated arguments and model state with
 ### Background jobs
 
 - One detached `ffwiz __worker --job <id>` per job, no daemon. Liveness is the held `worker.lock`, never a PID. `IsLocked` probes with a shared lock and owners use `tryLockWait`, because a probe can briefly be in the way. Read liveness before state (`GetJob`): only a dead worker's state is final
-- `internal/jobs` holds the only run logic (`RunSteps`, `RunBatch`); the foreground screens call it too. Workers write to `.ffwiz-tmp-<id>-<hash><ext>` next to the output, flush, then rename, so an existing file survives failure, cancel and crash. A plan must be plain data: anything a retry needs to recreate goes into `TempPaths`/`TempFiles`
+- `internal/jobs` holds the only run logic (`RunSteps`, `RunBatch`); the foreground screens call it too. Workers write to `.ffwiz-tmp-<id>-<random>-<hash><ext>` next to the output, flush, then rename, so an existing file survives failure, cancel and crash. A plan must be plain data: anything a retry needs to recreate goes into `TempPaths`/`TempFiles`
 - Workers do no encoder detection. Batch therefore stores two encoder choices, for 8-bit and for HDR/10-bit files
 - Use a new session (`setsid`), not `systemd-run --user`: without lingering the latter dies at logout (verified on Ubuntu 24.04)
 - Completion line: the terminal the job came from, else the user's most recently used one, else the next ffwiz start. A terminal the user does not own is skipped; Tailscale SSH gives ownership only to login shells, not to `ssh host command`. A running TUI holds a lock for its terminal and shows the notice itself

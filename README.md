@@ -269,7 +269,7 @@ If that terminal is closed, the line goes to the one you used last, or appears t
 
 - Jobs run one at a time, in order. Change the limit, start a job right away, retry one or turn the line off in **Background Jobs** in the main menu.
 - The output gets its name only when it is complete. A failed or cancelled job leaves an existing file untouched.
-- Two runs never write to the same file: ffwiz refuses the second one, also from another window.
+- ffwiz refuses to start a second run that writes the same file, also from another window. This does not work between separate containers, or if ffwiz cannot write its state folder.
 - After a crash or reboot a job is shown as `interrupted`. Nothing restarts by itself; retry starts from the beginning.
 - **Linux:** some systems are set to end everything at logout (`KillUserProcesses=yes`). ffwiz warns you when you start a job there.
 - **Windows:** surviving an SSH logout and the line in the terminal are not tested yet.

@@ -28,6 +28,7 @@ type jobsScreen struct {
 	w, h    int
 
 	confirmCancelID string
+	confirmRetryID  string // its output exists by now
 	statusMsg       string
 	errMsg          string
 	style           lipgloss.Style
@@ -156,6 +157,18 @@ func (m *jobsScreen) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
+		if id := m.confirmRetryID; id != "" {
+			m.confirmRetryID = ""
+			if k := msg.String(); k == "y" || k == "Y" {
+				if j, err := m.store.GetJob(id); err != nil {
+					m.errMsg = err.Error()
+				} else {
+					m.retry(j)
+				}
+			}
+			return m, nil
+		}
+
 		switch msg.String() {
 		case "q":
 			return m, tea.Quit
@@ -222,19 +235,12 @@ func (m *jobsScreen) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "r":
 			if j, ok := m.selectedJob(); ok && m.store != nil &&
 				(j.State.Status == jobs.StatusFailed || j.State.Status == jobs.StatusCancelled || j.State.Status == jobs.StatusInterrupted) {
-				newJob, err := jobs.Retry(m.store, j.Plan)
-				if err != nil {
-					m.statusMsg = ""
-					m.errMsg = "retry failed: " + err.Error()
-				} else {
-					m.statusMsg = fmt.Sprintf("Retried as job #%s.", newJob.Plan.ID)
-					m.errMsg = ""
-					if m.detail {
-						m.selID = newJob.Plan.ID
-					}
-					m.refresh()
-					m.cursor = max(0, slices.IndexFunc(m.jobs, func(j jobs.Job) bool { return j.Plan.ID == newJob.Plan.ID }))
+				if j.Plan.Batch == nil && outputExists(j.Plan.OutputPath) {
+					m.confirmRetryID = j.Plan.ID
+					m.statusMsg, m.errMsg = "", ""
+					return m, nil
 				}
+				m.retry(j)
 			}
 			return m, nil
 		case "+", "=":
@@ -271,6 +277,22 @@ func (m *jobsScreen) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 	return m, nil
+}
+
+func (m *jobsScreen) retry(j jobs.Job) {
+	newJob, err := jobs.Retry(m.store, j.Plan)
+	if err != nil {
+		m.statusMsg = ""
+		m.errMsg = "retry failed: " + err.Error()
+	} else {
+		m.statusMsg = fmt.Sprintf("Retried as job #%s.", newJob.Plan.ID)
+		m.errMsg = ""
+		if m.detail {
+			m.selID = newJob.Plan.ID
+		}
+		m.refresh()
+		m.cursor = max(0, slices.IndexFunc(m.jobs, func(j jobs.Job) bool { return j.Plan.ID == newJob.Plan.ID }))
+	}
 }
 
 // saveSettings applies next only if it could be written: workers read the file.
@@ -344,6 +366,9 @@ func (m *jobsScreen) listView() string {
 	}
 	sb.WriteString("\n" + styleMuted.Render(fmt.Sprintf("Settings: Queue limit %d (-/+) • Completion line: %s (n)", m.jobCfg.Concurrency, notifyLabel)) + "\n")
 
+	if m.confirmRetryID != "" {
+		sb.WriteString("\n" + styleWarn.Render(fmt.Sprintf("Job #%s will overwrite the existing output file. Press y to confirm, any other key to abort.", m.confirmRetryID)) + "\n")
+	}
 	if m.confirmCancelID != "" {
 		sb.WriteString("\n" + styleWarn.Render(fmt.Sprintf("Cancel job #%s? Press y to confirm, any other key to abort.", m.confirmCancelID)) + "\n")
 	}
@@ -380,6 +405,9 @@ func (m *jobsScreen) detailView() string {
 	sb.WriteString("\n" + styleMuted.Render("Log:") + "\n")
 	sb.WriteString(m.vp.View() + "\n")
 
+	if m.confirmRetryID != "" {
+		sb.WriteString(styleWarn.Render(fmt.Sprintf("Job #%s will overwrite the existing output file. Press y to confirm, any other key to abort.", m.confirmRetryID)) + "\n")
+	}
 	if m.confirmCancelID != "" {
 		sb.WriteString(styleWarn.Render(fmt.Sprintf("Cancel job #%s? Press y to confirm, any other key to abort.", m.confirmCancelID)) + "\n")
 	}

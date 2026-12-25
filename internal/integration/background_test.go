@@ -537,7 +537,7 @@ func TestBackgroundCancelRunningAndQueued(t *testing.T) {
 		t.Fatalf("pre-existing out1 was corrupted: err=%v content=%q", err, string(got))
 	}
 	// No temp output left behind.
-	if _, err := os.Stat(jobs.TempOutputPath(j1.Plan.ID, out1)); !os.IsNotExist(err) {
+	if _, err := os.Stat(jobs.TempOutputPath(j1.Plan.TempTag, out1)); !os.IsNotExist(err) {
 		t.Fatalf("temp output still exists after cancel")
 	}
 }
@@ -653,7 +653,7 @@ func TestBackgroundHardKilledWorker(t *testing.T) {
 	if data, err := os.ReadFile(outPath); err != nil || string(data) != "intact-before-crash" {
 		t.Fatalf("pre-existing output damaged: err=%v data=%q", err, string(data))
 	}
-	if _, err := os.Stat(jobs.TempOutputPath(j.Plan.ID, outPath)); !os.IsNotExist(err) {
+	if _, err := os.Stat(jobs.TempOutputPath(j.Plan.TempTag, outPath)); !os.IsNotExist(err) {
 		t.Fatalf("temp output not cleaned by sweep")
 	}
 }

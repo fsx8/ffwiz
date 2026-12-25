@@ -66,7 +66,8 @@ func startError(err error) string {
 }
 
 // reserveOutput tells other ffwiz processes what a foreground run writes. It only
-// fails on a conflict: without a usable store the run is as safe as it ever was.
+// fails on a conflict, on purpose: a full disk in the home directory must not
+// stop every encode, and without a store there are no background jobs either.
 func reserveOutput(cfg Config, plan jobs.Plan) (release func(), err error) {
 	if cfg.Store == nil {
 		return func() {}, nil

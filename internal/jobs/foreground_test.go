@@ -13,7 +13,7 @@ import (
 )
 
 func TestForegroundRunReservesItsOutput(t *testing.T) {
-	store, err := OpenAt(filepath.Join(t.TempDir(), "state"))
+	store, err := OpenAt(filepath.Join(t.TempDir(), "state[1]")) // not a glob
 	if err != nil {
 		t.Fatal(err)
 	}
