@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fsx8/ffwiz/internal/jobs"
 )
@@ -100,5 +101,35 @@ func TestSubcommandsDoNotCreateFFmpegLog(t *testing.T) {
 
 	if _, err := os.Stat(filepath.Join(work, "ffmpeg_log.txt")); !os.IsNotExist(err) {
 		t.Fatalf("subcommands must not create ffmpeg_log.txt")
+	}
+}
+
+func TestCancelReportsAJobThatFinishedFirst(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	t.Setenv(jobs.EnvStateDir, stateDir)
+	store, err := jobs.OpenAt(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []jobs.JobStatus{jobs.StatusDone, jobs.StatusCancelled} {
+		j, err := store.CreateJob(jobs.Plan{Kind: jobs.KindSingle})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { // the worker's answer to the request
+			for !store.IsCancelRequested(j.Plan.ID) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			st := j.State
+			st.Status = status
+			_ = store.SaveState(st)
+		}()
+		var out bytes.Buffer
+		if code := runCancel([]string{j.Plan.ID}, &out, &out); code != 0 {
+			t.Fatalf("exit code %d: %s", code, out.String())
+		}
+		if got := strings.Contains(out.String(), "Cancelled"); got != (status == jobs.StatusCancelled) {
+			t.Errorf("job ended %q, but cancel printed %q", status, out.String())
+		}
 	}
 }

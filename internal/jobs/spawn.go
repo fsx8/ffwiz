@@ -49,12 +49,8 @@ func StartJob(store *Store, plan Plan) (Job, error) {
 		return Job{}, fmt.Errorf("create job: %w", err)
 	}
 	if err := StartWorker(store, job.Plan.ID); err != nil {
-		// Mark failed so the broken launch does not linger as queued.
-		st := job.State
-		st.Status = StatusFailed
-		st.Error = "failed to launch worker: " + err.Error()
-		st.FinishedAt = time.Now()
-		_ = store.SaveState(st)
+		// Do not leave the broken launch queued.
+		store.closeDeadJob(job.Plan, StatusFailed, "failed to launch worker: "+err.Error())
 		return Job{}, err
 	}
 	if updated, err := store.GetJob(job.Plan.ID); err == nil {
@@ -112,6 +108,10 @@ func StartWorker(store *Store, jobID string) error {
 		case <-deadline.C:
 			// The job is about to be reported as failed, so it must not start.
 			_ = cmd.Process.Kill()
+			select {
+			case <-exitCh:
+			case <-time.After(2 * time.Second):
+			}
 			return errors.New("timed out waiting for background worker to start")
 		case <-ticker.C:
 		}

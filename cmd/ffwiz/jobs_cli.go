@@ -200,7 +200,11 @@ func runCancel(args []string, stdout, stderr io.Writer) int {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if cur, err := store.GetJob(id); err == nil && cur.State.Status.IsTerminal() {
-			fmt.Fprintf(stdout, "Cancelled job #%s.\n", id)
+			if cur.State.Status == jobs.StatusCancelled {
+				fmt.Fprintf(stdout, "Cancelled job #%s.\n", id)
+			} else { // it ended before the request reached it
+				fmt.Fprintf(stdout, "Job #%s is already %s.\n", id, cur.State.Status)
+			}
 			return 0
 		}
 		time.Sleep(100 * time.Millisecond)

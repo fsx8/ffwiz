@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -62,7 +63,15 @@ func (m *jobsScreen) refresh() {
 		m.errMsg = err.Error()
 		return
 	}
+	// New jobs are inserted at the top: keep the selection on its job.
+	sel := ""
+	if m.cursor < len(m.jobs) {
+		sel = m.jobs[m.cursor].Plan.ID
+	}
 	m.jobs = list
+	if i := slices.IndexFunc(list, func(j jobs.Job) bool { return j.Plan.ID == sel }); i >= 0 {
+		m.cursor = i
+	}
 	if m.cursor >= len(m.jobs) && len(m.jobs) > 0 {
 		m.cursor = len(m.jobs) - 1
 	}
@@ -224,6 +233,7 @@ func (m *jobsScreen) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						m.selID = newJob.Plan.ID
 					}
 					m.refresh()
+					m.cursor = max(0, slices.IndexFunc(m.jobs, func(j jobs.Job) bool { return j.Plan.ID == newJob.Plan.ID }))
 				}
 			}
 			return m, nil

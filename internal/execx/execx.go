@@ -185,6 +185,9 @@ func (r runner) prepareCmd(c *exec.Cmd) {
 }
 
 func (r runner) Run(ctx context.Context, cmd Cmd) (string, string, error) {
+	if r.opts.KillOnParentDeath {
+		containChildren()
+	}
 	if r.opts.KillOnParentDeath && needsLockedOSThread {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
@@ -197,9 +200,6 @@ func (r runner) Run(ctx context.Context, cmd Cmd) (string, string, error) {
 	if err := c.Start(); err != nil {
 		return "", "", err
 	}
-	if r.opts.KillOnParentDeath {
-		attachChildToJob(c)
-	}
 	if r.opts.OnStart != nil && c.Process != nil {
 		r.opts.OnStart(c.Process.Pid)
 	}
@@ -211,6 +211,9 @@ func (r runner) Run(ctx context.Context, cmd Cmd) (string, string, error) {
 }
 
 func (r runner) RunStreaming(ctx context.Context, cmd Cmd, onStdout, onStderr func(line string)) (int, error) {
+	if r.opts.KillOnParentDeath {
+		containChildren()
+	}
 	if r.opts.KillOnParentDeath && needsLockedOSThread {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
@@ -255,9 +258,6 @@ func (r runner) RunStreaming(ctx context.Context, cmd Cmd, onStdout, onStderr fu
 			errW.Close()
 		}
 		return 0, err
-	}
-	if r.opts.KillOnParentDeath {
-		attachChildToJob(c)
 	}
 	if r.opts.OnStart != nil && c.Process != nil {
 		r.opts.OnStart(c.Process.Pid)

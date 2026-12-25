@@ -94,7 +94,7 @@ Two-tier contract: unit tests assert on generated arguments and model state with
 - Workers do no encoder detection. Batch therefore stores two encoder choices, for 8-bit and for HDR/10-bit files
 - Use a new session (`setsid`), not `systemd-run --user`: without lingering the latter dies at logout (verified on Ubuntu 24.04)
 - Completion line: the terminal the job came from, else the user's most recently used one, else the next ffwiz start. A terminal the user does not own is skipped; Tailscale SSH gives ownership only to login shells, not to `ssh host command`. A running TUI holds a lock for its terminal and shows the notice itself
-- Hard-killed worker: ffmpeg dies with it on Linux (`Pdeathsig`) and Windows (job object). macOS has neither, so the next start stops it after checking its start time
+- Hard-killed worker: ffmpeg dies with it on Linux (`Pdeathsig`) and Windows (the worker puts itself in a kill-on-close job object). macOS has neither, so the next start stops it after checking its start time
 - `StartJob` checks for an output conflict and starts the worker under one lock (`submit.lock`), because only live jobs count as a conflict; the checks in the screens are just early feedback
 - The state directory holds commands we run, so `OpenAt` refuses one that others own or can write to. Paths are made absolute, since workers change directory
 - Foreground shutdown waits for every child, probes included: `main` hands out an `execx.Tracked` runner. Do not create another runner for the TUI

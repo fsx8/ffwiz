@@ -69,10 +69,10 @@ type effectsWizard struct {
 	probing      bool
 	spin         spinner.Model
 
-	probeCancel       context.CancelFunc // cancels the in-flight probe on ctrl+c
-	probeSeq          int                // increments per probe; stale results are dropped
-	reverseWarned     bool               // reverse-RAM warning already shown for this output step
-	reverseBackground bool               // the run waiting for that warning is a background run
+	probeCancel   context.CancelFunc // cancels the in-flight probe on ctrl+c
+	probeSeq      int                // increments per probe; stale results are dropped
+	reverseWarned bool               // reverse-RAM warning already shown for this output step
+	reverseBgFor  string             // output of the background run that warning is holding back
 
 	err   string
 	style lipgloss.Style
@@ -563,7 +563,7 @@ func (m *effectsWizard) applyProbe(msg effectsAudioMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *effectsWizard) beginOutput() (tea.Model, tea.Cmd) {
-	m.reverseWarned, m.reverseBackground = false, false
+	m.reverseWarned, m.reverseBgFor = false, ""
 	switch m.op {
 	case "speed":
 		m.out.SetValue(ffx.SpeedOutputName(m.filePath, m.factor))
@@ -631,9 +631,10 @@ func (m *effectsWizard) runMode(background bool) (tea.Model, tea.Cmd) {
 	// territory, instead of letting the OOM killer end the run.
 	if m.op == "reverse" && m.hasVideo && !m.reverseWarned {
 		if est := reverseMemEstimateBytes(m.videoW, m.videoH, m.videoDur, m.fps); est > reverseMemWarnBytes {
-			m.reverseWarned, m.reverseBackground = true, background
+			m.reverseWarned = true
 			how := ""
 			if background {
+				m.reverseBgFor = outPath
 				how = " in the background"
 			}
 			m.err = "Reversing buffers the whole clip in RAM (~" +
@@ -642,8 +643,8 @@ func (m *effectsWizard) runMode(background bool) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	}
-	background = background || m.reverseBackground
-	m.reverseBackground = false
+	background = background || m.reverseBgFor == outPath
+	m.reverseBgFor = ""
 	if m.guard.shouldWarn(outPath, &background) {
 		return m, nil
 	}

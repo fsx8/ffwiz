@@ -248,6 +248,7 @@ func RunWorker(store *Store, jobID string) int {
 		finalState := st
 		stateMu.Unlock()
 
+		_ = slotLock.Unlock() // a blocked terminal must not hold up the next job
 		finishNotification(store, Job{Plan: plan, State: finalState})
 		return 0
 	}
@@ -330,6 +331,7 @@ func RunWorker(store *Store, jobID string) int {
 	finalState := st
 	stateMu.Unlock()
 
+	_ = slotLock.Unlock() // a blocked terminal must not hold up the next job
 	finishNotification(store, Job{Plan: plan, State: finalState})
 	return 0
 }

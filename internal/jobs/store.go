@@ -453,46 +453,45 @@ func (s *Store) Sweep() ([]Job, error) {
 			(IsLocked(s.submitLockPath()) || time.Since(j.Plan.SubmittedAt) < 5*time.Second) {
 			continue
 		}
-		// Acquire the worker lock briefly to prevent racing with a late start.
-		lock, ok, lerr := TryLock(s.WorkerLockPath(j.Plan.ID))
-		if lerr != nil || !ok {
-			continue
+		if st, ok := s.closeDeadJob(j.Plan, StatusInterrupted, "interrupted (worker exited unexpectedly)"); ok {
+			j.State = st
+			interrupted = append(interrupted, j)
 		}
-		// Re-read state under the lock.
-		st, err := s.LoadState(j.Plan.ID)
-		if err != nil || !st.Status.IsActive() {
-			_ = lock.Unlock()
-			continue
-		}
-		for _, c := range st.Children {
-			verifyAndKillOrphan(c.PID, c.StartTime)
-		}
-		for _, tp := range st.TempOutputs {
-			_ = os.Remove(tp)
-		}
-		if j.Plan.Kind != KindBatch && j.Plan.OutputPath != "" {
-			_ = os.Remove(TempOutputPath(j.Plan.ID, j.Plan.OutputPath))
-		}
-		st.Children = nil
-		st.TempOutputs = nil
-		for _, tp := range j.Plan.TempPaths {
-			if tp != "" {
-				_ = os.RemoveAll(tp)
-			}
-		}
-		st.Status = StatusInterrupted
-		st.FinishedAt = time.Now()
-		if st.Error == "" {
-			st.Error = "interrupted (worker exited unexpectedly)"
-		}
-		_ = s.SaveState(st)
-		_ = lock.Unlock()
-
-		j.State = st
-		j.Alive = false
-		interrupted = append(interrupted, j)
 	}
 	return interrupted, nil
+}
+
+// closeDeadJob gives an active job without a worker a final status and removes
+// what the worker left behind. It reports false if the job is not dead after all.
+func (s *Store) closeDeadJob(plan Plan, status JobStatus, reason string) (State, bool) {
+	// Held so that a late worker cannot start meanwhile.
+	lock, ok, err := TryLock(s.WorkerLockPath(plan.ID))
+	if err != nil || !ok {
+		return State{}, false
+	}
+	defer lock.Unlock()
+	st, err := s.LoadState(plan.ID) // again, now under the lock
+	if err != nil || !st.Status.IsActive() {
+		return State{}, false
+	}
+	for _, c := range st.Children {
+		verifyAndKillOrphan(c.PID, c.StartTime)
+	}
+	for _, tp := range st.TempOutputs {
+		_ = os.Remove(tp)
+	}
+	if plan.Kind != KindBatch && plan.OutputPath != "" {
+		_ = os.Remove(TempOutputPath(plan.ID, plan.OutputPath))
+	}
+	removeAll(plan.TempPaths)
+	st.Children, st.TempOutputs = nil, nil
+	st.Status = status
+	st.FinishedAt = time.Now()
+	if st.Error == "" {
+		st.Error = reason
+	}
+	_ = s.SaveState(st)
+	return st, true
 }
 
 // PruneHistory removes the oldest finished job directories when more than

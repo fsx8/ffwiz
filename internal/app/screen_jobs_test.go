@@ -187,11 +187,34 @@ func TestWarningsKeepBackgroundMode(t *testing.T) {
 	}
 
 	// Another file name is another run.
-	m = newWizard()
-	m.reverseWarned = true
-	m.Update(tea.KeyMsg{Type: tea.KeyCtrlG})
-	m.out.SetValue(filepath.Join(filepath.Dir(out), "new.mp4"))
-	if _, cmd := m.Update(keyMsg("enter")); cmd == nil || m.err != "" {
-		t.Fatalf("expected a normal run, err %q", m.err)
+	for _, warned := range []bool{true, false} { // overwrite warning, memory warning
+		m = newWizard()
+		m.reverseWarned = warned
+		m.Update(tea.KeyMsg{Type: tea.KeyCtrlG})
+		m.out.SetValue(filepath.Join(filepath.Dir(out), "new.mp4"))
+		if _, cmd := m.Update(keyMsg("enter")); cmd == nil || m.err != "" {
+			t.Fatalf("expected a normal run, err %q", m.err)
+		}
+	}
+}
+
+func TestJobsScreenKeepsTheSelectedJob(t *testing.T) {
+	store, err := jobs.OpenAt(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := store.CreateJob(jobs.Plan{Kind: jobs.KindSingle}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := newJobsScreen(Config{Store: store})
+	m.Update(keyMsg("j")) // job #1, below #2
+	if _, err := store.CreateJob(jobs.Plan{Kind: jobs.KindSingle}); err != nil {
+		t.Fatal(err)
+	}
+	m.Update(jobsTickMsg{})
+	if j, ok := m.selectedJob(); !ok || j.Plan.ID != "1" {
+		t.Fatalf("a job from another terminal moved the selection to #%s", j.Plan.ID)
 	}
 }

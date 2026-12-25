@@ -222,7 +222,7 @@ func main() {
 
 	// Exiting would take the container, and every background job, with it.
 	if mainProcess {
-		waitForContainerJobs(store)
+		waitForContainerJobs(store, sigCh)
 	}
 }
 
@@ -289,7 +289,9 @@ func stopContainerJobs(store *jobs.Store) {
 	}
 }
 
-func waitForContainerJobs(store *jobs.Store) {
+// waitForContainerJobs keeps using the signal channel of the TUI, so that a
+// signal that arrives in between is not lost.
+func waitForContainerJobs(store *jobs.Store, sigCh <-chan os.Signal) {
 	active, err := store.ActiveJobs()
 	if err != nil || len(active) == 0 {
 		return
@@ -301,10 +303,6 @@ func waitForContainerJobs(store *jobs.Store) {
 	fmt.Printf("ffwiz: %d background job(s) still running. Container will exit when they finish.\n", len(active))
 	fmt.Printf("Check progress with: docker exec %s ffwiz status\n", host)
 	fmt.Println("Ctrl+C stops the jobs. To leave them running: Ctrl+P Ctrl+Q")
-
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, shutdownSignals()...)
-	defer signal.Stop(sigCh)
 
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()

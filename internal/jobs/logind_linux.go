@@ -3,58 +3,45 @@
 package jobs
 
 import (
+	"maps"
 	"os"
-	"os/user"
 	"path/filepath"
 	"slices"
 	"strings"
 )
 
-// KillUserProcessesWarning returns a warning string when systemd-logind is
-// configured with KillUserProcesses=yes and lingering is not enabled for the
-// current user. Returns "" otherwise.
+// KillUserProcessesWarning returns a warning when systemd-logind is configured
+// to end everything a user started at logout, else "". Lingering does not help:
+// it keeps the user's service manager running, not processes of a session.
 func KillUserProcessesWarning() string {
-	if InDocker() {
+	if InDocker() || !parseLogindKillUserProcesses(logindConfigFiles("/")) {
 		return ""
 	}
-	if !logindKillsUserProcesses() {
-		return ""
-	}
-	if u, err := user.Current(); err == nil && u.Username != "" {
-		if _, err := os.Stat(filepath.Join("/var/lib/systemd/linger", u.Username)); err == nil {
-			return ""
-		}
-	}
-	return "Warning: systemd-logind has KillUserProcesses=yes; background jobs may be killed on logout unless lingering is enabled (loginctl enable-linger)."
+	return "Warning: this system ends background jobs when you log out (KillUserProcesses=yes in systemd's logind.conf). An administrator can change that."
 }
 
-func logindKillsUserProcesses() bool {
-	// Read in systemd precedence order (lowest to highest); last setting wins.
+// logindConfigFiles lists the configuration in the order systemd applies it: the
+// main file, then all drop-ins sorted by name. A file in /etc replaces one with
+// the same name in /run, and that one in /usr/lib.
+func logindConfigFiles(root string) []string {
 	var files []string
-	for _, dir := range []string{
-		"/usr/lib/systemd/logind.conf.d",
-		"/run/systemd/logind.conf.d",
-		"/etc/systemd/logind.conf.d",
-	} {
-		if dir == "/etc/systemd/logind.conf.d" {
-			files = append(files, "/etc/systemd/logind.conf")
+	dropins := map[string]string{}
+	for _, dir := range []string{"etc", "run", "usr/lib"} {
+		base := filepath.Join(root, dir, "systemd", "logind.conf")
+		if _, err := os.Stat(base); err == nil && len(files) == 0 {
+			files = append(files, base)
 		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		var names []string
+		entries, _ := os.ReadDir(base + ".d")
 		for _, e := range entries {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), ".conf") {
-				names = append(names, e.Name())
+			if _, seen := dropins[e.Name()]; !seen && strings.HasSuffix(e.Name(), ".conf") {
+				dropins[e.Name()] = filepath.Join(base+".d", e.Name())
 			}
 		}
-		slices.Sort(names)
-		for _, name := range names {
-			files = append(files, filepath.Join(dir, name))
-		}
 	}
-	return parseLogindKillUserProcesses(files)
+	for _, name := range slices.Sorted(maps.Keys(dropins)) {
+		files = append(files, dropins[name])
+	}
+	return files
 }
 
 func parseLogindKillUserProcesses(files []string) bool {

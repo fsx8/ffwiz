@@ -27,48 +27,31 @@ func setProcessGroup(c *exec.Cmd, opts Options) {
 	}
 }
 
-var (
-	killJobOnce sync.Once
-	killJob     windows.Handle
-)
+var containOnce sync.Once
 
-func getKillOnCloseJob() windows.Handle {
-	killJobOnce.Do(func() {
+// containChildren puts this process into a kill-on-close Job Object. Children
+// are in it from their first instruction, and when this process ends, however
+// that happens, its handle closes and takes them along.
+func containChildren() {
+	containOnce.Do(func() {
 		job, err := windows.CreateJobObject(nil, nil)
 		if err != nil {
 			return
 		}
 		var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 		info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-		if _, err := windows.SetInformationJobObject(
+		_, err = windows.SetInformationJobObject(
 			job,
 			windows.JobObjectExtendedLimitInformation,
 			uintptr(unsafe.Pointer(&info)),
 			uint32(unsafe.Sizeof(info)),
-		); err != nil {
-			_ = windows.CloseHandle(job)
-			return
+		)
+		if err == nil {
+			err = windows.AssignProcessToJobObject(job, windows.CurrentProcess())
 		}
-		killJob = job
+		if err != nil {
+			_ = windows.CloseHandle(job)
+		}
+		// Otherwise the handle stays open for the life of the process.
 	})
-	return killJob
-}
-
-// attachChildToJob assigns the started child process to a process-wide
-// kill-on-close Job Object so hard-killing the worker terminates its
-// ffmpeg children immediately.
-func attachChildToJob(c *exec.Cmd) {
-	if c.Process == nil {
-		return
-	}
-	job := getKillOnCloseJob()
-	if job == 0 {
-		return
-	}
-	h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(c.Process.Pid))
-	if err != nil {
-		return
-	}
-	defer windows.CloseHandle(h)
-	_ = windows.AssignProcessToJobObject(job, h)
 }

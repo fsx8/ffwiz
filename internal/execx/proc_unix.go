@@ -24,4 +24,4 @@ func setProcessGroup(c *exec.Cmd, opts Options) {
 	}
 }
 
-func attachChildToJob(_ *exec.Cmd) {}
+func containChildren() {}
