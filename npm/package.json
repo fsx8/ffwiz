@@ -9,7 +9,7 @@
   },
   "homepage": "https://github.com/fsx8/ffwiz",
   "bin": {
-    "ffwiz": "./run.js"
+    "ffwiz": "run.js"
   },
   "files": [
     "install.js",

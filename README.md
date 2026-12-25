@@ -163,7 +163,11 @@ Every release also tags them by version (`vX.Y.Z`, `vX.Y.Z-amd`, `vX.Y.Z-nvidia`
 npm install -g ffwiz
 ```
 
-A thin wrapper package that downloads the matching prebuilt binary from the latest release at install time (needs `tar`, which ships with macOS, Linux, and Windows 10+).
+A thin wrapper package that downloads the matching prebuilt binary from the release (needs `tar`, which ships with macOS, Linux, and Windows 10+). On npm 12+, install scripts are blocked by default, so the binary downloads on first run instead — or pass `--allow-scripts=ffwiz` to download during install (needed for offline use or read-only global directories):
+
+```bash
+npm install -g --allow-scripts=ffwiz ffwiz
+```
 
 ### 5. go install
 
