@@ -116,7 +116,7 @@ func newBurnSubsWizard(cfg Config, filePath string) *burnSubsWizard {
 func (m *burnSubsWizard) close() { m.enc.cancelDetect() }
 
 func (m *burnSubsWizard) Init() tea.Cmd {
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	ctx, cancel := context.WithTimeout(m.cfg.baseCtx(), probeTimeout)
 	m.probeCancel = cancel
 	return tea.Batch(m.spin.Tick, m.enc.detect(m), func() tea.Msg {
 		defer cancel()
@@ -341,7 +341,11 @@ func (m *burnSubsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, nil
 			case "output":
-				return m.run()
+				return m.run(false)
+			}
+		default:
+			if m.step == "output" && isBgKey(msg, m.out.Focused()) {
+				return m.run(true)
 			}
 		}
 	}
@@ -377,7 +381,7 @@ func (m *burnSubsWizard) beginOutput() (tea.Model, tea.Cmd) {
 	return m, textinput.Blink
 }
 
-func (m *burnSubsWizard) run() (tea.Model, tea.Cmd) {
+func (m *burnSubsWizard) run(background bool) (tea.Model, tea.Cmd) {
 	outName := strings.TrimSpace(m.out.Value())
 	if outName == "" {
 		m.err = "output file is required"
@@ -389,7 +393,11 @@ func (m *burnSubsWizard) run() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	outPath := resolveOutputPath(filepath.Dir(m.filePath), outName)
-	if m.guard.shouldWarn(outPath) {
+	if conflict := checkOutputConflict(m.cfg, outPath); conflict != "" {
+		m.err = conflict
+		return m, nil
+	}
+	if m.guard.shouldWarn(outPath, &background) {
 		return m, nil
 	}
 	inPath := m.filePath
@@ -404,8 +412,20 @@ func (m *burnSubsWizard) run() (tea.Model, tea.Cmd) {
 		}
 	}
 	cmd := ffx.BuildBurnSubtitlesCmd(inPath, subPath, m.subIdx, outPath, m.layout, m.enc.option(outPath))
+	expected := time.Duration(0)
 	if m.dur > 0 {
-		return m, push(newExecScreen(m.cfg, "Burning in subtitles…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(m.dur*float64(time.Second))))
+		expected = time.Duration(m.dur * float64(time.Second))
+	}
+	if background {
+		bgCmd, errMsg := launchSingleBackground(m.cfg, "Burning in subtitles…", m.filePath, outPath, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected)
+		if errMsg != "" {
+			m.err = errMsg
+			return m, nil
+		}
+		return m, bgCmd
+	}
+	if expected > 0 {
+		return m, push(newExecScreen(m.cfg, "Burning in subtitles…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
 	}
 	return m, push(newExecScreen(m.cfg, "Burning in subtitles…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 }

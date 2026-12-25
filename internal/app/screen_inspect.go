@@ -49,7 +49,7 @@ func newInspectScreen(cfg Config, filePath string) *inspectModel {
 }
 
 func (m *inspectModel) Init() tea.Cmd {
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	ctx, cancel := context.WithTimeout(m.cfg.baseCtx(), probeTimeout)
 	m.probeCancel = cancel
 	return tea.Batch(m.spin.Tick, func() tea.Msg {
 		defer cancel()

@@ -184,9 +184,16 @@ func (m *metadataWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m.confirmStrip()
 			case "output":
 				if m.op == "edit" {
-					return m.runTags()
+					return m.runTags(false)
 				}
-				return m.runStrip()
+				return m.runStrip(false)
+			}
+		default:
+			if m.step == "output" && isBgKey(msg, m.out.Focused()) {
+				if m.op == "edit" {
+					return m.runTags(true)
+				}
+				return m.runStrip(true)
 			}
 		}
 		if m.step == "probing" {
@@ -240,7 +247,7 @@ func (m *metadataWizard) probeCmd() tea.Cmd {
 	if prober == nil {
 		return func() tea.Msg { return metadataProbeMsg{err: errors.New("no prober available"), seq: seq, owner: m} }
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	ctx, cancel := context.WithTimeout(m.cfg.baseCtx(), probeTimeout)
 	m.probeCancel = cancel
 	return func() tea.Msg {
 		defer cancel()
@@ -358,7 +365,7 @@ func (m *metadataWizard) applyTags() (tea.Model, tea.Cmd) {
 
 // runTags launches the lossless tag update against the (possibly edited)
 // output path.
-func (m *metadataWizard) runTags() (tea.Model, tea.Cmd) {
+func (m *metadataWizard) runTags(background bool) (tea.Model, tea.Cmd) {
 	outName := strings.TrimSpace(m.out.Value())
 	if outName == "" {
 		m.err = "output file is required"
@@ -366,13 +373,29 @@ func (m *metadataWizard) runTags() (tea.Model, tea.Cmd) {
 	}
 	m.err = ""
 	outPath := resolveOutputPath(filepath.Dir(m.filePath), outName)
+	if conflict := checkOutputConflict(m.cfg, outPath); conflict != "" {
+		m.err = conflict
+		return m, nil
+	}
 	// -y is passed to ffmpeg; make overwriting explicit.
-	if m.guard.shouldWarn(outPath) {
+	if m.guard.shouldWarn(outPath, &background) {
 		return m, nil
 	}
 	cmd := ffx.BuildSetMetadataCmd(m.filePath, m.collectedTags(), outPath)
+	expected := time.Duration(0)
 	if m.dur > 0 {
-		return m, push(newExecScreen(m.cfg, "Updating metadata…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(m.dur*float64(time.Second))))
+		expected = time.Duration(m.dur * float64(time.Second))
+	}
+	if background {
+		bgCmd, errMsg := launchSingleBackground(m.cfg, "Updating metadata…", m.filePath, outPath, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected)
+		if errMsg != "" {
+			m.err = errMsg
+			return m, nil
+		}
+		return m, bgCmd
+	}
+	if expected > 0 {
+		return m, push(newExecScreen(m.cfg, "Updating metadata…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
 	}
 	return m, push(newExecScreen(m.cfg, "Updating metadata…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 }
@@ -390,7 +413,7 @@ func (m *metadataWizard) confirmStrip() (tea.Model, tea.Cmd) {
 	return m, textinput.Blink
 }
 
-func (m *metadataWizard) runStrip() (tea.Model, tea.Cmd) {
+func (m *metadataWizard) runStrip(background bool) (tea.Model, tea.Cmd) {
 	outName := strings.TrimSpace(m.out.Value())
 	if outName == "" {
 		m.err = "output file is required"
@@ -398,12 +421,28 @@ func (m *metadataWizard) runStrip() (tea.Model, tea.Cmd) {
 	}
 	m.err = ""
 	outPath := resolveOutputPath(filepath.Dir(m.filePath), outName)
-	if m.guard.shouldWarn(outPath) {
+	if conflict := checkOutputConflict(m.cfg, outPath); conflict != "" {
+		m.err = conflict
+		return m, nil
+	}
+	if m.guard.shouldWarn(outPath, &background) {
 		return m, nil
 	}
 	cmd := ffx.BuildStripMetadataCmd(m.filePath, m.streamCount, outPath)
+	expected := time.Duration(0)
 	if m.dur > 0 {
-		return m, push(newExecScreen(m.cfg, "Stripping metadata…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(m.dur*float64(time.Second))))
+		expected = time.Duration(m.dur * float64(time.Second))
+	}
+	if background {
+		bgCmd, errMsg := launchSingleBackground(m.cfg, "Stripping metadata…", m.filePath, outPath, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected)
+		if errMsg != "" {
+			m.err = errMsg
+			return m, nil
+		}
+		return m, bgCmd
+	}
+	if expected > 0 {
+		return m, push(newExecScreen(m.cfg, "Stripping metadata…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
 	}
 	return m, push(newExecScreen(m.cfg, "Stripping metadata…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 }
@@ -450,7 +489,7 @@ func (m *metadataWizard) View() string {
 				"Enter to confirm • Esc to go back • q to quit"))
 	case "output":
 		warnLine := renderWarnLine(m.guard)
-		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + "\n\nEnter to run • Esc to go back • q to quit")
+		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + "\n\nEnter to run • Ctrl+G background • Esc to go back • q to quit")
 	default:
 		return m.style.Render(m.opList.View() + "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
 			"Enter to select • Esc to go back • q to quit"))

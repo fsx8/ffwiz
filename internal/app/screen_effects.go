@@ -72,6 +72,7 @@ type effectsWizard struct {
 	probeCancel   context.CancelFunc // cancels the in-flight probe on ctrl+c
 	probeSeq      int                // increments per probe; stale results are dropped
 	reverseWarned bool               // reverse-RAM warning already shown for this output step
+	reverseBgFor  string             // output of the background run that warning is holding back
 
 	err   string
 	style lipgloss.Style
@@ -276,7 +277,11 @@ func (m *effectsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "loudnorm":
 				return m.selectLoudnorm()
 			case "output":
-				return m.run()
+				return m.runMode(false)
+			}
+		default:
+			if m.step == "output" && isBgKey(msg, m.out.Focused()) {
+				return m.runMode(true)
 			}
 		}
 		if m.step == "probing" {
@@ -402,7 +407,7 @@ func (m *effectsWizard) probeCmd() tea.Cmd {
 	if prober == nil {
 		return func() tea.Msg { return effectsAudioMsg{err: errors.New("no prober available"), seq: seq, owner: m} }
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	ctx, cancel := context.WithTimeout(m.cfg.baseCtx(), probeTimeout)
 	m.probeCancel = cancel
 	return func() tea.Msg {
 		defer cancel()
@@ -558,7 +563,7 @@ func (m *effectsWizard) applyProbe(msg effectsAudioMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *effectsWizard) beginOutput() (tea.Model, tea.Cmd) {
-	m.reverseWarned = false
+	m.reverseWarned, m.reverseBgFor = false, ""
 	switch m.op {
 	case "speed":
 		m.out.SetValue(ffx.SpeedOutputName(m.filePath, m.factor))
@@ -602,6 +607,10 @@ func (m *effectsWizard) outputPath() string {
 }
 
 func (m *effectsWizard) run() (tea.Model, tea.Cmd) {
+	return m.runMode(false)
+}
+
+func (m *effectsWizard) runMode(background bool) (tea.Model, tea.Cmd) {
 	outName := strings.TrimSpace(m.out.Value())
 	if outName == "" {
 		m.err = "output file is required"
@@ -613,7 +622,8 @@ func (m *effectsWizard) run() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	outPath := resolveOutputPath(filepath.Dir(m.filePath), outName)
-	if m.guard.shouldWarn(outPath) {
+	if conflict := checkOutputConflict(m.cfg, outPath); conflict != "" {
+		m.err = conflict
 		return m, nil
 	}
 	// Reversing buffers the whole decoded clip in ffmpeg's RAM; warn
@@ -622,11 +632,21 @@ func (m *effectsWizard) run() (tea.Model, tea.Cmd) {
 	if m.op == "reverse" && m.hasVideo && !m.reverseWarned {
 		if est := reverseMemEstimateBytes(m.videoW, m.videoH, m.videoDur, m.fps); est > reverseMemWarnBytes {
 			m.reverseWarned = true
+			how := ""
+			if background {
+				m.reverseBgFor = outPath
+				how = " in the background"
+			}
 			m.err = "Reversing buffers the whole clip in RAM (~" +
 				strconv.FormatFloat(float64(est)/float64(1<<30), 'f', 1, 64) +
-				" GB estimated). Enter again to continue, or Esc to trim a shorter section first."
+				" GB estimated). Enter again to continue" + how + ", or Esc to trim a shorter section first."
 			return m, nil
 		}
+	}
+	background = background || m.reverseBgFor == outPath
+	m.reverseBgFor = ""
+	if m.guard.shouldWarn(outPath, &background) {
+		return m, nil
 	}
 	var cmd ffx.Cmd
 	title := ""
@@ -656,12 +676,24 @@ func (m *effectsWizard) run() (tea.Model, tea.Cmd) {
 		cmd = ffx.BuildMuteCmd(m.filePath, outPath)
 		title = "Muting audio…"
 	}
+	expected := time.Duration(0)
 	if m.videoDur > 0 {
 		expectedSec := m.videoDur
 		if m.op == "speed" && m.factor > 0 {
 			expectedSec /= m.factor
 		}
-		return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(expectedSec*float64(time.Second))))
+		expected = time.Duration(expectedSec * float64(time.Second))
+	}
+	if background {
+		bgCmd, errMsg := launchSingleBackground(m.cfg, title, m.filePath, outPath, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected)
+		if errMsg != "" {
+			m.err = errMsg
+			return m, nil
+		}
+		return m, bgCmd
+	}
+	if expected > 0 {
+		return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
 	}
 	return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 }

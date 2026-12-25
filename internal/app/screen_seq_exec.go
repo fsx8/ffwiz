@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/fsx8/ffwiz/internal/execx"
 	ffx "github.com/fsx8/ffwiz/internal/ffmpeg"
+	"github.com/fsx8/ffwiz/internal/jobs"
 )
 
 // seqExecStep is one ffmpeg invocation in a multi-pass run (e.g. 2-pass ABR).
@@ -71,16 +71,14 @@ type seqExecModel struct {
 	copyText string // optional self-contained command override for clipboard export
 	style    lipgloss.Style
 
-	tailBuf     []string
-	outPath     string
-	outExisted  bool
-	outModified time.Time
+	tailBuf []string
+	outPath string
 }
 
 func newSeqExecScreen(cfg Config, steps []seqExecStep, expectedTotal time.Duration, cleanup func(), copyText ...string) *seqExecModel {
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(cfg.baseCtx())
 	title := "Running…"
 	var cmd execx.Cmd
 	if len(steps) > 0 {
@@ -125,41 +123,39 @@ func (m *seqExecModel) Init() tea.Cmd {
 			break
 		}
 	}
-	m.outExisted, m.outModified = false, time.Time{}
-	if m.outPath != "" {
-		if fi, err := os.Stat(m.outPath); err == nil {
-			m.outExisted, m.outModified = true, fi.ModTime()
-		}
-	}
 
 	if m.cfg.Runner == nil {
 		m.finishRun(execDoneMsg{err: errors.New("no runner configured")})
 	} else {
+		m.cfg.teardownAdd()
 		go m.runSequence()
 	}
 	return tea.Batch(m.spin.Tick, pollSeqExec(m))
 }
 
 func (m *seqExecModel) runSequence() {
-	var finalRes execDoneMsg
-	for i, step := range m.steps {
-		if m.ctx.Err() != nil {
-			finalRes = execDoneMsg{exitCode: -1, err: m.ctx.Err()}
-			break
-		}
-		m.stepCh <- seqStepStartMsg{index: i, title: step.title, cmd: step.cmd}
-		streamCmd := execx.Cmd{Name: step.cmd.Name, Args: ffx.AddProgressArgs(step.cmd.Args)}
-		if m.cfg.Logger != nil {
-			m.cfg.Logger.Printf("=== %s: %s", step.title, step.cmd.String())
-		}
-		exitCode, err := m.cfg.Runner.RunStreaming(m.ctx, streamCmd,
-			func(line string) {
+	defer m.cfg.teardownDone()
+	planSteps := make([]jobs.PlanStep, len(m.steps))
+	for i, s := range m.steps {
+		planSteps[i] = jobs.PlanStep{Title: s.title, Cmd: s.cmd}
+	}
+	res := runForeground(m.cfg, m.outPath, func() jobs.StepsResult {
+		return jobs.RunSteps(m.ctx, m.cfg.Runner, planSteps, jobs.StepsRunOptions{
+			UseTempOutput: false,
+			FinalOutput:   m.outPath,
+			OnStepStart: func(i int, step jobs.PlanStep) {
+				m.stepCh <- seqStepStartMsg{index: i, title: step.Title, cmd: step.Cmd}
+				if m.cfg.Logger != nil {
+					m.cfg.Logger.Printf("=== %s: %s", step.Title, step.Cmd.String())
+				}
+			},
+			OnProgress: func(line string) {
 				select {
 				case m.progCh <- line:
 				default:
 				}
 			},
-			func(line string) {
+			OnStderr: func(line string) {
 				if line != "" {
 					m.tailBuf = appendBoundedLine(m.tailBuf, line, execTailLines)
 				}
@@ -170,41 +166,21 @@ func (m *seqExecModel) runSequence() {
 				if m.cfg.Logger != nil {
 					m.cfg.Logger.Printf("%s", line)
 				}
-			})
-		if err != nil {
-			finalRes = execDoneMsg{exitCode: exitCode, err: err}
-			break
-		}
-	}
-	m.finishRun(finalRes)
+			},
+		})
+	})
+	m.finishRun(execDoneMsg{exitCode: res.ExitCode, err: res.Err})
 }
 
 func (m *seqExecModel) finishRun(res execDoneMsg) {
 	if res.tail == nil && len(m.tailBuf) > 0 {
 		res.tail = append([]string(nil), m.tailBuf...)
 	}
-	if res.err != nil && res.exitCode != 0 {
-		m.removePartialOutput()
-	}
 	if m.cleanup != nil {
 		m.cleanup()
 	}
 	m.doneCh <- res
 	m.exitOnce.Do(func() { close(m.exitCh) })
-}
-
-func (m *seqExecModel) removePartialOutput() {
-	if m.outPath == "" {
-		return
-	}
-	fi, err := os.Stat(m.outPath)
-	if err != nil {
-		return
-	}
-	if m.outExisted && fi.ModTime().Equal(m.outModified) {
-		return
-	}
-	_ = os.Remove(m.outPath)
 }
 
 func (m *seqExecModel) drainChannels() {

@@ -209,7 +209,11 @@ func (m *transformWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "crop":
 				return m.applyCrop()
 			case "output":
-				return m.run()
+				return m.run(false)
+			}
+		default:
+			if m.step == "output" && isBgKey(msg, m.out.Focused()) {
+				return m.run(true)
 			}
 		case "tab", "down":
 			if m.step == "crop" {
@@ -281,7 +285,7 @@ func (m *transformWizard) probeCmd() tea.Cmd {
 	if prober == nil {
 		return func() tea.Msg { return transformProbeMsg{err: errors.New("no prober available"), seq: seq, owner: m} }
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	ctx, cancel := context.WithTimeout(m.cfg.baseCtx(), probeTimeout)
 	m.probeCancel = cancel
 	return func() tea.Msg {
 		defer cancel()
@@ -415,7 +419,7 @@ func (m *transformWizard) beginOutput() (tea.Model, tea.Cmd) {
 	return m, textinput.Blink
 }
 
-func (m *transformWizard) run() (tea.Model, tea.Cmd) {
+func (m *transformWizard) run(background bool) (tea.Model, tea.Cmd) {
 	outName := strings.TrimSpace(m.out.Value())
 	if outName == "" {
 		m.err = "output file is required"
@@ -427,7 +431,11 @@ func (m *transformWizard) run() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	outPath := resolveOutputPath(filepath.Dir(m.filePath), outName)
-	if m.guard.shouldWarn(outPath) {
+	if conflict := checkOutputConflict(m.cfg, outPath); conflict != "" {
+		m.err = conflict
+		return m, nil
+	}
+	if m.guard.shouldWarn(outPath, &background) {
 		return m, nil
 	}
 	var cmd ffx.Cmd
@@ -452,8 +460,20 @@ func (m *transformWizard) run() (tea.Model, tea.Cmd) {
 		cmd = ffx.BuildCropCmd(m.filePath, m.cropX, m.cropY, m.cropW, m.cropH, outPath, m.hdr.layout, m.enc.option(outPath))
 		title = "Cropping video…"
 	}
+	expected := time.Duration(0)
 	if m.hdr.dur > 0 {
-		return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(m.hdr.dur*float64(time.Second))))
+		expected = time.Duration(m.hdr.dur * float64(time.Second))
+	}
+	if background {
+		bgCmd, errMsg := launchSingleBackground(m.cfg, title, m.filePath, outPath, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected)
+		if errMsg != "" {
+			m.err = errMsg
+			return m, nil
+		}
+		return m, bgCmd
+	}
+	if expected > 0 {
+		return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
 	}
 	return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
 }

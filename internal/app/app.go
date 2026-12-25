@@ -9,6 +9,7 @@ import (
 
 	"github.com/fsx8/ffwiz/internal/execx"
 	"github.com/fsx8/ffwiz/internal/ffprobe"
+	"github.com/fsx8/ffwiz/internal/jobs"
 )
 
 type Config struct {
@@ -16,6 +17,38 @@ type Config struct {
 	Runner      execx.Runner
 	Prober      ffprobe.Prober
 	InitialPath string
+	// BaseCtx is cancelled when the process receives SIGHUP/SIGTERM/SIGINT so
+	// every active ffmpeg, ffprobe, and encoder-detection child is terminated
+	// cleanly without orphaning. Defaults to context.Background() when nil.
+	BaseCtx context.Context
+	// Teardown tracks in-flight foreground runs so signal shutdown waits
+	// for child death and partial-output/temp-file cleanup before exiting.
+	Teardown *execx.InFlight
+	// Store provides access to background jobs state. Optional (nil disables
+	// background-job conflict checks in isolated unit tests).
+	Store *jobs.Store
+	// InitialNotices are one-time completion/interruption lines to display
+	// when the TUI starts.
+	InitialNotices []string
+}
+
+func (c Config) baseCtx() context.Context {
+	if c.BaseCtx != nil {
+		return c.BaseCtx
+	}
+	return context.Background()
+}
+
+func (c Config) teardownAdd() {
+	if c.Teardown != nil {
+		c.Teardown.Add()
+	}
+}
+
+func (c Config) teardownDone() {
+	if c.Teardown != nil {
+		c.Teardown.Done()
+	}
 }
 
 func CheckFFmpegFFprobe(ctx context.Context, runner execx.Runner) error {

@@ -58,6 +58,33 @@ jobs:
       - name: Run unit tests
         run: go test ./...
 
+      - name: Run Windows detach and cancel test
+        run: go test -v ./cmd/ffwiz -run TestDetachAndCancelPortable
+
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Run unit tests
+        run: go test ./...
+
+      - name: Run macOS detach and cancel test
+        run: go test -v ./cmd/ffwiz -run TestDetachAndCancelPortable
+
   # ffmpeg 4.4 (Ubuntu 22.04's apt ffmpeg): the oldest line the trim
   # output-side seek and the apad whole_dur assumptions must hold on.
   # The ubuntu-22.04 runner label is deprecated and fully unsupported

@@ -33,7 +33,8 @@ func TestMainMenu_EnterNavigatesPerItem(t *testing.T) {
 		{"single-file entry opens the file picker", 0, newFilePicker(Config{}, "."), false},
 		{"join entry opens the join wizard", 1, newJoinWizard(Config{}, "."), false},
 		{"batch entry opens the batch wizard", 2, newBatchWizard(Config{}, "."), false},
-		{"exit entry quits", 3, nil, true},
+		{"background jobs entry opens jobs screen", 3, newJobsScreen(Config{}), false},
+		{"exit entry quits", 4, nil, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

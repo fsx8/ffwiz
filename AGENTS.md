@@ -18,11 +18,13 @@
 - **Metadata Editor**: lossless tag edit (`-metadata`, keys sorted for determinism) and full strip (`-map_metadata -1 -map_chapters -1` plus per-stream tag clears; `-map 0` is required so ffmpeg's auto-selection does not drop "non-best" streams)
 - **Copy-Command & Headless `--print` Mode**: `execx.Cmd.String()` shell-quotes arguments safely for copy-paste; exec screens (`y`/`c`) and confirm screens (`c`) copy the exact ffmpeg command to the clipboard (falling back to `ffmpeg_log.txt` in headless environments). `ffwiz --print <action> [flags] <file>` runs probe + deterministic generator headlessly without starting the TUI and prints the shell-escaped command(s) (supports `compress`, `trim`, `extract-audio`, `resize`, `rotate`, `flip`, `crop`, `speed`, `reverse`, `mute`, `loudnorm`, `screenshot`, `burn-subs`; interactive-only `tracks`, `batch`, `metadata`, `join` are documented as unsupported)
 - **Live Progress Bar**: ffmpeg runs with `-nostats -progress pipe:1`; stdout lines are parsed (`internal/ffmpeg/progress.go`) against ffprobe-derived total duration and rendered as a percent bar with ETA — wizards that know the output length better than flag parsing (trim cuts, target-size 2-pass, screenshot grabs, side-input converts) pin an explicit expected total instead
+- **Background Runs**: explicit opt-in on every screen that starts ffmpeg (`b`, or `Ctrl+G` while a file name field has focus; not `Ctrl+B`, tmux's prefix). `ffwiz status [id] [--watch] [--json]`, `cancel <id>`, `logs <id>`, plus the **Background Jobs** screen (live log, cancel, retry, start now, queue limit, completion line on/off). When a job ends, one line is printed to the user's terminal. See "Background jobs" below
 
 ### Architecture
 
-- `cmd/ffwiz/`: Application entrypoint (flag parsing, `-version`, `-path`)
-- `internal/app/`: Bubble Tea screens and navigation (stack-based: menus + wizards + exec view)
+- `cmd/ffwiz/`: Application entrypoint (flag parsing, `-version`, `-path`, `--print`, `status`/`cancel`/`logs`/`__worker` subcommands, SIGHUP/SIGTERM/SIGINT teardown, Docker PID 1 wait/reap)
+- `internal/app/`: Bubble Tea screens and navigation (stack-based: menus + wizards + exec view + Background Jobs screen)
+- `internal/jobs/`: UI-free job runner (`RunSteps`, `RunBatch` shared by foreground screens and background workers), versioned plan/state storage (`0700` per-job dirs under `$XDG_STATE_HOME/ffwiz` / platform equivalent), OS file locks (`flock`/`LockFileEx`), lock-based queue, detached worker launcher, completion-line TTY delivery, output reservations of foreground runs, crash sweep (`interrupted`), and logind check
 - `internal/ffmpeg/`: Deterministic FFmpeg argument generation (one file per feature, no subprocesses here)
 - `internal/ffprobe/`: ffprobe JSON parsing and probing
 - Encoder settings: `ffmpeg/encoders.go` (the table of video encoders and `VideoSettings` -> args) and `ffmpeg/audioenc.go` (`AudioSettings`) are the single source for encode flags in Modify Tracks and Compress; `app/capabilities.go` verifies hardware encoders with trial encodes and explains failures; `app/encoder_panel.go` is the shared settings UI. `app/encode_rows.go` is the "Video:/Audio:" rows every other re-encoding screen shows (default codec rule in `defaultCodec`); their generators take the choice as a trailing `ffmpeg.Reencode`, and a plain `ColorProps` there keeps the historical software command (used by `--print`)
@@ -66,12 +68,12 @@ go run ./cmd/ffwiz            # or: go build ./cmd/ffwiz
 
 - Core FFmpeg argument generation lives in `internal/ffmpeg/` and must stay deterministic (pure functions -> `Cmd{Args}`)
 - UI flows live in `internal/app/` on Bubble Tea components; navigation via `push`/`pop`/`replace` cmds in `nav.go`
-- All subprocess execution goes through `internal/execx` and must respect context cancellation (Ctrl+C/Esc must never orphan a running ffmpeg)
+- All subprocess execution goes through `internal/execx` and must respect context cancellation (Ctrl+C/Esc/SIGHUP/SIGTERM on normal foreground runs must never orphan a running ffmpeg, ffprobe, or encoder-detection child — explicit background runs are the sole exception and belong to their worker process)
 
 ### Error Handling
 
 - Errors are logged to `ffmpeg_log.txt` in the working directory
-- Ctrl+C cancels in-flight ffmpeg; screens show streamed stderr in a viewport. Quitting while a command runs is structural: the screen's cancel command blocks until the process group is dead before the program exits, and `execx.RunStreaming` drains pipes through exec-managed copiers so a grandchild holding them can only delay return by `execx`'s WaitDelay, never hang it
+- Ctrl+C, SIGHUP, and SIGTERM cancel in-flight foreground ffmpeg/ffprobe children; screens show streamed stderr in a viewport. Quitting while a command runs is structural: the screen's cancel command (and main's `execx.InFlight` wait) blocks until the process group is dead and partial outputs/temp files are removed before the program exits, and `execx.RunStreaming` drains pipes through exec-managed copiers so a grandchild holding them can only delay return by `execx`'s WaitDelay, never hang it
 - Progress flags are added at execution sites via `ffmpeg.AddProgressArgs`, never inside the deterministic generators themselves
 
 ### Testing
@@ -81,9 +83,23 @@ Two-tier contract: unit tests assert on generated arguments and model state with
 - `go test ./...` — deterministic command/argument generation tests; no FFmpeg execution
 - `go test -tags=integration ./...` — end-to-end tests that run real ffmpeg/ffprobe through every feature (trim, join, track editing, batch/GIF, progress parsing) plus a remux scenario matrix over `hdr4k.mkv` (remove/convert audio, keep/remove subtitles, metadata/tag preservation, mkv→mp4/webm container adaptation); they self-skip when tools or fixtures are missing
 - `scripts/testmedia.sh` — regenerates the deterministic fixture set into `testmedia/` (gitignored; lavfi sources, ~25s to build). Includes `hdr4k.mkv`: 4K HEVC 10-bit HDR10 with DTS 5.1 + EAC3 5.1 + AAC and 4 subtitle tracks, plus `hdr_small.mkv`: 480x270 HEVC 10-bit HDR10 + stereo AAC for the fast HDR re-encode tests (both lay the HDR signaling in via the `setparams` filter, never the `-color_*` flags). Note: ffmpeg can only ENCODE DTS core (`-strict -2`, experimental encoder) — DTS-HD MA is decode-only upstream; a true HD-MA sample would have to be supplied manually
-- CI: `.github/workflows/tests.yml` runs both tiers on every push/PR (installs ffmpeg + generates fixtures)
+- CI: `.github/workflows/tests.yml` runs both tiers on Linux on every push/PR (installs ffmpeg + generates fixtures; FFmpeg 4.4, the distro version and 8); Windows and macOS jobs run the unit tests and the detach test. macOS runners are sometimes unavailable, which shows as a cancelled job after 15 minutes
 - Automated PR review: CodeRabbit + Greptile (GitHub Apps, free OSS tiers) and Codex review every PR — config lives in `.coderabbit.yaml` (quiet profile; path instructions mirror the invariants above). Until the repo reaches 10 stars, CodeRabbit must be triggered manually per PR with `@coderabbitai review`
 - Before handing back work: `gofmt -l .`, `go vet ./...`, `go build ./...`, `go test ./...`
+
+### Background jobs
+
+- One detached `ffwiz __worker --job <id>` per job, no daemon. Liveness is the held `worker.lock`, never a PID. `IsLocked` probes with a shared lock and owners use `tryLockWait`, because a probe can briefly be in the way. Read liveness before state (`GetJob`): only a dead worker's state is final
+- `internal/jobs` holds the only run logic (`RunSteps`, `RunBatch`); the foreground screens call it too. Workers write to `.ffwiz-tmp-<id>-<random>-<hash><ext>` next to the output, flush, then rename, so an existing file survives failure, cancel and crash. A plan must be plain data: anything a retry needs to recreate goes into `TempPaths`/`TempFiles`
+- Workers do no encoder detection. Batch therefore stores two encoder choices, for 8-bit and for HDR/10-bit files
+- Use a new session (`setsid`), not `systemd-run --user`: without lingering the latter dies at logout (verified on Ubuntu 24.04)
+- Completion line: the terminal the job came from, else the user's most recently used one, else the next ffwiz start. A terminal the user does not own is skipped; Tailscale SSH gives ownership only to login shells, not to `ssh host command`. A running TUI holds a lock for its terminal and shows the notice itself
+- Hard-killed worker: ffmpeg dies with it on Linux (`Pdeathsig`) and Windows (the worker puts itself in a kill-on-close job object). macOS has neither, so the next start stops it after checking its start time
+- `StartJob` checks for an output conflict and starts the worker under one lock (`submit.lock`), because only live jobs count as a conflict; the checks in the screens are just early feedback. Foreground runs register their output the same way (`ReserveForeground`, held until the partial output is cleaned up)
+- The state directory holds commands we run, so `OpenAt` refuses one that others own or can write to. Paths are made absolute, since workers change directory
+- Foreground shutdown waits for every child, probes included: `main` hands out an `execx.Tracked` runner. Do not create another runner for the TUI
+- Docker: as the container's main process ffwiz stays until the jobs end, and stops them cleanly on `docker stop`. State is in `/tmp`, because HOME is the user's mounted folder
+- Windows and macOS are covered by CI's detach test only (cancel, hard-killed worker, double submission, with a stand-in for ffmpeg); surviving a Windows SSH logout and the Windows completion line are unverified
 
 ### Hardware encoding
 

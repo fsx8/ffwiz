@@ -54,16 +54,23 @@ func outputExists(path string) bool {
 // on an existing output arms the warning, the second confirms it. Commands
 // run with -y, so overwriting must be a deliberate act.
 type overwriteGuard struct {
-	armedFor string
+	armedFor   string
+	background bool // the run waiting for confirmation is a background run
 }
 
 // shouldWarn returns true when outPath exists but has not been confirmed
 // yet, arming the guard in that case. A confirmed or non-existing path
-// clears it, so renaming the output rearms the warning.
-func (g *overwriteGuard) shouldWarn(outPath string) bool {
-	if outputExists(outPath) && g.armedFor != outPath {
-		g.armedFor = outPath
+// clears it, so renaming the output rearms the warning. The Enter that confirms
+// a background run must not turn it into a normal one, so background is set
+// again in that case.
+func (g *overwriteGuard) shouldWarn(outPath string, background *bool) bool {
+	confirmed := g.armedFor == outPath
+	if !confirmed && outputExists(outPath) {
+		g.armedFor, g.background = outPath, *background
 		return true
+	}
+	if confirmed && g.background {
+		*background = true
 	}
 	g.armedFor = ""
 	return false
@@ -71,7 +78,11 @@ func (g *overwriteGuard) shouldWarn(outPath string) bool {
 
 // warningText renders the overwrite warning shown while the guard is armed.
 func (g *overwriteGuard) warningText(outPath string) string {
-	return "Output file exists: " + outPath + "\nPress Enter again to overwrite, or edit the name."
+	how := ""
+	if g.background {
+		how = " in the background"
+	}
+	return "Output file exists: " + outPath + "\nPress Enter again to overwrite" + how + ", or edit the name."
 }
 
 // newPathInput returns a text input for file paths, with the same width and

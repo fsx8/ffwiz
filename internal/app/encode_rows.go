@@ -79,7 +79,7 @@ func (e *encodeRows) detect(owner any) tea.Cmd {
 	if e.capsReady {
 		return nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(e.config.baseCtx())
 	e.capsCancel = cancel
 	return detectCapsCmd(ctx, e.config.Runner, owner)
 }
@@ -423,5 +423,5 @@ func (e *encodeRows) outputStep(out textinput.Model, outPath, errLine, warnLine,
 		rows = "\n\n" + strings.TrimSuffix(rows, "\n")
 	}
 	return "Output file:\n\n" + out.View() + rows + errLine + warnLine + e.notes(outPath) + extra +
-		"\n\nEnter to run • " + e.hint() + "Esc to go back • q to quit"
+		"\n\nEnter to run • Ctrl+G background • " + e.hint() + "Esc to go back • q to quit"
 }

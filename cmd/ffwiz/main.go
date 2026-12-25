@@ -7,14 +7,19 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
+	"sync/atomic"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/fsx8/ffwiz/internal/app"
 	"github.com/fsx8/ffwiz/internal/execx"
 	"github.com/fsx8/ffwiz/internal/ffprobe"
+	"github.com/fsx8/ffwiz/internal/jobs"
 )
 
 // version is set at build time via -ldflags "-X main.version=..." (goreleaser).
@@ -79,13 +84,18 @@ func openLogFile() *os.File {
 }
 
 func main() {
-	// Non-interactive dry-run print mode: handled before top-level flag.Parse
-	// so action-specific flags (e.g. --crf, --start, --end) parse cleanly and
-	// no TUI or log file is touched.
-	if len(os.Args) > 1 && (os.Args[1] == "--print" || os.Args[1] == "-print") {
-		runner := execx.New()
-		prober := ffprobe.NewCached(ffprobe.New(runner))
-		os.Exit(runPrint(context.Background(), prober, os.Args[2:], os.Stdout, os.Stderr))
+	// Non-interactive dry-run print mode and background-job subcommands:
+	// handled before top-level flag.Parse so no TUI, ffmpeg check, or
+	// ffmpeg_log.txt is touched.
+	if len(os.Args) > 1 {
+		if os.Args[1] == "--print" || os.Args[1] == "-print" {
+			runner := execx.New()
+			prober := ffprobe.NewCached(ffprobe.New(runner))
+			os.Exit(runPrint(context.Background(), prober, os.Args[2:], os.Stdout, os.Stderr))
+		}
+		if isSubcommand(os.Args[1]) {
+			os.Exit(runSubcommand(os.Args[1], os.Args[2:], os.Stdout, os.Stderr))
+		}
 	}
 
 	var initialPath string
@@ -116,7 +126,9 @@ func main() {
 		logger = log.New(logFile, "", log.LstdFlags)
 	}
 
-	runner := execx.New()
+	// Every child process counts, so that shutdown also waits for probes.
+	var teardown execx.InFlight
+	runner := execx.Tracked(execx.New(), &teardown)
 	prober := ffprobe.NewCached(ffprobe.New(runner))
 
 	if err := app.CheckFFmpegFFprobe(context.Background(), runner); err != nil {
@@ -138,18 +150,177 @@ func main() {
 		absInitial = p
 	}
 
+	// Open the background job store, sweep any crashed/interrupted jobs,
+	// collect one-time unnotified notices, and mark this TTY as hosting
+	// an active ffwiz TUI so workers do not scribble over it.
+	store, _ := jobs.Open()
+	var initialNotices []string
+	var tuiLock *jobs.FileLock
+	if store != nil {
+		_, _ = store.Sweep()
+		initialNotices = takeNotices(store)
+		tuiLock, _ = store.AcquireTUI(jobs.TUIKey())
+	}
+	defer func() {
+		if tuiLock != nil {
+			_ = tuiLock.Unlock()
+		}
+	}()
+
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	defer baseCancel()
+
 	model := app.New(app.Config{
-		Logger:      logger,
-		Runner:      runner,
-		Prober:      prober,
-		InitialPath: absInitial,
+		Logger:         logger,
+		Runner:         runner,
+		Prober:         prober,
+		InitialPath:    absInitial,
+		BaseCtx:        baseCtx,
+		Teardown:       &teardown,
+		Store:          store,
+		InitialNotices: initialNotices,
 	})
 
-	prog := tea.NewProgram(model, tea.WithAltScreen())
-	if _, err := prog.Run(); err != nil {
-		if !errors.Is(err, context.Canceled) {
-			fmt.Fprintln(os.Stderr, "fatal:", err)
+	prog := tea.NewProgram(model, tea.WithAltScreen(), tea.WithoutSignalHandler())
+
+	// Handle SIGHUP, SIGTERM, and external SIGINT structurally: cancel
+	// baseCtx (killing every running ffmpeg, ffprobe, and encoder probe),
+	// wait for partial-output and temp-file cleanup, then terminate the TUI.
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, shutdownSignals()...)
+	defer signal.Stop(sigCh)
+	var gotSignal atomic.Bool
+	sigDone := make(chan struct{})
+	go func() {
+		defer close(sigDone)
+		select {
+		case <-sigCh:
+			gotSignal.Store(true)
+			baseCancel()
+			teardown.Wait(5 * time.Second)
+			prog.Kill()
+		case <-baseCtx.Done():
+		}
+	}()
+
+	_, runErr := prog.Run()
+	baseCancel()
+	teardown.Wait(5 * time.Second)
+	<-sigDone
+
+	mainProcess := store != nil && isContainerMain()
+	if gotSignal.Load() {
+		if mainProcess {
+			stopContainerJobs(store)
 		}
 		os.Exit(1)
+	}
+	if runErr != nil && !errors.Is(runErr, context.Canceled) {
+		fmt.Fprintln(os.Stderr, "fatal:", runErr)
+		os.Exit(1)
+	}
+
+	// Exiting would take the container, and every background job, with it.
+	if mainProcess {
+		waitForContainerJobs(store, sigCh)
+	}
+}
+
+// takeNotices returns the lines about finished jobs that no terminal has shown
+// yet, and marks them as shown.
+func takeNotices(store *jobs.Store) []string {
+	pending, err := store.UnnotifiedFinished()
+	if err != nil {
+		return nil
+	}
+	cfg := jobs.LoadConfig()
+	var lines []string
+	for _, j := range pending {
+		if cfg.NotifyOnComplete || j.State.Status == jobs.StatusInterrupted {
+			if line := jobs.FormatCompletionLine(j); line != "" {
+				lines = append(lines, line)
+			}
+		}
+		_ = store.MarkNotified(j.Plan.ID)
+	}
+	return lines
+}
+
+// isContainerMain reports whether the container ends when ffwiz exits: it is
+// PID 1, or the only child of the init that `docker run --init` adds.
+func isContainerMain() bool {
+	if !jobs.InDocker() {
+		return false
+	}
+	if os.Getpid() == 1 {
+		return true
+	}
+	comm, err := os.ReadFile("/proc/1/comm")
+	if err != nil || os.Getppid() != 1 {
+		return false
+	}
+	switch strings.TrimSpace(string(comm)) {
+	case "docker-init", "tini", "catatonit":
+		return true
+	}
+	return false
+}
+
+// stopContainerJobs lets the workers clean up before the container goes away:
+// their unfinished files are in a mounted folder, but the state that would
+// allow a later cleanup is not.
+func stopContainerJobs(store *jobs.Store) {
+	deadline := time.Now().Add(8 * time.Second) // docker stop allows 10 s
+	signalled := map[string]bool{}
+	for time.Now().Before(deadline) {
+		reapZombies()
+		active, err := store.ActiveJobs()
+		if err != nil || len(active) == 0 {
+			return
+		}
+		for _, j := range active {
+			if !signalled[j.Plan.ID] && j.State.PID > 0 {
+				signalled[j.Plan.ID] = true
+				terminateWorker(j.State.PID, func() bool { return store.IsJobAlive(j.Plan.ID) })
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// waitForContainerJobs keeps using the signal channel of the TUI, so that a
+// signal that arrives in between is not lost.
+func waitForContainerJobs(store *jobs.Store, sigCh <-chan os.Signal) {
+	active, err := store.ActiveJobs()
+	if err != nil || len(active) == 0 {
+		return
+	}
+	host, _ := os.Hostname()
+	if host == "" {
+		host = "<container>"
+	}
+	fmt.Printf("ffwiz: %d background job(s) still running. Container will exit when they finish.\n", len(active))
+	fmt.Printf("Check progress with: docker exec %s ffwiz status\n", host)
+	fmt.Println("Ctrl+C stops the jobs. To leave them running: Ctrl+P Ctrl+Q")
+
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		reapZombies()
+		_, _ = store.Sweep()
+		active, err = store.ActiveJobs()
+		// Workers leave this terminal to ffwiz while it runs.
+		for _, line := range takeNotices(store) {
+			fmt.Println(line)
+		}
+		if err != nil || len(active) == 0 {
+			return
+		}
+		select {
+		case <-sigCh:
+			stopContainerJobs(store)
+			return
+		case <-ticker.C:
+		}
 	}
 }

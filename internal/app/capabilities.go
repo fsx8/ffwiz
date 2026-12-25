@@ -347,7 +347,7 @@ var (
 // cachedEncoderCaps detects once per runner for the life of the process; an
 // inconclusive detection is tried again next time.
 func cachedEncoderCaps(ctx context.Context, runner execx.Runner) encoderCaps {
-	cacheable := runner != nil && reflect.TypeOf(runner).Comparable()
+	cacheable := runner != nil && reflect.ValueOf(runner).Comparable()
 	if cacheable {
 		capsMu.Lock()
 		caps, ok := capsCache[runner]

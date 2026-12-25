@@ -22,7 +22,7 @@ At this point, you're ready to make your changes! Feel free to ask for help; eve
 
 ### Make a Pull Request
 
-At this point, you should switch back to your master branch and make sure it's up to date with ffwiz's master branch:
+At this point, you should switch back to your `main` branch and make sure it's up to date with ffwiz's `main` branch:
 
 ```sh
 git remote add upstream git@github.com:fsx8/ffwiz.git
@@ -30,7 +30,7 @@ git checkout main
 git pull upstream main
 ```
 
-Then update your feature branch from your local copy of master, and push it!
+Then update your feature branch from your local copy of `main`, and push it!
 
 ```sh
 git checkout 33-add-new-feature
@@ -49,7 +49,3 @@ To learn more about rebasing and merging, check out this guide on [merging vs. r
 ## How to get in touch
 
 If you need help, you can ask on the [issue tracker](https://github.com/fsx8/ffwiz/issues)
-
-## Code of Conduct
-
-Everyone interacting in the ffwiz project's codebases, issue trackers, chat rooms, and mailing lists is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
