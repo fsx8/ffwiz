@@ -975,3 +975,13 @@ func TestVAAPISpeedBecomesCompressionLevel(t *testing.T) {
 		}
 	}
 }
+
+// The trial has to try the option itself, whatever the encoder's default is.
+func TestSpeedTrialPassesTheSpeedOption(t *testing.T) {
+	for _, name := range []string{"h264_vaapi", "hevc_vaapi"} {
+		e, _ := LookupVideoEncoder(name)
+		if args := TrialSpeedArgs(e, false); !slices.Contains(args, "-compression_level") {
+			t.Errorf("%s: %v", name, args)
+		}
+	}
+}

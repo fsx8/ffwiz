@@ -151,10 +151,11 @@ func TrialEncodeArgs(e VideoEncoder, tenBit bool) []string {
 	return trialArgs(e, DefaultVideoSettings(e.Name), tenBit)
 }
 
-// TrialSpeedArgs is TrialEncodeArgs with the VAAPI speed setting in place.
+// TrialSpeedArgs is TrialEncodeArgs with the VAAPI speed option in place, also
+// for an encoder whose default speed adds none.
 func TrialSpeedArgs(e VideoEncoder, tenBit bool) []string {
 	v := DefaultVideoSettings(e.Name)
-	v.SpeedDial = true
+	v.SpeedDial, v.Speed = true, "fast"
 	return trialArgs(e, v, tenBit)
 }
 
