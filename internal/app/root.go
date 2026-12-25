@@ -1,8 +1,8 @@
 package app
 
 import (
+	"fmt"
 	"os"
-	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -156,11 +156,12 @@ func (m *rootModel) View() string {
 	}
 	view := m.stack[len(m.stack)-1].View()
 	if len(m.notices) > 0 {
-		var sb strings.Builder
-		for _, n := range m.notices {
-			sb.WriteString(styleAccent.Render(sanitizeDisplay(n)) + "\n")
+		// One line: the screens below are laid out for the full window.
+		notice := m.notices[len(m.notices)-1]
+		if more := len(m.notices) - 1; more > 0 {
+			notice += fmt.Sprintf("  (+%d more, see Background Jobs)", more)
 		}
-		return sb.String() + view
+		return styleAccent.Render(sanitizeDisplay(notice)) + "\n" + view
 	}
 	return view
 }

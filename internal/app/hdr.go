@@ -9,6 +9,7 @@ import (
 
 	ffx "github.com/fsx8/ffwiz/internal/ffmpeg"
 	ffprobe "github.com/fsx8/ffwiz/internal/ffprobe"
+	"github.com/fsx8/ffwiz/internal/jobs"
 )
 
 type hdrProbeMsg struct {
@@ -182,33 +183,7 @@ func widestAudio(l ffx.StreamLayout) int {
 // scaled integer spelling x265 expects (coordinates 0.00002, luminance
 // 0.0001 cd/m²); files without side data simply carry no metadata.
 func colorProps(s ffprobe.Stream) ffx.ColorProps {
-	c := ffx.ColorProps{
-		Primaries: s.ColorPrimaries,
-		Transfer:  s.ColorTransfer,
-		Space:     s.ColorSpace,
-		PixFmt:    s.PixFmt,
-	}
-	if md, ok := s.MasteringDisplay(); ok {
-		c.Master = &ffx.MasterDisplayMeta{
-			RedX:   md.RedX.Scaled(50000),
-			RedY:   md.RedY.Scaled(50000),
-			GreenX: md.GreenX.Scaled(50000),
-			GreenY: md.GreenY.Scaled(50000),
-			BlueX:  md.BlueX.Scaled(50000),
-			BlueY:  md.BlueY.Scaled(50000),
-			WhiteX: md.WhiteX.Scaled(50000),
-			WhiteY: md.WhiteY.Scaled(50000),
-			MinLum: md.MinLuminance.Scaled(10000),
-			MaxLum: md.MaxLuminance.Scaled(10000),
-		}
-	}
-	if cl, ok := s.ContentLight(); ok {
-		c.Light = &ffx.ContentLightMeta{
-			MaxCLL:  cl.MaxContent.Scaled(1),
-			MaxFALL: cl.MaxAverage.Scaled(1),
-		}
-	}
-	return c
+	return jobs.ColorPropsFromStream(s)
 }
 
 // describeColor renders the "HDR10 10-bit yuv420p10le" style description

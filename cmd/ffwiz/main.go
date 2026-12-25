@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -156,18 +157,8 @@ func main() {
 	var tuiLock *jobs.FileLock
 	if store != nil {
 		_, _ = store.Sweep()
-		if pending, err := store.UnnotifiedFinished(); err == nil {
-			cfg := jobs.LoadConfig()
-			for _, j := range pending {
-				if cfg.NotifyOnComplete || j.State.Status == jobs.StatusInterrupted {
-					if line := jobs.FormatCompletionLine(j); line != "" {
-						initialNotices = append(initialNotices, line)
-					}
-				}
-				_ = store.MarkNotified(j.Plan.ID)
-			}
-		}
-		tuiLock, _ = store.AcquireTUI(jobs.CurrentTTY())
+		initialNotices = takeNotices(store)
+		tuiLock, _ = store.AcquireTUI(jobs.TUIKey())
 	}
 	defer func() {
 		if tuiLock != nil {
@@ -217,7 +208,11 @@ func main() {
 	waitWithTimeout(&teardownWG, 5*time.Second)
 	<-sigDone
 
+	mainProcess := store != nil && isContainerMain()
 	if gotSignal.Load() {
+		if mainProcess {
+			stopContainerJobs(store)
+		}
 		os.Exit(1)
 	}
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {
@@ -225,11 +220,30 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Docker PID 1: keep the container alive while background jobs finish,
-	// after leaving the alternate screen, and reap any adopted zombies.
-	if jobs.InDocker() && os.Getpid() == 1 && store != nil {
+	// Exiting would take the container, and every background job, with it.
+	if mainProcess {
 		waitForContainerJobs(store)
 	}
+}
+
+// takeNotices returns the lines about finished jobs that no terminal has shown
+// yet, and marks them as shown.
+func takeNotices(store *jobs.Store) []string {
+	pending, err := store.UnnotifiedFinished()
+	if err != nil {
+		return nil
+	}
+	cfg := jobs.LoadConfig()
+	var lines []string
+	for _, j := range pending {
+		if cfg.NotifyOnComplete || j.State.Status == jobs.StatusInterrupted {
+			if line := jobs.FormatCompletionLine(j); line != "" {
+				lines = append(lines, line)
+			}
+		}
+		_ = store.MarkNotified(j.Plan.ID)
+	}
+	return lines
 }
 
 func waitWithTimeout(wg *sync.WaitGroup, timeout time.Duration) {
@@ -244,6 +258,49 @@ func waitWithTimeout(wg *sync.WaitGroup, timeout time.Duration) {
 	}
 }
 
+// isContainerMain reports whether the container ends when ffwiz exits: it is
+// PID 1, or the only child of the init that `docker run --init` adds.
+func isContainerMain() bool {
+	if !jobs.InDocker() {
+		return false
+	}
+	if os.Getpid() == 1 {
+		return true
+	}
+	comm, err := os.ReadFile("/proc/1/comm")
+	if err != nil || os.Getppid() != 1 {
+		return false
+	}
+	switch strings.TrimSpace(string(comm)) {
+	case "docker-init", "tini", "catatonit":
+		return true
+	}
+	return false
+}
+
+// stopContainerJobs lets the workers clean up before the container goes away:
+// their unfinished files are in a mounted folder, but the state that would
+// allow a later cleanup is not.
+func stopContainerJobs(store *jobs.Store) {
+	deadline := time.Now().Add(8 * time.Second) // docker stop allows 10 s
+	signalled := map[string]bool{}
+	for time.Now().Before(deadline) {
+		reapZombies()
+		active, err := store.ActiveJobs()
+		if err != nil || len(active) == 0 {
+			return
+		}
+		for _, j := range active {
+			// The held lock proves that the PID still belongs to the worker.
+			if !signalled[j.Plan.ID] && j.State.PID > 0 {
+				signalled[j.Plan.ID] = true
+				terminateProcess(j.State.PID)
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 func waitForContainerJobs(store *jobs.Store) {
 	active, err := store.ActiveJobs()
 	if err != nil || len(active) == 0 {
@@ -255,6 +312,7 @@ func waitForContainerJobs(store *jobs.Store) {
 	}
 	fmt.Printf("ffwiz: %d background job(s) still running. Container will exit when they finish.\n", len(active))
 	fmt.Printf("Check progress with: docker exec %s ffwiz status\n", host)
+	fmt.Println("Ctrl+C stops the jobs. To leave them running: Ctrl+P Ctrl+Q")
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, shutdownSignals()...)
@@ -266,11 +324,16 @@ func waitForContainerJobs(store *jobs.Store) {
 		reapZombies()
 		_, _ = store.Sweep()
 		active, err = store.ActiveJobs()
+		// Workers leave this terminal to ffwiz while it runs.
+		for _, line := range takeNotices(store) {
+			fmt.Println(line)
+		}
 		if err != nil || len(active) == 0 {
 			return
 		}
 		select {
 		case <-sigCh:
+			stopContainerJobs(store)
 			return
 		case <-ticker.C:
 		}

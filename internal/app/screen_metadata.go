@@ -489,7 +489,7 @@ func (m *metadataWizard) View() string {
 				"Enter to confirm • Esc to go back • q to quit"))
 	case "output":
 		warnLine := renderWarnLine(m.guard)
-		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + "\n\nEnter to run • Ctrl+B background • Esc to go back • q to quit")
+		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + "\n\nEnter to run • Ctrl+G background • Esc to go back • q to quit")
 	default:
 		return m.style.Render(m.opList.View() + "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
 			"Enter to select • Esc to go back • q to quit"))

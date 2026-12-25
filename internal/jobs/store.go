@@ -26,6 +26,14 @@ func Open() (*Store, error) {
 
 // OpenAt opens a Store rooted at dir, creating it with 0700 permissions.
 func OpenAt(dir string) (*Store, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if dir == tempFallbackDir("state") {
+		if err := checkPrivateDir(dir); err != nil {
+			return nil, err
+		}
+	}
 	for _, sub := range []string{dir, filepath.Join(dir, "jobs"), filepath.Join(dir, "queue"), filepath.Join(dir, "tui")} {
 		if err := os.MkdirAll(sub, 0o700); err != nil {
 			return nil, err
@@ -79,7 +87,7 @@ func (s *Store) AcquireTUI(tty string) (*FileLock, error) {
 	if tty == "" {
 		return nil, nil
 	}
-	lock, ok, err := TryLock(s.tuiLockPath(tty))
+	lock, ok, err := tryLockWait(s.tuiLockPath(tty))
 	if err != nil || !ok {
 		return nil, err
 	}
@@ -146,6 +154,7 @@ func (s *Store) CreateJob(plan Plan) (Job, error) {
 	if err := AtomicWriteFile(s.PlanPath(id), planBytes, 0o600); err != nil {
 		return Job{}, err
 	}
+	syncFile(s.PlanPath(id))
 	st := State{
 		Version:   StateVersion,
 		ID:        id,
@@ -179,7 +188,9 @@ func (s *Store) LoadState(id string) (State, error) {
 	}
 	var st State
 	if err := json.Unmarshal(data, &st); err != nil {
-		return State{}, err
+		// A power cut can leave the file empty. Treat the job as one that was
+		// running, so that Sweep still cleans up after it.
+		return State{Version: StateVersion, ID: id, Status: StatusRunning}, nil
 	}
 	return st, nil
 }
@@ -205,15 +216,14 @@ func (s *Store) GetJob(id string) (Job, error) {
 	if err != nil {
 		return Job{}, err
 	}
+	// Liveness first: the state of a worker that is already gone is final,
+	// while one read before it exits may miss its last write.
+	alive := s.IsJobAlive(id)
 	st, err := s.LoadState(id)
 	if err != nil {
 		return Job{}, err
 	}
-	return Job{
-		Plan:  p,
-		State: st,
-		Alive: s.IsJobAlive(id),
-	}, nil
+	return Job{Plan: p, State: st, Alive: alive}, nil
 }
 
 // ListJobs returns all jobs sorted newest-first (descending numeric ID,
@@ -369,7 +379,8 @@ func (s *Store) MarkNotified(id string) error {
 }
 
 // UnnotifiedFinished returns terminal jobs whose completion/interruption notice
-// has not yet been delivered.
+// has not yet been delivered. A worker that is still alive is about to print
+// the line itself.
 func (s *Store) UnnotifiedFinished() ([]Job, error) {
 	all, err := s.ListJobs()
 	if err != nil {
@@ -377,7 +388,7 @@ func (s *Store) UnnotifiedFinished() ([]Job, error) {
 	}
 	var out []Job
 	for _, j := range all {
-		if j.State.Status.IsTerminal() && !j.State.Notified && j.State.Status != StatusCancelled {
+		if j.State.Status.IsTerminal() && !j.Alive && !j.State.Notified && j.State.Status != StatusCancelled {
 			out = append(out, j)
 		}
 	}
@@ -419,10 +430,13 @@ func (s *Store) Sweep() ([]Job, error) {
 		if st.ChildPID > 0 && st.ChildStartTime > 0 {
 			verifyAndKillOrphan(st.ChildPID, st.ChildStartTime)
 		}
-		if st.TempOutputPath != "" {
-			_ = os.Remove(st.TempOutputPath)
-			st.TempOutputPath = ""
+		for _, tp := range st.TempOutputs {
+			_ = os.Remove(tp)
 		}
+		if j.Plan.Kind != KindBatch && j.Plan.OutputPath != "" {
+			_ = os.Remove(TempOutputPath(j.Plan.ID, j.Plan.OutputPath))
+		}
+		st.TempOutputs = nil
 		for _, tp := range j.Plan.TempPaths {
 			if tp != "" {
 				_ = os.RemoveAll(tp)

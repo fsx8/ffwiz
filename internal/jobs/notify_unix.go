@@ -32,10 +32,13 @@ func CurrentTTY() string {
 	return ""
 }
 
-// CurrentOriginPID returns 0 on Unix (Windows uses OriginPID for AttachConsole).
-func CurrentOriginPID() uint32 { return 0 }
+// TUIKey identifies the terminal this TUI occupies, for Store.AcquireTUI.
+func TUIKey() string { return CurrentTTY() }
 
-func deliverToTerminal(store *Store, originTTY string, _ uint32, line string) bool {
+// currentOriginPIDs is only needed on Windows; Unix has OriginTTY.
+func currentOriginPIDs() []uint32 { return nil }
+
+func deliverToTerminal(store *Store, originTTY string, _ []uint32, line string) bool {
 	uid := uint32(os.Getuid())
 	skip := func(tty string) bool {
 		return store != nil && store.HasActiveTUI(tty)

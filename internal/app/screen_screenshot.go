@@ -275,7 +275,7 @@ func (m *screenshotWizard) View() string {
 				"Enter to continue • Esc to go back • q to quit"))
 	case "output":
 		warnLine := renderWarnLine(m.guard)
-		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + "\n\nEnter to run • Ctrl+B background • Esc to go back • q to quit")
+		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + "\n\nEnter to run • Ctrl+G background • Esc to go back • q to quit")
 	default:
 		return m.style.Render(m.formatList.View() + "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
 			"Enter to select format • Esc to go back • q to quit"))

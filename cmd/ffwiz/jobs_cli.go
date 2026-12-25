@@ -237,7 +237,10 @@ func runLogs(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "ffwiz logs: %v\n", err)
 		return 1
 	}
-	fmt.Fprint(stdout, content)
+	// The log quotes file names and tags, which must not control the terminal.
+	for line := range strings.Lines(content) {
+		fmt.Fprintln(stdout, jobs.SanitizeTerminalText(strings.ReplaceAll(line, "\t", "    ")))
+	}
 	return 0
 }
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -23,7 +24,7 @@ func RunWorker(store *Store, jobID string) int {
 	}
 
 	// Acquire the per-job liveness lock for the worker's entire lifetime.
-	workerLock, ok, err := TryLock(store.WorkerLockPath(jobID))
+	workerLock, ok, err := tryLockWait(store.WorkerLockPath(jobID))
 	if err != nil || !ok {
 		return 0
 	}
@@ -66,6 +67,9 @@ func RunWorker(store *Store, jobID string) int {
 	var interruptedBySig atomic.Bool
 	var cancelledByReq atomic.Bool
 
+	// The worker outlives terminals by design. At shutdown systemd sends SIGHUP
+	// right after SIGTERM, which must not cut the cleanup short.
+	signal.Ignore(syscall.SIGHUP)
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 	defer signal.Stop(sigCh)
@@ -132,6 +136,16 @@ func RunWorker(store *Store, jobID string) int {
 		return 0
 	}
 
+	onTempOutput := func(p string, active bool) {
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		st.TempOutputs = slices.DeleteFunc(slices.Clone(st.TempOutputs), func(have string) bool { return have == p })
+		if active {
+			st.TempOutputs = append(st.TempOutputs, p)
+		}
+		flushStateLocked(true)
+	}
+
 	startedAt := time.Now()
 	stateMu.Lock()
 	st.Status = StatusRunning
@@ -162,12 +176,7 @@ func RunWorker(store *Store, jobID string) int {
 			OnLog: func(line string) {
 				logFile.WriteLine(line)
 			},
-			OnTempOutput: func(p string) {
-				stateMu.Lock()
-				st.TempOutputPath = p
-				flushStateLocked(true)
-				stateMu.Unlock()
-			},
+			OnTempOutput: onTempOutput,
 			OnProgress: func(bp BatchProgress) {
 				stateMu.Lock()
 				if bp.Name != "" {
@@ -182,8 +191,13 @@ func RunWorker(store *Store, jobID string) int {
 				st.BatchStage = bp.Stage
 				st.Progress = bp.Pct
 				st.Speed = bp.Speed
-				if bp.Total > 0 {
-					doneFrac := (float64(bp.Completed) + bp.Pct) / float64(bp.Total)
+				st.BatchOK, st.BatchFail, st.BatchSkipped = bp.OK, bp.Fail, bp.Skipped
+				// Skipped files take no time, so they say nothing about the pace.
+				if todo := bp.Total - bp.Skipped; todo > 0 {
+					doneFrac := float64(bp.OK+bp.Fail) / float64(todo)
+					if bp.Stage == "" {
+						doneFrac += bp.Pct / float64(todo)
+					}
 					elapsed := time.Since(startedAt)
 					if doneFrac > 0.02 && elapsed > 2*time.Second {
 						eta := time.Duration(float64(elapsed) / doneFrac * (1 - doneFrac))
@@ -197,18 +211,20 @@ func RunWorker(store *Store, jobID string) int {
 		stateMu.Lock()
 		st.ChildPID = 0
 		st.ChildStartTime = 0
-		st.TempOutputPath = ""
+		st.TempOutputs = nil
 		st.BatchOK = res.OK
 		st.BatchFail = res.Fail
 		st.BatchSkipped = res.Skipped
 		st.BatchWarned = res.Warned
 		st.FinishedAt = time.Now()
 		st.Summary = fmt.Sprintf("OK: %d  Failed: %d  Skipped: %d", res.OK, res.Fail, res.Skipped)
+		// A stop that arrived after the last file changes nothing.
+		stopped := res.Cancelled || (res.Fail > 0 && runCtx.Err() != nil)
 		switch {
-		case interruptedBySig.Load():
+		case stopped && interruptedBySig.Load():
 			st.Status = StatusInterrupted
 			st.Error = "interrupted by signal"
-		case cancelledByReq.Load() || res.Cancelled:
+		case stopped:
 			st.Status = StatusCancelled
 		case res.Err != nil:
 			st.Status = StatusFailed
@@ -258,12 +274,7 @@ func RunWorker(store *Store, jobID string) int {
 			flushStateLocked(true)
 			stateMu.Unlock()
 		},
-		OnTempOutput: func(p string) {
-			stateMu.Lock()
-			st.TempOutputPath = p
-			flushStateLocked(true)
-			stateMu.Unlock()
-		},
+		OnTempOutput: onTempOutput,
 		OnProgress: func(line string) {
 			stateMu.Lock()
 			if s, ok := tracker.Observe(line); ok {
@@ -292,22 +303,22 @@ func RunWorker(store *Store, jobID string) int {
 	stateMu.Lock()
 	st.ChildPID = 0
 	st.ChildStartTime = 0
-	st.TempOutputPath = ""
+	st.TempOutputs = nil
 	st.ExitCode = res.ExitCode
 	st.FinishedAt = time.Now()
 	switch {
+	case res.Err == nil: // also when a stop request came too late
+		st.Status = StatusDone
+		st.Progress = 1
+		st.ETASec = 0
 	case interruptedBySig.Load():
 		st.Status = StatusInterrupted
 		st.Error = "interrupted by signal"
 	case cancelledByReq.Load():
 		st.Status = StatusCancelled
-	case res.Err != nil:
+	default:
 		st.Status = StatusFailed
 		st.Error = res.Err.Error()
-	default:
-		st.Status = StatusDone
-		st.Progress = 1
-		st.ETASec = 0
 	}
 	flushStateLocked(true)
 	finalState := st

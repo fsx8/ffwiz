@@ -28,8 +28,8 @@ func StartJob(store *Store, plan Plan) (Job, error) {
 	if plan.OriginTTY == "" {
 		plan.OriginTTY = CurrentTTY()
 	}
-	if plan.OriginPID == 0 {
-		plan.OriginPID = CurrentOriginPID()
+	if len(plan.OriginPIDs) == 0 {
+		plan.OriginPIDs = currentOriginPIDs()
 	}
 
 	job, err := store.CreateJob(plan)
@@ -97,6 +97,8 @@ func StartWorker(store *Store, jobID string) error {
 			}
 			return errors.New("background worker exited before confirming start")
 		case <-deadline.C:
+			// The job is about to be reported as failed, so it must not start.
+			_ = cmd.Process.Kill()
 			return errors.New("timed out waiting for background worker to start")
 		case <-ticker.C:
 		}

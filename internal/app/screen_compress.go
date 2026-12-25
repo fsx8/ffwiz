@@ -416,7 +416,7 @@ func (m *compressWizard) run(background bool) (tea.Model, tea.Cmd) {
 				{Title: "Compressing video (pass 1/2)…", Cmd: execx.Cmd{Name: "ffmpeg", Args: p1.Args}, ExpectedSec: expected.Seconds(), WritesOutput: false},
 				{Title: "Compressing video (pass 2/2)…", Cmd: execx.Cmd{Name: "ffmpeg", Args: p2.Args}, ExpectedSec: expected.Seconds(), WritesOutput: true},
 			}
-			bgCmd, errMsg := launchSequenceBackground(m.cfg, "Compressing video (2-pass)…", filepath.Base(m.filePath), outPath, planSteps, []string{tmpDir}, copyScript)
+			bgCmd, errMsg := launchSequenceBackground(m.cfg, "Compressing video (2-pass)…", filepath.Base(m.filePath), outPath, planSteps, []string{tmpDir}, nil, copyScript)
 			if errMsg != "" {
 				_ = os.RemoveAll(tmpDir)
 				m.err = errMsg
@@ -494,5 +494,5 @@ func (m *compressWizard) targetOutputView() string {
 		noteLine = "\n" + styleWarn.Render(m.hdr.note)
 	}
 	return "Output file:\n\n" + m.out.View() + infoLine + renderErrLine(m.err) + renderWarnLine(m.guard) + noteLine +
-		"\n\nEnter to run • Ctrl+B background • Esc to go back • q to quit"
+		"\n\nEnter to run • Ctrl+G background • Esc to go back • q to quit"
 }

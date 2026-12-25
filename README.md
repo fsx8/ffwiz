@@ -44,7 +44,7 @@ A powerful and user-friendly TUI (Bubble Tea) for converting, manipulating, and 
 - **Screenshots**: Grab a single frame as PNG or JPG at any timestamp.
 - **Metadata Editor**: Edit title/artist/comment tags or strip all metadata (including per-stream language/title tags) via lossless remux.
 - **Live Progress**: Every operation streams FFmpeg's machine-readable progress into a terminal progress bar with percentage, processed/total time, ETA and encode speed — plus streamed stderr for diagnosis.
-- **Background Runs**: Start any operation in the background (`b` or `Ctrl+B` on confirm screens) so long encodes survive closing ffwiz or disconnecting SSH; monitor with `ffwiz status [--watch] [--json]`, inspect logs with `ffwiz logs <id>`, cancel with `ffwiz cancel <id>`, or manage jobs and queue settings from the **Background Jobs** TUI menu.
+- **Background Runs**: Start a long encode in the background and close ffwiz or your SSH session. `ffwiz status` shows progress, speed and ETA, and a line in your terminal tells you when it is done. See [Background runs](#-background-runs).
 - **TUI Interface**: A modern, keyboard-friendly terminal UI built with Bubble Tea.
 
 ## 📦 Installation
@@ -243,8 +243,32 @@ video:245900KiB audio:15300KiB subtitle:0KiB other streams:0KiB...
 | Forms (Trim, Extract, outputs) | `Tab` `Shift+Tab` `↑` `↓` | Move between fields; `Enter` continues        |
 | Track editor                   | `k` `r` `c` / `Shift+K` `Shift+R` `Shift+C` | Keep / Remove / Convert selected track; Shift applies to all (`Shift+C` = all of that type) |
 | Execution view                 | `↑` `↓`                   | Scroll the log; `Enter` returns when finished |
-| Confirm / output screens       | `b` or `Ctrl+B`           | Start the job in the background (survives closing ffwiz / SSH) |
+| Confirm / output screens       | `b` or `Ctrl+G`           | Start the job in the background (survives closing ffwiz / SSH) |
 | Background Jobs menu           | `Enter` `x` `s` `r` `-`/`+` `n` | Details / Cancel (confirmed) / Start queued now / Retry / Queue limit / Completion line toggle |
+
+## 🌙 Background runs
+
+Press `b` instead of `Enter` on a confirm screen (`Ctrl+G` while you are editing the file name). You can then quit ffwiz and log out; the job keeps running.
+
+```bash
+ffwiz status             # all jobs: progress, speed, ETA
+ffwiz status 3 --watch   # follow one job
+ffwiz logs 3             # its ffmpeg output
+ffwiz cancel 3
+```
+
+When a job ends, one line appears in your terminal, whatever you are doing there:
+
+```
+ffwiz: done movie.mkv -> movie_hevc_medium.mkv (23m10s)
+```
+
+If that terminal is closed, the line goes to the one you used last, or appears the next time you start ffwiz.
+
+- Jobs run one at a time, in order. Change the limit, start a job right away, retry one or turn the line off in **Background Jobs** in the main menu.
+- The output gets its name only when it is complete. A failed or cancelled job leaves an existing file untouched.
+- After a crash or reboot a job is shown as `interrupted`. Nothing restarts by itself; retry starts from the beginning.
+- **Docker:** after you quit ffwiz, the container stays until the jobs are done. Detach with `Ctrl+P` `Ctrl+Q` and check with `docker exec <container> ffwiz status`. Stopping the container stops the jobs.
 
 ## ⚡ Encoders and hardware acceleration
 

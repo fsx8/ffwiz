@@ -1,6 +1,8 @@
 package jobs
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,8 +22,12 @@ func InDocker() bool {
 	if runtime.GOOS != "linux" {
 		return false
 	}
-	_, err := os.Stat("/.dockerenv")
-	return err == nil
+	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
+		if _, err := os.Stat(marker); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // StateDir resolves the persistent state directory for background jobs.
@@ -114,11 +120,13 @@ func ensureWritableDir(dir string) error {
 // finalPath with the exact same file extension so ffmpeg's muxer detection
 // behaves identically and atomic rename works within the same filesystem.
 // Starting with media.TempOutputPrefix (".ffwiz-tmp-") ensures directory
-// listings and Batch ignore it.
+// listings and Batch ignore it. The name is hashed because a prefix on top of
+// an already long file name could exceed the filesystem's limit.
 func TempOutputPath(jobID, finalPath string) string {
 	dir := filepath.Dir(finalPath)
 	base := filepath.Base(finalPath)
-	return filepath.Join(dir, media.TempOutputPrefix+jobID+"-"+base)
+	sum := sha256.Sum256([]byte(base))
+	return filepath.Join(dir, media.TempOutputPrefix+jobID+"-"+hex.EncodeToString(sum[:4])+filepath.Ext(base))
 }
 
 // NormalizePath canonicalizes a path for conflict comparison.

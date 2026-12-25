@@ -423,5 +423,5 @@ func (e *encodeRows) outputStep(out textinput.Model, outPath, errLine, warnLine,
 		rows = "\n\n" + strings.TrimSuffix(rows, "\n")
 	}
 	return "Output file:\n\n" + out.View() + rows + errLine + warnLine + e.notes(outPath) + extra +
-		"\n\nEnter to run • Ctrl+B background • " + e.hint() + "Esc to go back • q to quit"
+		"\n\nEnter to run • Ctrl+G background • " + e.hint() + "Esc to go back • q to quit"
 }

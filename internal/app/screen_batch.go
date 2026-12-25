@@ -230,12 +230,7 @@ func (m *batchWizard) setQualityList() {
 }
 
 func isVideoFormat(format string) bool {
-	switch format {
-	case "mp4", "mkv", "mov", "avi", "webm":
-		return true
-	default:
-		return false
-	}
+	return jobs.IsBatchVideoFormat(format)
 }
 
 type batchStatusMsg struct {
@@ -265,8 +260,7 @@ type batchProgMsg struct {
 // them keeps repeated runs from chaining foo_batch_batch.mp4,
 // foo_batch_batch_batch.mp4, …
 func isOwnBatchOutput(name string) bool {
-	stem := strings.TrimSuffix(name, filepath.Ext(name))
-	return strings.HasSuffix(strings.ToLower(stem), "_batch")
+	return jobs.IsOwnBatchOutput(name)
 }
 
 // insideStartDir reports whether dir lies strictly inside the start
@@ -436,17 +430,7 @@ func countExistingOutputsFrom(dir string, files []string, existingNames map[stri
 // suffix position keeps the name recognizable as this tool's own
 // output (isOwnBatchOutput) on later runs.
 func dedupeBatchOutputName(canonical string, used map[string]bool) string {
-	if !used[canonical] {
-		return canonical
-	}
-	ext := filepath.Ext(canonical)
-	base := strings.TrimSuffix(strings.TrimSuffix(canonical, ext), "_batch")
-	for n := 2; ; n++ {
-		cand := fmt.Sprintf("%s_%d_batch%s", base, n, ext)
-		if !used[cand] {
-			return cand
-		}
-	}
+	return jobs.DedupeBatchOutputName(canonical, used)
 }
 
 func (m *batchRunModel) close() { m.enc.cancelDetect() }
@@ -458,6 +442,36 @@ func (m *batchRunModel) Init() tea.Cmd {
 		return m.enc.detect(m)
 	}
 	return nil
+}
+
+// backgroundPlan freezes the choices for a worker, which has no encoder
+// detection of its own. The best encoder can differ for HDR/10-bit files, so
+// that choice is resolved separately.
+func (m *batchRunModel) backgroundPlan() jobs.BatchPlan {
+	bp := jobs.BatchPlan{
+		Dir:     m.dir,
+		Format:  m.format,
+		Quality: m.quality,
+		Files:   m.files,
+		Workers: m.workers,
+	}
+	if m.enc.spec.video {
+		bp.HasVideoEncode = true
+		v := m.enc.chosenVideo(m.sampleOutput())
+		bp.Video = &v
+		hdrEnc := m.enc
+		hdrEnc.spec.color.PixFmt = "yuv420p10le"
+		hv := hdrEnc.chosenVideo(m.sampleOutput())
+		bp.VideoHDR = &hv
+	}
+	if m.enc.spec.audio {
+		a := m.enc.chosenAudio()
+		if a.Codec != audioCopy {
+			bp.HasAudioEncode = true
+			bp.Audio = &a
+		}
+	}
+	return bp
 }
 
 // start transitions from the pre-flight summary into the live run.
@@ -535,31 +549,12 @@ func (m *batchRunModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				m.err = ""
 				return m, m.start()
-			case "b", "ctrl+b":
+			case "b", "ctrl+g":
 				if m.enc.spec.video && !m.enc.capsReady {
 					m.err = capsPendingMsg
 					return m, nil
 				}
-				bp := jobs.BatchPlan{
-					Dir:     m.dir,
-					Format:  m.format,
-					Quality: m.quality,
-					Files:   m.files,
-					Workers: m.workers,
-				}
-				if m.enc.spec.video {
-					bp.HasVideoEncode = true
-					v := m.enc.chosenVideo(m.sampleOutput())
-					bp.Video = &v
-				}
-				if m.enc.spec.audio {
-					a := m.enc.chosenAudio()
-					if a.Codec != audioCopy {
-						bp.HasAudioEncode = true
-						bp.Audio = &a
-					}
-				}
-				cmd, errMsg := launchBatchBackground(m.cfg, bp)
+				cmd, errMsg := launchBatchBackground(m.cfg, m.backgroundPlan())
 				if errMsg != "" {
 					m.err = errMsg
 					return m, nil
@@ -770,12 +765,6 @@ func (m *batchRunModel) tailView() string {
 		out += "\n" + muted.Render("  "+l)
 	}
 	return out + "\n" + muted.Render("Full log: ffmpeg_log.txt")
-}
-
-func (m *batchRunModel) logf(format string, args ...any) {
-	if m.cfg.Logger != nil {
-		m.cfg.Logger.Printf(format, args...)
-	}
 }
 
 // skipsConversion reports whether a file whose extension already matches

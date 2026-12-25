@@ -31,6 +31,10 @@ var (
 
 func buildFFWizBinary(t *testing.T) string {
 	t.Helper()
+	// Machines without a Go toolchain (GPU test hosts) get a prebuilt binary.
+	if bin := os.Getenv("FFWIZ_BIN"); bin != "" {
+		return bin
+	}
 	builtBinOnce.Do(func() {
 		dir, err := os.MkdirTemp("", "ffwiz-int-bin-*")
 		if err != nil {
@@ -80,19 +84,21 @@ func absFX(t *testing.T, name string) string {
 
 func openPTY(t *testing.T) (master *os.File, slave *os.File, slavePath string) {
 	t.Helper()
-	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	// Non-blocking, so that Close really hangs up while a Read is waiting.
+	fd, err := unix.Open("/dev/ptmx", unix.O_RDWR|unix.O_NOCTTY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		t.Fatalf("open /dev/ptmx: %v", err)
 	}
+	master = os.NewFile(uintptr(fd), "/dev/ptmx")
 	var unlock int32
-	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, master.Fd(), unix.TIOCSPTLCK, uintptr(unsafe.Pointer(&unlock))); errno != 0 {
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.TIOCSPTLCK, uintptr(unsafe.Pointer(&unlock))); errno != 0 {
 		master.Close()
 		t.Fatalf("TIOCSPTLCK: %v", errno)
 	}
 	ws := &unix.Winsize{Row: 24, Col: 80}
-	_ = unix.IoctlSetWinsize(int(master.Fd()), unix.TIOCSWINSZ, ws)
+	_ = unix.IoctlSetWinsize(fd, unix.TIOCSWINSZ, ws)
 	var ptn uint32
-	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, master.Fd(), unix.TIOCGPTN, uintptr(unsafe.Pointer(&ptn))); errno != 0 {
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.TIOCGPTN, uintptr(unsafe.Pointer(&ptn))); errno != 0 {
 		master.Close()
 		t.Fatalf("TIOCGPTN: %v", errno)
 	}
@@ -194,60 +200,109 @@ func pidAlive(pid int) bool {
 	return true
 }
 
-func TestBackgroundJobSurvivesLauncherAndTTYClose(t *testing.T) {
+// tuiSession is a real ffwiz TUI on a real terminal.
+type tuiSession struct {
+	t             *testing.T
+	cmd           *exec.Cmd
+	master, slave *os.File
+	mu            sync.Mutex
+	out           strings.Builder
+}
+
+func startTUI(t *testing.T, input string) *tuiSession {
+	t.Helper()
+	s := &tuiSession{t: t}
+	s.master, s.slave, _ = openPTY(t)
+	s.cmd = exec.Command(buildFFWizBinary(t), input)
+	s.cmd.Dir = filepath.Dir(input)
+	s.cmd.Env = append(os.Environ(), "TERM=xterm-256color")
+	s.cmd.Stdin, s.cmd.Stdout, s.cmd.Stderr = s.slave, s.slave, s.slave
+	s.cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+	if err := s.cmd.Start(); err != nil {
+		t.Fatalf("start ffwiz: %v", err)
+	}
+	t.Cleanup(func() { _ = s.cmd.Process.Kill() })
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := s.master.Read(buf)
+			s.mu.Lock()
+			s.out.Write(buf[:n])
+			s.mu.Unlock()
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return s
+}
+
+func (s *tuiSession) waitFor(text string) {
+	s.t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(30 * time.Millisecond) {
+		s.mu.Lock()
+		found := strings.Contains(s.out.String(), text)
+		s.mu.Unlock()
+		if found {
+			return
+		}
+	}
+	s.t.Fatalf("%q never appeared on the screen", text)
+}
+
+func (s *tuiSession) keys(keys ...string) {
+	for _, k := range keys {
+		_, _ = s.master.WriteString(k)
+		time.Sleep(40 * time.Millisecond)
+	}
+}
+
+// The promise of the feature: start a job in the TUI, lose the terminal, and
+// still get the finished file.
+func TestBackgroundJobSurvivesTerminalClose(t *testing.T) {
 	requireTools(t)
-	store, bin := isolatedStore(t)
-	inPath := absFX(t, "basic.mp4")
-	outPath := filepath.Join(t.TempDir(), "survived.mp4")
-
-	// Create a job plan and launch the worker via a helper shell attached to a
-	// real PTY, then immediately close both the launcher and the PTY master.
-	master, slave, slavePath := openPTY(t)
-
-	plan := jobs.Plan{
-		Kind:       jobs.KindSingle,
-		Title:      "Trimming video…",
-		InputLabel: "basic.mp4",
-		OutputPath: outPath,
-		WorkDir:    filepath.Dir(outPath),
-		OriginTTY:  slavePath,
-		Steps: []jobs.PlanStep{
-			{
-				Title:        "Trimming video…",
-				Cmd:          execx.Cmd{Name: "ffmpeg", Args: ffx.BuildTrimCmd(inPath, "0", "3", outPath).Args},
-				ExpectedSec:  3,
-				WritesOutput: true,
-			},
-		},
-	}
-	created, err := store.CreateJob(plan)
-	if err != nil {
-		t.Fatalf("CreateJob: %v", err)
+	store, _ := isolatedStore(t)
+	in := filepath.Join(t.TempDir(), "clip.mp4")
+	gen := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=8",
+		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", in)
+	if out, err := gen.CombinedOutput(); err != nil {
+		t.Fatalf("generate clip: %v\n%s", err, out)
 	}
 
-	// Spawn a short-lived launcher attached to the PTY that invokes the worker
-	// using setsid (mirroring StartWorker) and then exits immediately.
-	launcher := exec.Command("sh", "-c", fmt.Sprintf(`setsid %q __worker --job %q </dev/null >/dev/null 2>&1 &`, bin, created.Plan.ID))
-	launcher.Env = append(os.Environ(), jobs.EnvStateDir+"="+store.Root())
-	launcher.Stdin = slave
-	launcher.Stdout = slave
-	launcher.Stderr = slave
-	launcher.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
-	if err := launcher.Run(); err != nil {
-		t.Fatalf("launcher failed: %v", err)
+	const down, enter, ctrlG = "\x1b[B", "\r", "\x07"
+	tui := startTUI(t, in)
+	tui.waitFor("Actions for:")
+	tui.keys(down, down, down, down, down, down, enter) // Compress Video
+	tui.waitFor("Medium")
+	tui.keys(down, enter)
+	tui.waitFor("Output file:")
+	for range 60 { // refused until the encoders are detected
+		if all, _ := store.ListJobs(); len(all) > 0 {
+			break
+		}
+		tui.keys(ctrlG)
+		time.Sleep(200 * time.Millisecond)
+	}
+	tui.waitFor("Background job #1 started")
+	waitForJobRunning(t, store, "1", 10*time.Second)
+
+	_ = tui.slave.Close()
+	_ = tui.master.Close()
+	_ = tui.cmd.Wait()
+	if j, err := store.GetJob("1"); err != nil || !j.Alive {
+		t.Fatalf("the job did not outlive the terminal: %+v, %v", j.State, err)
 	}
 
-	// Close the terminal completely while the job runs.
-	_ = slave.Close()
-	_ = master.Close()
-
-	done := waitForJobTerminal(t, store, created.Plan.ID, 30*time.Second)
+	done := waitForJobTerminal(t, store, "1", 120*time.Second)
 	if done.State.Status != jobs.StatusDone {
 		t.Fatalf("status = %q (err=%q), want done", done.State.Status, done.State.Error)
 	}
-	res, err := prober.Probe(context.Background(), outPath)
+	res, err := prober.Probe(context.Background(), done.Plan.OutputPath)
 	if err != nil || !res.HasVideo() {
-		t.Fatalf("output invalid: err=%v", err)
+		t.Fatalf("output invalid: %v", err)
+	}
+	if d, ok := res.Duration(); !ok || d < 7.5 || d > 8.5 {
+		t.Fatalf("output is %.1f s long, want 8", d)
 	}
 }
 
@@ -650,6 +705,28 @@ func TestBackgroundQueueOrder(t *testing.T) {
 	}
 }
 
+// retryAfterCleanup runs a finished job again. Its passlog directory or concat
+// list no longer exists, so Retry has to bring its own.
+func retryAfterCleanup(t *testing.T, store *jobs.Store, first jobs.Job, outPath string) {
+	t.Helper()
+	if err := os.Remove(outPath); err != nil {
+		t.Fatal(err)
+	}
+	again, err := jobs.Retry(store, first.Plan)
+	if err != nil {
+		t.Fatalf("Retry: %v", err)
+	}
+	done := waitForJobTerminal(t, store, again.Plan.ID, 45*time.Second)
+	if done.State.Status != jobs.StatusDone {
+		t.Fatalf("retry: status=%q err=%q", done.State.Status, done.State.Error)
+	}
+	for _, p := range again.Plan.TempPaths {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("retry left %s behind", p)
+		}
+	}
+}
+
 func TestBackgroundTwoPassTargetSize(t *testing.T) {
 	requireTools(t)
 	store, _ := isolatedStore(t)
@@ -685,6 +762,7 @@ func TestBackgroundTwoPassTargetSize(t *testing.T) {
 	if _, err := os.Stat(passDir); !os.IsNotExist(err) {
 		t.Fatalf("passlog dir was not cleaned up")
 	}
+	retryAfterCleanup(t, store, done, outPath)
 	res, err := prober.Probe(context.Background(), outPath)
 	if err != nil || !res.HasVideo() {
 		t.Fatalf("2-pass output invalid: %v", err)
@@ -714,6 +792,7 @@ func TestBackgroundLosslessJoin(t *testing.T) {
 		OutputPath: outPath,
 		WorkDir:    work,
 		TempPaths:  []string{listPath},
+		TempFiles:  map[string]string{listPath: ffx.FormatConcatList([]string{absIn, absIn})},
 		Steps: []jobs.PlanStep{
 			{Title: "Joining videos (lossless copy)…", Cmd: execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, ExpectedSec: 12, WritesOutput: true},
 		},
@@ -728,6 +807,7 @@ func TestBackgroundLosslessJoin(t *testing.T) {
 	if _, err := os.Stat(listPath); !os.IsNotExist(err) {
 		t.Fatalf("concat list temp file was not cleaned up")
 	}
+	retryAfterCleanup(t, store, done, outPath)
 	res, err := prober.Probe(context.Background(), outPath)
 	if err != nil || !res.HasVideo() {
 		t.Fatalf("joined output invalid: %v", err)

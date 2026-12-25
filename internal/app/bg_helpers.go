@@ -11,12 +11,13 @@ import (
 	"github.com/fsx8/ffwiz/internal/jobs"
 )
 
-// isBgKey reports whether msg triggers a background run. Ctrl+B always works
+// isBgKey reports whether msg triggers a background run. Ctrl+G always works
 // (including while typing in a filename input); plain 'b' works whenever no
-// text input is focused.
+// text input is focused. Not Ctrl+B: that is tmux's prefix key, and tmux is
+// common on exactly the servers this feature is for.
 func isBgKey(msg tea.KeyMsg, typing bool) bool {
 	switch msg.String() {
-	case "ctrl+b":
+	case "ctrl+g":
 		return true
 	case "b":
 		return !typing
@@ -100,7 +101,7 @@ func launchSingleBackground(cfg Config, title, inputPath, outPath string, cmd ex
 
 // launchSequenceBackground starts a multi-step ffmpeg job (e.g. 2-pass ABR or
 // lossless concat join) as a detached background job.
-func launchSequenceBackground(cfg Config, title, inputLabel, outPath string, steps []jobs.PlanStep, tempPaths []string, copyText string) (tea.Cmd, string) {
+func launchSequenceBackground(cfg Config, title, inputLabel, outPath string, steps []jobs.PlanStep, tempPaths []string, tempFiles map[string]string, copyText string) (tea.Cmd, string) {
 	if msg := checkOutputConflict(cfg, outPath); msg != "" {
 		return nil, msg
 	}
@@ -119,6 +120,7 @@ func launchSequenceBackground(cfg Config, title, inputLabel, outPath string, ste
 		WorkDir:    workingDir(),
 		Steps:      steps,
 		TempPaths:  tempPaths,
+		TempFiles:  tempFiles,
 		CopyText:   copyText,
 	}
 	job, err := jobs.StartJob(store, plan)

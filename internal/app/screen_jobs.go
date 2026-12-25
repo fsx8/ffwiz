@@ -213,16 +213,17 @@ func (m *jobsScreen) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "r":
 			if j, ok := m.selectedJob(); ok && m.store != nil &&
 				(j.State.Status == jobs.StatusFailed || j.State.Status == jobs.StatusCancelled || j.State.Status == jobs.StatusInterrupted) {
-				if j.Plan.OutputPath != "" && j.Plan.Kind != jobs.KindBatch {
-					if id, conflict := m.store.HasActiveOutputConflict(j.Plan.OutputPath); conflict {
-						m.errMsg = fmt.Sprintf("output is already targeted by active job #%s", id)
-						return m, nil
-					}
+				id, conflict := "", false
+				if j.Plan.Batch != nil {
+					id, conflict = m.store.HasActiveBatchConflict(j.Plan.Batch.Dir, j.Plan.Batch.Format)
+				} else {
+					id, conflict = m.store.HasActiveOutputConflict(j.Plan.OutputPath)
 				}
-				retryPlan := j.Plan
-				retryPlan.ID = ""
-				retryPlan.SubmittedAt = time.Time{}
-				newJob, err := jobs.StartJob(m.store, retryPlan)
+				if conflict {
+					m.errMsg = fmt.Sprintf("output is already targeted by active job #%s", id)
+					return m, nil
+				}
+				newJob, err := jobs.Retry(m.store, j.Plan)
 				if err != nil {
 					m.errMsg = "retry failed: " + err.Error()
 				} else {
@@ -278,14 +279,30 @@ func (m *jobsScreen) View() string {
 	return m.style.Render(m.listView())
 }
 
+// visibleRows is the part of the list that fits the window, around the cursor.
+func (m *jobsScreen) visibleRows() (first, last int) {
+	const chrome = 14 // everything on the screen that is not a job
+	rows := len(m.jobs)
+	if m.h > 0 {
+		rows = min(rows, max(m.h-chrome, 3))
+	}
+	first = min(max(m.cursor-rows/2, 0), len(m.jobs)-rows)
+	return first, first + rows
+}
+
 func (m *jobsScreen) listView() string {
 	var sb strings.Builder
 	sb.WriteString(styleBold.Render("Background Jobs") + "\n\n")
 
 	if len(m.jobs) == 0 {
-		sb.WriteString(styleMuted.Render("No background jobs yet. Press b (or Ctrl+B) on any confirm screen to run in the background.") + "\n")
+		sb.WriteString(styleMuted.Render("No background jobs yet. Press b (or Ctrl+G) on any confirm screen to run in the background.") + "\n")
 	} else {
-		for i, j := range m.jobs {
+		first, last := m.visibleRows()
+		if first > 0 {
+			sb.WriteString(styleMuted.Render(fmt.Sprintf("  ↑ %d more", first)) + "\n")
+		}
+		for i := first; i < last; i++ {
+			j := m.jobs[i]
 			prefix := "  "
 			if i == m.cursor {
 				prefix = "> "
@@ -295,9 +312,7 @@ func (m *jobsScreen) listView() string {
 			if label == "" {
 				label = sanitizeDisplay(j.Plan.Title)
 			}
-			if len(label) > 32 {
-				label = label[:29] + "..."
-			}
+			label = jobs.TruncateLabel(label, 32)
 			prog := jobs.FormatJobProgress(j)
 			line := fmt.Sprintf("%s#%-3s %s  %-32s  %s", prefix, j.Plan.ID, badge, label, prog)
 			if i == m.cursor {
@@ -305,6 +320,9 @@ func (m *jobsScreen) listView() string {
 			} else {
 				sb.WriteString(line + "\n")
 			}
+		}
+		if rest := len(m.jobs) - last; rest > 0 {
+			sb.WriteString(styleMuted.Render(fmt.Sprintf("  ↓ %d more", rest)) + "\n")
 		}
 	}
 

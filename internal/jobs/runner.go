@@ -18,10 +18,12 @@ type StepsRunOptions struct {
 	FinalOutput   string
 	TempPaths     []string
 
-	OnStepStart  func(index int, step PlanStep)
-	OnProgress   func(line string)
-	OnStderr     func(line string)
-	OnTempOutput func(path string)
+	OnStepStart func(index int, step PlanStep)
+	OnProgress  func(line string)
+	OnStderr    func(line string)
+	// OnTempOutput reports a temporary file before it is written (active) and
+	// after it is gone.
+	OnTempOutput func(path string, active bool)
 }
 
 // StepsResult is the outcome of RunSteps.
@@ -93,7 +95,7 @@ func RunSteps(ctx context.Context, runner execx.Runner, steps []PlanStep, opts S
 		if tmpOut != "" {
 			_ = os.Remove(tmpOut)
 			if opts.OnTempOutput != nil {
-				opts.OnTempOutput("")
+				opts.OnTempOutput(tmpOut, false)
 			}
 			return
 		}
@@ -122,7 +124,7 @@ func RunSteps(ctx context.Context, runner execx.Runner, steps []PlanStep, opts S
 			if replaceLastOutputArg(args, finalOut, tmpOut) {
 				wroteTemp = true
 				if opts.OnTempOutput != nil {
-					opts.OnTempOutput(tmpOut)
+					opts.OnTempOutput(tmpOut, true)
 				}
 			}
 		}
@@ -144,19 +146,37 @@ func RunSteps(ctx context.Context, runner execx.Runner, steps []PlanStep, opts S
 	}
 
 	if wroteTemp && tmpOut != "" && finalOut != "" {
-		if err := ReplaceFile(tmpOut, finalOut); err != nil {
+		if err := commitOutput(tmpOut, finalOut); err != nil {
 			_ = os.Remove(tmpOut)
 			if opts.OnTempOutput != nil {
-				opts.OnTempOutput("")
+				opts.OnTempOutput(tmpOut, false)
 			}
 			return StepsResult{ExitCode: 1, Err: err}
 		}
 		if opts.OnTempOutput != nil {
-			opts.OnTempOutput("")
+			opts.OnTempOutput(tmpOut, false)
 		}
 	}
 
 	return StepsResult{}
+}
+
+// commitOutput gives a finished file its real name. It is flushed first:
+// otherwise a power cut could leave a truncated file under that name.
+func commitOutput(tmp, final string) error {
+	syncFile(tmp)
+	return ReplaceFile(tmp, final)
+}
+
+// syncFile flushes a file to disk, best effort (some network filesystems
+// refuse).
+func syncFile(path string) {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return
+	}
+	_ = f.Sync()
+	_ = f.Close()
 }
 
 func stepWritesOutput(step PlanStep, finalOut string) bool {

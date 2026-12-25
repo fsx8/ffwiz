@@ -81,6 +81,15 @@ func SanitizeTerminalText(s string) string {
 	return b.String()
 }
 
+// TruncateLabel shortens s to at most n characters.
+func TruncateLabel(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
+}
+
 // FormatDurationShort formats a duration concisely like "23m10s", "1h02m05s", "42s".
 func FormatDurationShort(d time.Duration) string {
 	if d < 0 {
@@ -201,9 +210,7 @@ func FormatStatusTable(jobs []Job) string {
 		if label == "" {
 			label = SanitizeTerminalText(j.Plan.Title)
 		}
-		if len(label) > 30 {
-			label = label[:27] + "..."
-		}
+		label = TruncateLabel(label, 30)
 		fmt.Fprintf(&sb, "%-4s  %-11s  %-30s  %s\n",
 			j.Plan.ID, string(j.State.Status), label, FormatJobProgress(j))
 	}

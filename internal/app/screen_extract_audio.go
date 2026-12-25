@@ -371,7 +371,7 @@ func (m *extractAudioWizard) View() string {
 		if fi, ok := m.formatList.SelectedItem().(extractFormatItem); ok && fi.key == "copy" {
 			noteLine = "\n" + muted.Render("Lossless stream copy (-c:a copy); incompatible extensions are rejected.")
 		}
-		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + noteLine + "\n\nEnter to run • Ctrl+B background • Esc to go back • q to quit")
+		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + noteLine + "\n\nEnter to run • Ctrl+G background • Esc to go back • q to quit")
 	default:
 		return m.style.Render(m.formatList.View() + "\n" + muted.Render("Enter to select format • Esc to go back • q to quit"))
 	}

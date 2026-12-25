@@ -66,25 +66,32 @@ type BatchPlan struct {
 	HasVideoEncode bool               `json:"has_video_encode,omitempty"`
 	HasAudioEncode bool               `json:"has_audio_encode,omitempty"`
 	Video          *ffx.VideoSettings `json:"video,omitempty"`
-	Audio          *ffx.AudioSettings `json:"audio,omitempty"`
+	// VideoHDR is the choice for HDR/10-bit files: the encoder that suits an
+	// 8-bit file may not be able to write 10-bit.
+	VideoHDR *ffx.VideoSettings `json:"video_hdr,omitempty"`
+	Audio    *ffx.AudioSettings `json:"audio,omitempty"`
 }
 
 // Plan is the immutable, versioned specification of a background job.
 type Plan struct {
-	Version     int        `json:"version"`
-	ID          string     `json:"id"`
-	Kind        JobKind    `json:"kind"`
-	Title       string     `json:"title"`
-	InputLabel  string     `json:"input_label"`
-	OutputPath  string     `json:"output_path"`
-	WorkDir     string     `json:"work_dir"`
-	Steps       []PlanStep `json:"steps,omitempty"`
-	TempPaths   []string   `json:"temp_paths,omitempty"`
-	Batch       *BatchPlan `json:"batch,omitempty"`
-	OriginTTY   string     `json:"origin_tty,omitempty"`
-	OriginPID   uint32     `json:"origin_pid,omitempty"`
-	CopyText    string     `json:"copy_text,omitempty"`
-	SubmittedAt time.Time  `json:"submitted_at"`
+	Version    int        `json:"version"`
+	ID         string     `json:"id"`
+	Kind       JobKind    `json:"kind"`
+	Title      string     `json:"title"`
+	InputLabel string     `json:"input_label"`
+	OutputPath string     `json:"output_path"`
+	WorkDir    string     `json:"work_dir"`
+	Steps      []PlanStep `json:"steps,omitempty"`
+	TempPaths  []string   `json:"temp_paths,omitempty"`
+	// TempFiles holds the content of those TempPaths that are files, so that
+	// Retry can recreate them. The others are directories.
+	TempFiles map[string]string `json:"temp_files,omitempty"`
+	Batch     *BatchPlan        `json:"batch,omitempty"`
+	OriginTTY string            `json:"origin_tty,omitempty"`
+	// OriginPIDs are the processes on the console a Windows job came from.
+	OriginPIDs  []uint32  `json:"origin_pids,omitempty"`
+	CopyText    string    `json:"copy_text,omitempty"`
+	SubmittedAt time.Time `json:"submitted_at"`
 }
 
 // State is the mutable runtime state of a job, written atomically by the worker.
@@ -119,11 +126,12 @@ type State struct {
 	BatchSkipped int    `json:"batch_skipped,omitempty"`
 	BatchWarned  int    `json:"batch_warned,omitempty"`
 
-	TempOutputPath string `json:"temp_output_path,omitempty"`
-	ExitCode       int    `json:"exit_code,omitempty"`
-	Error          string `json:"error,omitempty"`
-	Summary        string `json:"summary,omitempty"`
-	Notified       bool   `json:"notified,omitempty"`
+	// TempOutputs are the unfinished files currently being written.
+	TempOutputs []string `json:"temp_outputs,omitempty"`
+	ExitCode    int      `json:"exit_code,omitempty"`
+	Error       string   `json:"error,omitempty"`
+	Summary     string   `json:"summary,omitempty"`
+	Notified    bool     `json:"notified,omitempty"`
 }
 
 // Job combines a job's immutable Plan and current State.

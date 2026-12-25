@@ -1,17 +1,22 @@
 package app
 
 import (
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
+	ffx "github.com/fsx8/ffwiz/internal/ffmpeg"
 	"github.com/fsx8/ffwiz/internal/jobs"
 )
 
 func TestIsBgKeyRespectsTyping(t *testing.T) {
 	bKey := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}}
-	ctrlB := tea.KeyMsg{Type: tea.KeyCtrlB}
+	ctrlG := tea.KeyMsg{Type: tea.KeyCtrlG}
 
 	if isBgKey(bKey, true) {
 		t.Fatal("plain 'b' must not trigger background when typing in a text field")
@@ -19,8 +24,8 @@ func TestIsBgKeyRespectsTyping(t *testing.T) {
 	if !isBgKey(bKey, false) {
 		t.Fatal("plain 'b' must trigger background when not typing")
 	}
-	if !isBgKey(ctrlB, true) || !isBgKey(ctrlB, false) {
-		t.Fatal("ctrl+b must always trigger background")
+	if !isBgKey(ctrlG, true) || !isBgKey(ctrlG, false) {
+		t.Fatal("ctrl+g must always trigger background")
 	}
 }
 
@@ -82,5 +87,44 @@ func TestJobsScreenSettingsAndCancelConfirm(t *testing.T) {
 	_, cmd := m.Update(keyMsg("esc"))
 	if !hasMsg[popMsg](msgsOf(cmd)) {
 		t.Fatal("Esc on jobs list should pop")
+	}
+}
+
+// A machine whose GPU encoder writes only 8-bit must not lose 10-bit files to
+// it just because the batch runs in the background.
+func TestBackgroundBatchKeepsTheHDREncoderChoice(t *testing.T) {
+	m := newBatchRun(Config{}, t.TempDir(), "mkv", ffx.QualityMedium)
+	m.enc.caps = encoderCaps{"hevc_vaapi": {available: true}, "libx265": {available: true, tenBit: true}}
+	sdr := m.enc.chosenVideo(m.sampleOutput())
+	plan := m.backgroundPlan()
+	if plan.Video == nil || !reflect.DeepEqual(*plan.Video, sdr) {
+		t.Fatalf("8-bit choice = %+v, want %+v", plan.Video, sdr)
+	}
+	hdr := m.enc
+	hdr.spec.color = ffx.ColorProps{PixFmt: "yuv420p10le"}
+	if want := hdr.chosenVideo(m.sampleOutput()); plan.VideoHDR == nil || !reflect.DeepEqual(*plan.VideoHDR, want) {
+		t.Fatalf("10-bit choice = %+v, want %+v", plan.VideoHDR, want)
+	}
+}
+
+func TestJobsListScrollsToTheCursor(t *testing.T) {
+	m := &jobsScreen{jobs: make([]jobs.Job, 50)}
+	for i := range m.jobs {
+		m.jobs[i].Plan.ID = strconv.Itoa(50 - i)
+		m.jobs[i].Plan.InputLabel = "Prüfung-äöü-very-long-file-name-that-is-cut.mkv"
+	}
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	for _, cursor := range []int{0, 25, 49} {
+		m.cursor = cursor
+		view := m.View()
+		if !strings.Contains(view, "> #"+m.jobs[cursor].Plan.ID) {
+			t.Fatalf("cursor row %d is not visible:\n%s", cursor, view)
+		}
+		if h := lipgloss.Height(view); h > 24 {
+			t.Fatalf("view is %d lines high in a 24-line window", h)
+		}
+		if !utf8.ValidString(view) {
+			t.Fatal("a file name was cut inside a character")
+		}
 	}
 }

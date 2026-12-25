@@ -21,3 +21,5 @@ func reapZombies() {
 		}
 	}
 }
+
+func terminateProcess(pid int) { _ = syscall.Kill(pid, syscall.SIGTERM) }

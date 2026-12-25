@@ -18,7 +18,7 @@
 - **Metadata Editor**: lossless tag edit (`-metadata`, keys sorted for determinism) and full strip (`-map_metadata -1 -map_chapters -1` plus per-stream tag clears; `-map 0` is required so ffmpeg's auto-selection does not drop "non-best" streams)
 - **Copy-Command & Headless `--print` Mode**: `execx.Cmd.String()` shell-quotes arguments safely for copy-paste; exec screens (`y`/`c`) and confirm screens (`c`) copy the exact ffmpeg command to the clipboard (falling back to `ffmpeg_log.txt` in headless environments). `ffwiz --print <action> [flags] <file>` runs probe + deterministic generator headlessly without starting the TUI and prints the shell-escaped command(s) (supports `compress`, `trim`, `extract-audio`, `resize`, `rotate`, `flip`, `crop`, `speed`, `reverse`, `mute`, `loudnorm`, `screenshot`, `burn-subs`; interactive-only `tracks`, `batch`, `metadata`, `join` are documented as unsupported)
 - **Live Progress Bar**: ffmpeg runs with `-nostats -progress pipe:1`; stdout lines are parsed (`internal/ffmpeg/progress.go`) against ffprobe-derived total duration and rendered as a percent bar with ETA — wizards that know the output length better than flag parsing (trim cuts, target-size 2-pass, screenshot grabs, side-input converts) pin an explicit expected total instead
-- **Background Runs**: Explicit opt-in at job start (`b` on non-text confirm screens, `Ctrl+B` anywhere including focused filename inputs, covering all 12 screens including 2-pass, lossless Join, and Batch). Spawns one detached `ffwiz __worker --job <id>` process per job (`Setsid` on Unix; `DETACHED_PROCESS|CREATE_NO_WINDOW|CREATE_BREAKAWAY_FROM_JOB` with fallback on Windows), confirmed by an OS file lock (`worker.lock`) before reporting start. Writes outputs to `.ffwiz-tmp-<id>-<name>` in the target directory (ignored by `internal/media` and Batch) and atomically renames on success (preserving pre-existing files on failure/cancel/crash and keeping exit-0 `ErrWaitDelay` outputs). Lock-based FIFO queue (default concurrency 1, adjustable in **Background Jobs** TUI and persisted in `os.UserConfigDir()/ffwiz/config.json`; `start_now` bypasses the queue; active output conflicts refused for both background and foreground runs). CLI subcommands `ffwiz status [id] [--watch] [--json]`, `ffwiz cancel <id>`, `ffwiz logs <id>` require no ffmpeg check and do not create `ffmpeg_log.txt`. Plain single-line completion notice written non-blockingly (`O_NOCTTY|O_NONBLOCK`, `fstat` uid/chardev check, control/escape-stripped filenames) to the origin TTY or newest owned TTY, skipping TTYs hosting an active ffwiz TUI (which shows an in-app notice instead) and falling back to next-start display. In Docker when ffwiz is PID 1, exiting the TUI with active jobs leaves the alt screen, prints `docker exec <host> ffwiz status`, reaps adopted zombies, and exits once jobs finish; state/config default to `/tmp/ffwiz-{state,config}-<uid>` outside `/media`. Linux warns when systemd-logind has `KillUserProcesses=yes` without lingering
+- **Background Runs**: explicit opt-in on every screen that starts ffmpeg (`b`, or `Ctrl+G` while a file name field has focus; not `Ctrl+B`, tmux's prefix). `ffwiz status [id] [--watch] [--json]`, `cancel <id>`, `logs <id>`, plus the **Background Jobs** screen (live log, cancel, retry, start now, queue limit, completion line on/off). When a job ends, one line is printed to the user's terminal. See "Background jobs" below
 
 ### Architecture
 
@@ -68,7 +68,7 @@ go run ./cmd/ffwiz            # or: go build ./cmd/ffwiz
 
 - Core FFmpeg argument generation lives in `internal/ffmpeg/` and must stay deterministic (pure functions -> `Cmd{Args}`)
 - UI flows live in `internal/app/` on Bubble Tea components; navigation via `push`/`pop`/`replace` cmds in `nav.go`
-- All subprocess execution goes through `internal/execx` and must respect context cancellation (Ctrl+C/Esc/SIGHUP/SIGTERM on normal foreground runs must never orphan a running ffmpeg, ffprobe, or encoder-detection child — explicit background runs started via `b`/`Ctrl+B` are the sole exception and are owned by their detached worker process, which uses Linux `Pdeathsig` on a locked OS thread, Windows kill-on-close Job Objects, or macOS start-time-verified cleanup on next start)
+- All subprocess execution goes through `internal/execx` and must respect context cancellation (Ctrl+C/Esc/SIGHUP/SIGTERM on normal foreground runs must never orphan a running ffmpeg, ffprobe, or encoder-detection child — explicit background runs are the sole exception and belong to their worker process)
 
 ### Error Handling
 
@@ -86,6 +86,17 @@ Two-tier contract: unit tests assert on generated arguments and model state with
 - CI: `.github/workflows/tests.yml` runs both tiers on every push/PR (installs ffmpeg + generates fixtures)
 - Automated PR review: CodeRabbit + Greptile (GitHub Apps, free OSS tiers) and Codex review every PR — config lives in `.coderabbit.yaml` (quiet profile; path instructions mirror the invariants above). Until the repo reaches 10 stars, CodeRabbit must be triggered manually per PR with `@coderabbitai review`
 - Before handing back work: `gofmt -l .`, `go vet ./...`, `go build ./...`, `go test ./...`
+
+### Background jobs
+
+- One detached `ffwiz __worker --job <id>` per job, no daemon. Liveness is the held `worker.lock`, never a PID. `IsLocked` probes with a shared lock and owners use `tryLockWait`, because a probe can briefly be in the way. Read liveness before state (`GetJob`): only a dead worker's state is final
+- `internal/jobs` holds the only run logic (`RunSteps`, `RunBatch`); the foreground screens call it too. Workers write to `.ffwiz-tmp-<id>-<hash><ext>` next to the output, flush, then rename, so an existing file survives failure, cancel and crash. A plan must be plain data: anything a retry needs to recreate goes into `TempPaths`/`TempFiles`
+- Workers do no encoder detection. Batch therefore stores two encoder choices, for 8-bit and for HDR/10-bit files
+- Use a new session (`setsid`), not `systemd-run --user`: without lingering the latter dies at logout (verified on Ubuntu 24.04)
+- Completion line: the terminal the job came from, else the user's most recently used one, else the next ffwiz start. A terminal the user does not own is skipped; Tailscale SSH gives ownership only to login shells, not to `ssh host command`. A running TUI holds a lock for its terminal and shows the notice itself
+- Hard-killed worker: ffmpeg dies with it on Linux (`Pdeathsig`) and Windows (job object). macOS has neither, so the next start stops it after checking its start time
+- Docker: as the container's main process ffwiz stays until the jobs end, and stops them cleanly on `docker stop`. State is in `/tmp`, because HOME is the user's mounted folder
+- Windows and macOS are covered by CI's detach/cancel test only; surviving a Windows SSH logout and the Windows completion line are unverified
 
 ### Hardware encoding
 

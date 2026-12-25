@@ -489,7 +489,7 @@ func (m *trimWizard) View() string {
 		muted.Render("  "+tradeoff) + "\n" +
 		m.videoLines() +
 		errLine + warnLine + "\n\n" +
-		muted.Render("Tab to switch fields • Space/Ctrl+T toggles mode • Enter to run • Ctrl+B background • Esc to go back • Ctrl+C to quit")
+		muted.Render("Tab to switch fields • Space/Ctrl+T toggles mode • Enter to run • Ctrl+G background • Esc to go back • Ctrl+C to quit")
 	return m.style.Render(s)
 }
 

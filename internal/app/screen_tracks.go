@@ -384,7 +384,7 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch km.String() {
 			case "y", "enter":
 				return m.launchTracks(false)
-			case "b", "ctrl+b":
+			case "b", "ctrl+g":
 				return m.launchTracks(true)
 			case "c":
 				return m, copyCommandCmd(m.cfg, m.previewCommand())

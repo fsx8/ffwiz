@@ -12,3 +12,6 @@ func shutdownSignals() []os.Signal {
 }
 
 func reapZombies() {}
+
+// terminateProcess is only used for the main process of a Linux container.
+func terminateProcess(int) {}

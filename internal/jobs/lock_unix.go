@@ -64,14 +64,15 @@ func (l *FileLock) Unlock() error {
 	return f.Close()
 }
 
-// IsLocked reports whether another process currently holds an exclusive lock on path.
+// IsLocked reports whether another process currently holds an exclusive lock on
+// path. It probes with a shared lock, so concurrent probes never see each other.
 func IsLocked(path string) bool {
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
-	err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	err = unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB)
 	if err != nil {
 		return errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN)
 	}

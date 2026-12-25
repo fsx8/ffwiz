@@ -282,7 +282,7 @@ func (m *joinWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 			}
-		case "b", "ctrl+b":
+		case "b", "ctrl+g":
 			if m.step == "confirm" {
 				return m.launchJoin(true)
 			}
@@ -376,7 +376,7 @@ func (m *joinWizard) launchJoin(background bool) (tea.Model, tea.Cmd) {
 					planSteps := []jobs.PlanStep{
 						{Title: "Joining videos (lossless copy)…", Cmd: execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, ExpectedSec: expected.Seconds(), WritesOutput: true},
 					}
-					bgCmd, errMsg := launchSequenceBackground(m.cfg, "Joining videos (lossless copy)…", inputLabel, outPath, planSteps, []string{listPath}, copyScript)
+					bgCmd, errMsg := launchSequenceBackground(m.cfg, "Joining videos (lossless copy)…", inputLabel, outPath, planSteps, []string{listPath}, map[string]string{listPath: concatContent}, copyScript)
 					if errMsg != "" {
 						_ = os.Remove(listPath)
 						m.err = errMsg

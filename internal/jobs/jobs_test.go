@@ -280,7 +280,7 @@ func TestSweepMarksInterruptedAndCleansTemps(t *testing.T) {
 	st := j.State
 	st.Status = StatusRunning
 	st.PID = 999999
-	st.TempOutputPath = tmpOut
+	st.TempOutputs = []string{tmpOut}
 	if err := store.SaveState(st); err != nil {
 		t.Fatal(err)
 	}
@@ -348,5 +348,101 @@ func TestPruneHistoryKeepsBoundedFinishedAndAllActive(t *testing.T) {
 	}
 	if len(remaining) != 2 {
 		t.Fatalf("expected 2 remaining jobs, got %d", len(remaining))
+	}
+}
+
+// `ffwiz status` probes locks constantly; a worker must never lose its own lock
+// to such a probe, or a launch fails at random.
+func TestProbesDoNotStealTheWorkerLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "worker.lock")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	for range 4 {
+		go func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					IsLocked(path)
+				}
+			}
+		}()
+	}
+	for i := range 300 {
+		lock, ok, err := tryLockWait(path)
+		if err != nil || !ok {
+			t.Fatalf("round %d: lock lost to a probe: ok=%v err=%v", i, ok, err)
+		}
+		_ = lock.Unlock()
+	}
+}
+
+func TestRetryPlanRecreatesTempPaths(t *testing.T) {
+	base := t.TempDir()
+	passDir := filepath.Join(base, "ffwiz-passlog-1") // both deleted by the first run
+	list := filepath.Join(base, "ffwiz-concat-1.txt")
+	fresh, err := retryPlan(Plan{
+		ID:        "4",
+		TempPaths: []string{passDir, list},
+		TempFiles: map[string]string{list: "file 'a.mp4'\n"},
+		Steps: []PlanStep{{Cmd: execx.Cmd{Name: "ffmpeg", Args: []string{
+			"-passlogfile", filepath.Join(passDir, "pass"), "-i", list, "-x265-params", `pass=1:stats=C\:/x/ffwiz-passlog-1/pass`,
+		}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := fresh.Steps[0].Cmd.Args
+	if args[1] != filepath.Join(fresh.TempPaths[0], "pass") || args[3] != fresh.TempPaths[1] {
+		t.Fatalf("arguments still use the old paths: %v", args)
+	}
+	if want := `pass=1:stats=C\:/x/` + filepath.Base(fresh.TempPaths[0]) + `/pass`; args[5] != want {
+		t.Fatalf("escaped path = %q, want %q", args[5], want)
+	}
+	if fi, err := os.Stat(fresh.TempPaths[0]); err != nil || !fi.IsDir() {
+		t.Fatalf("passlog directory missing: %v", err)
+	}
+	if data, err := os.ReadFile(fresh.TempPaths[1]); err != nil || string(data) != "file 'a.mp4'\n" {
+		t.Fatalf("concat list = %q, %v", data, err)
+	}
+}
+
+func TestCorruptStateIsSweptAsInterrupted(t *testing.T) {
+	store, err := OpenAt(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "out.mp4")
+	j, err := store.CreateJob(Plan{Kind: KindSingle, OutputPath: out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	partial := TempOutputPath(j.Plan.ID, out)
+	if err := os.WriteFile(partial, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.StatePath(j.Plan.ID), nil, 0o600); err != nil { // power cut
+		t.Fatal(err)
+	}
+	if got, err := store.Sweep(); err != nil || len(got) != 1 {
+		t.Fatalf("Sweep = %+v, %v", got, err)
+	}
+	if _, err := os.Stat(partial); !os.IsNotExist(err) {
+		t.Fatal("unfinished output was left behind")
+	}
+}
+
+func TestTempOutputPathFitsLongNames(t *testing.T) {
+	name := strings.Repeat("x", 251) + ".mkv"
+	tmp := filepath.Base(TempOutputPath("12", "/v/"+name))
+	if len(tmp) > 60 || filepath.Ext(tmp) != ".mkv" {
+		t.Fatalf("temp name = %q", tmp)
+	}
+	if tmp == filepath.Base(TempOutputPath("12", "/v/y"+name[1:])) {
+		t.Fatal("two outputs of one job share a temp name")
 	}
 }

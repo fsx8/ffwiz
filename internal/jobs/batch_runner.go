@@ -23,13 +23,15 @@ const GifSinglePassMaxDur = 60 * time.Second
 
 // BatchProgress reports live per-file progress during a batch conversion.
 type BatchProgress struct {
-	Name      string
-	Idx       int // 1-based file index
-	Total     int
-	Completed int // number of files already finished (ok + fail + skipped)
-	Stage     string
-	Pct       float64
-	Speed     float64
+	Name    string
+	Idx     int // 1-based file index
+	Total   int
+	OK      int // files finished so far
+	Fail    int
+	Skipped int
+	Stage   string
+	Pct     float64
+	Speed   float64
 }
 
 // BatchResult is the summary returned by RunBatch.
@@ -56,9 +58,11 @@ type BatchRunOptions struct {
 	// probed ColorProps.
 	ResolveEncode func(outPath string, color ffx.ColorProps) ffx.Reencode
 
-	OnProgress   func(BatchProgress)
-	OnLog        func(line string)
-	OnTempOutput func(path string)
+	OnProgress func(BatchProgress)
+	OnLog      func(line string)
+	// OnTempOutput reports a temporary file before it is written (active) and
+	// after it is gone.
+	OnTempOutput func(path string, active bool)
 }
 
 // IsOwnBatchOutput reports whether name looks like a file this tool's batch
@@ -145,7 +149,8 @@ func BatchStreamInfo(res *ffprobe.ProbeResult) ffx.BatchStreamInfo {
 	return info
 }
 
-func colorPropsFromStream(s ffprobe.Stream) ffx.ColorProps {
+// ColorPropsFromStream converts a probed video stream's color description.
+func ColorPropsFromStream(s ffprobe.Stream) ffx.ColorProps {
 	c := ffx.ColorProps{
 		Primaries: s.ColorPrimaries,
 		Transfer:  s.ColorTransfer,
@@ -219,14 +224,21 @@ func RunBatch(ctx context.Context, runner execx.Runner, prober ffprobe.Prober, p
 			opts.OnLog(fmt.Sprintf(formatStr, args...))
 		}
 	}
+	var mu sync.Mutex
+	okCount, failCount, skippedCount, warnedCount := 0, 0, 0, 0
 	sendProg := func(p BatchProgress) {
 		if opts.OnProgress != nil {
+			mu.Lock()
+			p.OK, p.Fail, p.Skipped = okCount, failCount, skippedCount
+			mu.Unlock()
 			opts.OnProgress(p)
 		}
 	}
-
-	var mu sync.Mutex
-	okCount, failCount, skippedCount, warnedCount := 0, 0, 0, 0
+	tempOutput := func(path string, active bool) {
+		if opts.OnTempOutput != nil {
+			opts.OnTempOutput(path, active)
+		}
+	}
 	statuses := make([]string, len(files))
 	var tail []string
 	addTail := func(line string) {
@@ -289,12 +301,6 @@ func RunBatch(ctx context.Context, runner execx.Runner, prober ffprobe.Prober, p
 		workers = 1
 	}
 
-	completedCount := func() int {
-		mu.Lock()
-		defer mu.Unlock()
-		return okCount + failCount + skippedCount
-	}
-
 	processJob := func(job batchJob) {
 		if ctx.Err() != nil {
 			mu.Lock()
@@ -354,7 +360,7 @@ func RunBatch(ctx context.Context, runner execx.Runner, prober ffprobe.Prober, p
 
 		var color ffx.ColorProps
 		if s := res.FirstVideo(); s != nil {
-			color = colorPropsFromStream(*s)
+			color = ColorPropsFromStream(*s)
 		}
 		var encode ffx.Reencode
 		if opts.ResolveEncode != nil {
@@ -363,6 +369,9 @@ func RunBatch(ctx context.Context, runner execx.Runner, prober ffprobe.Prober, p
 			encode.Color = color
 			if plan.HasVideoEncode && plan.Video != nil {
 				v := *plan.Video
+				if color.HDR() && plan.VideoHDR != nil {
+					v = *plan.VideoHDR
+				}
 				encode.Video = &v
 			}
 			if plan.HasAudioEncode && plan.Audio != nil {
@@ -386,9 +395,8 @@ func RunBatch(ctx context.Context, runner execx.Runner, prober ffprobe.Prober, p
 		var outModTime time.Time
 		if opts.UseTempOutput {
 			writePath = TempOutputPath(opts.JobID, finalOutPath)
-			if opts.OnTempOutput != nil {
-				opts.OnTempOutput(writePath)
-			}
+			tempOutput(writePath, true)
+			defer tempOutput(writePath, false)
 		} else {
 			outExisted, outModTime = snapshotFile(finalOutPath)
 		}
@@ -401,7 +409,7 @@ func RunBatch(ctx context.Context, runner execx.Runner, prober ffprobe.Prober, p
 				return runErr
 			}
 			if IsCompleteExit(exitCode, runErr) {
-				if err := ReplaceFile(writePath, finalOutPath); err != nil {
+				if err := commitOutput(writePath, finalOutPath); err != nil {
 					_ = os.Remove(writePath)
 					return err
 				}
@@ -427,13 +435,12 @@ func RunBatch(ctx context.Context, runner execx.Runner, prober ffprobe.Prober, p
 			return tr, func(line string) {
 				if s, ok := tr.Observe(line); ok && strings.HasPrefix(strings.TrimSpace(line), "progress=") {
 					sendProg(BatchProgress{
-						Name:      f,
-						Idx:       job.idx + 1,
-						Total:     total,
-						Completed: completedCount(),
-						Stage:     stage,
-						Pct:       s.Percent(fileDur),
-						Speed:     s.Speed,
+						Name:  f,
+						Idx:   job.idx + 1,
+						Total: total,
+						Stage: stage,
+						Pct:   s.Percent(fileDur),
+						Speed: s.Speed,
 					})
 				}
 			}
@@ -473,8 +480,12 @@ func RunBatch(ctx context.Context, runner execx.Runner, prober ffprobe.Prober, p
 			}
 			palette := paletteFile.Name()
 			_ = paletteFile.Close()
-			removePalette := func() { _ = os.Remove(palette) }
-			sendProg(BatchProgress{Name: f, Idx: job.idx + 1, Total: total, Completed: completedCount(), Stage: "palette"})
+			tempOutput(palette, true)
+			removePalette := func() {
+				_ = os.Remove(palette)
+				tempOutput(palette, false)
+			}
+			sendProg(BatchProgress{Name: f, Idx: job.idx + 1, Total: total, Stage: "palette"})
 			_, onProg := newTracker("palette")
 			args := ffx.AddProgressArgs(ffx.BuildGifPaletteCmd(inPath, palette).Args)
 			if _, err := runner.RunStreaming(ctx, execx.Cmd{Name: "ffmpeg", Args: args}, onProg, stderrLog); err != nil {

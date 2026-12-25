@@ -11,5 +11,5 @@ func DeliverCompletionNotice(store *Store, j Job, cfg Config) bool {
 	if line == "" {
 		return true
 	}
-	return deliverToTerminal(store, j.Plan.OriginTTY, j.Plan.OriginPID, line)
+	return deliverToTerminal(store, j.Plan.OriginTTY, j.Plan.OriginPIDs, line)
 }
