@@ -279,10 +279,9 @@ func stopContainerJobs(store *jobs.Store) {
 			return
 		}
 		for _, j := range active {
-			// The held lock proves that the PID still belongs to the worker.
 			if !signalled[j.Plan.ID] && j.State.PID > 0 {
 				signalled[j.Plan.ID] = true
-				terminateProcess(j.State.PID)
+				terminateWorker(j.State.PID, func() bool { return store.IsJobAlive(j.Plan.ID) })
 			}
 		}
 		time.Sleep(100 * time.Millisecond)

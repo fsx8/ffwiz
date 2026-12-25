@@ -42,7 +42,7 @@ func OpenAt(dir string) (*Store, error) {
 	if err := check(dir); err != nil {
 		return nil, err
 	}
-	for _, name := range []string{"jobs", "queue", "tui"} {
+	for _, name := range []string{"jobs", "queue", "tui", "foreground"} {
 		sub := filepath.Join(dir, name)
 		if err := os.MkdirAll(sub, 0o700); err != nil {
 			return nil, err
@@ -299,27 +299,24 @@ func (s *Store) ActiveJobs() ([]Job, error) {
 	return out, nil
 }
 
-// HasActiveOutputConflict reports whether any live background job targets outPath.
+// HasActiveOutputConflict reports whether a live job or a foreground run (ID "")
+// writes to outPath.
 func (s *Store) HasActiveOutputConflict(outPath string) (string, bool) {
 	norm := NormalizePath(outPath)
 	if norm == "" {
 		return "", false
 	}
-	active, err := s.ActiveJobs()
-	if err != nil {
-		return "", false
-	}
-	for _, j := range active {
-		if j.Plan.OutputPath != "" && NormalizePath(j.Plan.OutputPath) == norm {
-			return j.Plan.ID, true
+	for _, p := range s.livePlans() {
+		if p.OutputPath != "" && NormalizePath(p.OutputPath) == norm {
+			return p.ID, true
 		}
-		if j.Plan.Kind == KindBatch && j.Plan.Batch != nil {
-			batchDir := normalizeDir(j.Plan.Batch.Dir)
+		if p.Kind == KindBatch && p.Batch != nil {
+			batchDir := normalizeDir(p.Batch.Dir)
 			if batchDir != "" && filepath.Dir(norm) == batchDir {
 				// Any file in the same directory with the batch's target
 				// extension could collide with the running batch.
-				if strings.EqualFold(strings.TrimPrefix(filepath.Ext(outPath), "."), j.Plan.Batch.Format) {
-					return j.Plan.ID, true
+				if strings.EqualFold(strings.TrimPrefix(filepath.Ext(outPath), "."), p.Batch.Format) {
+					return p.ID, true
 				}
 			}
 		}
@@ -327,36 +324,36 @@ func (s *Store) HasActiveOutputConflict(outPath string) (string, bool) {
 	return "", false
 }
 
-// HasActiveBatchConflict reports whether any live background job targets the
-// same directory and format as a new batch job, or writes into dir.
+// HasActiveBatchConflict reports whether a live job or a foreground run (ID "")
+// writes files of this format into dir.
 func (s *Store) HasActiveBatchConflict(dir, format string) (string, bool) {
 	normDir := normalizeDir(dir)
 	if normDir == "" {
 		return "", false
 	}
-	active, err := s.ActiveJobs()
-	if err != nil {
-		return "", false
-	}
-	for _, j := range active {
-		if j.Plan.Kind == KindBatch && j.Plan.Batch != nil {
-			if normalizeDir(j.Plan.Batch.Dir) == normDir && strings.EqualFold(j.Plan.Batch.Format, format) {
-				return j.Plan.ID, true
+	for _, p := range s.livePlans() {
+		if p.Kind == KindBatch && p.Batch != nil {
+			if normalizeDir(p.Batch.Dir) == normDir && strings.EqualFold(p.Batch.Format, format) {
+				return p.ID, true
 			}
-		} else if j.Plan.OutputPath != "" {
-			if filepath.Dir(NormalizePath(j.Plan.OutputPath)) == normDir &&
-				strings.EqualFold(strings.TrimPrefix(filepath.Ext(j.Plan.OutputPath), "."), format) {
-				return j.Plan.ID, true
+		} else if p.OutputPath != "" {
+			if filepath.Dir(NormalizePath(p.OutputPath)) == normDir &&
+				strings.EqualFold(strings.TrimPrefix(filepath.Ext(p.OutputPath), "."), format) {
+				return p.ID, true
 			}
 		}
 	}
 	return "", false
 }
 
-// ConflictError reports that a live job already writes to the same output.
+// ConflictError reports that something already writes to the same output: a live
+// job, or without a JobID a foreground run.
 type ConflictError struct{ JobID string }
 
 func (e ConflictError) Error() string {
+	if e.JobID == "" {
+		return "output is already being written by another ffwiz window"
+	}
 	return fmt.Sprintf("output is already targeted by active background job #%s", e.JobID)
 }
 

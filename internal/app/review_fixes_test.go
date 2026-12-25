@@ -2,8 +2,6 @@ package app
 
 import (
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -84,81 +82,6 @@ func TestExecDoneDrainsBufferedLinesAndMergesTail(t *testing.T) {
 		if m.lines[i] != want[i] {
 			t.Fatalf("lines = %v, want %v", m.lines, want)
 		}
-	}
-}
-
-func TestFinishRunRemovesPartialOutputOnlyWhenTouched(t *testing.T) {
-	dir := t.TempDir()
-	mk := func() (*execModel, string) {
-		m := newExecScreen(Config{}, "T", execx.Cmd{Name: "ffmpeg", Args: []string{"-i", "a.mp4", "-y", "o.mp4"}})
-		m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-		m.doneCh = make(chan execDoneMsg, 1)
-		m.exitCh = make(chan struct{})
-		m.running = true
-		return m, filepath.Join(dir, "out.mp4")
-	}
-	snapshot := func(m *execModel, out string) {
-		fi, err := os.Stat(out)
-		if err != nil {
-			m.outPath, m.outExisted, m.outModified = out, false, time.Time{}
-			return
-		}
-		m.outPath, m.outExisted, m.outModified = out, true, fi.ModTime()
-	}
-
-	// Created during this run (did not exist at snapshot): removed on failure.
-	m, out := mk()
-	snapshot(m, out)
-	if err := os.WriteFile(out, []byte("partial"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	m.finishRun(execDoneMsg{exitCode: 1, err: errors.New("exit status 1")})
-	if _, err := os.Stat(out); !os.IsNotExist(err) {
-		t.Fatalf("partial output should be removed, stat err = %v", err)
-	}
-
-	// Pre-existing and untouched (command failed before opening it):
-	// preserved. The snapshot is the file's real modtime.
-	m, out = mk()
-	if err := os.WriteFile(out, []byte("good"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	snapshot(m, out)
-	m.finishRun(execDoneMsg{exitCode: 1, err: errors.New("exit status 1")})
-	if _, err := os.Stat(out); err != nil {
-		t.Fatalf("untouched pre-existing output must survive, stat err = %v", err)
-	}
-
-	// Pre-existing but touched by this run (ffmpeg truncated it, then
-	// failed): removed as partial.
-	m, out = mk()
-	if err := os.WriteFile(out, []byte("good"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	snapshot(m, out)
-	later := m.outModified.Add(2 * time.Second)
-	if err := os.Chtimes(out, later, later); err != nil {
-		t.Fatal(err)
-	}
-	m.finishRun(execDoneMsg{exitCode: 1, err: errors.New("exit status 1")})
-	if _, err := os.Stat(out); !os.IsNotExist(err) {
-		t.Fatalf("touched partial output should be removed, stat err = %v", err)
-	}
-
-	// Exit 0 with an error (exec.ErrWaitDelay: a grandchild held the
-	// pipes): the output is complete and must survive.
-	m, out = mk()
-	if err := os.WriteFile(out, []byte("good"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	snapshot(m, out)
-	later = m.outModified.Add(2 * time.Second)
-	if err := os.Chtimes(out, later, later); err != nil {
-		t.Fatal(err)
-	}
-	m.finishRun(execDoneMsg{exitCode: 0, err: errors.New("exec: WaitDelay expired")})
-	if _, err := os.Stat(out); err != nil {
-		t.Fatalf("exit-0 output must survive cleanup, stat err = %v", err)
 	}
 }
 

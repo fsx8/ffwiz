@@ -53,7 +53,7 @@ func checkBatchConflict(cfg Config, dir, format string) string {
 		return ""
 	}
 	if id, conflict := cfg.Store.HasActiveBatchConflict(dir, format); conflict {
-		return fmt.Sprintf("directory/format conflicts with active background job #%s", id)
+		return jobs.ConflictError{JobID: id}.Error()
 	}
 	return ""
 }
@@ -63,6 +63,34 @@ func startError(err error) string {
 		return conflict.Error()
 	}
 	return "failed to start background job: " + err.Error()
+}
+
+// reserveOutput tells other ffwiz processes what a foreground run writes. It only
+// fails on a conflict: without a usable store the run is as safe as it ever was.
+func reserveOutput(cfg Config, plan jobs.Plan) (release func(), err error) {
+	if cfg.Store == nil {
+		return func() {}, nil
+	}
+	release, err = cfg.Store.ReserveForeground(plan)
+	if conflict := (jobs.ConflictError{}); errors.As(err, &conflict) {
+		return nil, conflict
+	}
+	if err != nil {
+		return func() {}, nil
+	}
+	return release, nil
+}
+
+// runForeground runs steps while holding the reservation for their output. The
+// reservation covers RunSteps' cleanup of a partial output, which must not hit
+// a file somebody else finished.
+func runForeground(cfg Config, outPath string, run func() jobs.StepsResult) jobs.StepsResult {
+	release, err := reserveOutput(cfg, jobs.Plan{Kind: jobs.KindSingle, OutputPath: outPath})
+	if err != nil {
+		return jobs.StepsResult{ExitCode: 1, Err: err}
+	}
+	defer release()
+	return run()
 }
 
 // launchSingleBackground starts a single-step ffmpeg command as a detached

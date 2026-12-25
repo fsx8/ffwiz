@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -107,13 +106,8 @@ type execModel struct {
 	// needs no synchronization.
 	tailBuf []string
 
-	// Output-file snapshot taken in Init, used to clean up a partial
-	// output when the run fails: the file is removed only if this run
-	// created or modified it, so a pre-existing file the command never
-	// opened survives a failure.
-	outPath     string
-	outExisted  bool
-	outModified time.Time
+	// outPath is the file the command writes, reserved while it runs.
+	outPath string
 }
 
 // noProgressTotal forces an indeterminate progress indicator for commands
@@ -154,16 +148,7 @@ func (m *execModel) Init() tea.Cmd {
 
 	cmd := ffx.AddProgressArgs(m.cmd.Args)
 	streamCmd := execx.Cmd{Name: m.cmd.Name, Args: cmd}
-	// Snapshot the output file (if the command names one via -y) before
-	// anything runs, so a failed run can clean up exactly the partial
-	// output it created — and nothing it never touched.
 	m.outPath = outputPathFromArgs(m.cmd.Args)
-	m.outExisted, m.outModified = false, time.Time{}
-	if m.outPath != "" {
-		if fi, err := os.Stat(m.outPath); err == nil {
-			m.outExisted, m.outModified = true, fi.ModTime()
-		}
-	}
 	switch {
 	case m.expectedTotal > 0:
 		m.dur = m.expectedTotal
@@ -188,27 +173,29 @@ func (m *execModel) Init() tea.Cmd {
 				Title: m.title,
 				Cmd:   m.cmd,
 			}
-			res := jobs.RunSteps(m.ctx, m.cfg.Runner, []jobs.PlanStep{step}, jobs.StepsRunOptions{
-				UseTempOutput: false,
-				FinalOutput:   m.outPath,
-				OnProgress: func(line string) {
-					select {
-					case m.progCh <- line:
-					default:
-					}
-				},
-				OnStderr: func(line string) {
-					if line != "" {
-						m.tailBuf = appendBoundedLine(m.tailBuf, line, execTailLines)
-					}
-					select {
-					case m.lineCh <- line:
-					default:
-					}
-					if m.cfg.Logger != nil {
-						m.cfg.Logger.Printf("%s", line)
-					}
-				},
+			res := runForeground(m.cfg, m.outPath, func() jobs.StepsResult {
+				return jobs.RunSteps(m.ctx, m.cfg.Runner, []jobs.PlanStep{step}, jobs.StepsRunOptions{
+					UseTempOutput: false,
+					FinalOutput:   m.outPath,
+					OnProgress: func(line string) {
+						select {
+						case m.progCh <- line:
+						default:
+						}
+					},
+					OnStderr: func(line string) {
+						if line != "" {
+							m.tailBuf = appendBoundedLine(m.tailBuf, line, execTailLines)
+						}
+						select {
+						case m.lineCh <- line:
+						default:
+						}
+						if m.cfg.Logger != nil {
+							m.cfg.Logger.Printf("%s", line)
+						}
+					},
+				})
 			})
 			m.finishRun(execDoneMsg{exitCode: res.ExitCode, err: res.Err})
 		}()
@@ -224,17 +211,6 @@ func (m *execModel) finishRun(res execDoneMsg) {
 	if res.tail == nil && len(m.tailBuf) > 0 {
 		res.tail = append([]string(nil), m.tailBuf...)
 	}
-	// Partial-output cleanup lives here, not in the done handler: on
-	// the quit paths the program exits as soon as exitCh closes and
-	// the done message is never delivered, which would otherwise
-	// strand the truncated file. Cleaning up before close(exitCh)
-	// makes every exit path (Esc, q, ctrl+c) pass through it. A zero
-	// exit code never deletes: exec.ErrWaitDelay (a grandchild held
-	// the pipes past WaitDelay) reports an error alongside exit 0 for
-	// a command whose output is in fact complete.
-	if res.err != nil && res.exitCode != 0 {
-		m.removePartialOutput()
-	}
 	m.doneCh <- res
 	m.exitOnce.Do(func() { close(m.exitCh) })
 }
@@ -249,26 +225,6 @@ func outputPathFromArgs(args []string) string {
 		}
 	}
 	return out
-}
-
-// removePartialOutput deletes the output file when this run created or
-// modified it and the run failed, so a truncated artifact never
-// masquerades as a finished conversion. Files that pre-existed with an
-// untouched modification time are left alone (the command failed before
-// ever opening them, and -y would have destroyed them anyway once it
-// did).
-func (m *execModel) removePartialOutput() {
-	if m.outPath == "" {
-		return
-	}
-	fi, err := os.Stat(m.outPath)
-	if err != nil {
-		return
-	}
-	if m.outExisted && fi.ModTime().Equal(m.outModified) {
-		return
-	}
-	_ = os.Remove(m.outPath)
 }
 
 // drainExecChannels non-blockingly empties whatever the runner already
@@ -533,7 +489,7 @@ func (m *execModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(m.lines) > m.maxLines {
 			m.lines = m.lines[len(m.lines)-m.maxLines:]
 		}
-		// Partial-output cleanup already happened in finishRun (the
+		// Partial-output cleanup already happened in RunSteps (the
 		// quit paths never deliver this message).
 		if msg.err == nil && m.dur > 0 {
 			m.tracker.Complete(m.dur)

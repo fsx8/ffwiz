@@ -20,10 +20,12 @@ const envChildLock = "FFWIZ_TEST_CHILD_LOCK"
 
 func TestMain(m *testing.M) {
 	if path := os.Getenv(envChildLock); path != "" {
-		if _, ok, err := jobs.TryLock(path); err != nil || !ok {
+		lock, ok, err := jobs.TryLock(path)
+		if err != nil || !ok {
 			os.Exit(3)
 		}
 		time.Sleep(2 * time.Minute)
+		runtime.KeepAlive(lock) // a collected file would release it early
 		os.Exit(0)
 	}
 	os.Exit(m.Run())

@@ -22,4 +22,16 @@ func reapZombies() {
 	}
 }
 
-func terminateProcess(pid int) { _ = syscall.Kill(pid, syscall.SIGTERM) }
+// terminateWorker sends SIGTERM to a worker. On Linux FindProcess holds on to the
+// process itself, so if the job is alive after that, the PID cannot have been
+// reused for another one.
+func terminateWorker(pid int, alive func() bool) {
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return
+	}
+	defer p.Release()
+	if alive() {
+		_ = p.Signal(syscall.SIGTERM)
+	}
+}

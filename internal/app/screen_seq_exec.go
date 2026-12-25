@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -72,10 +71,8 @@ type seqExecModel struct {
 	copyText string // optional self-contained command override for clipboard export
 	style    lipgloss.Style
 
-	tailBuf     []string
-	outPath     string
-	outExisted  bool
-	outModified time.Time
+	tailBuf []string
+	outPath string
 }
 
 func newSeqExecScreen(cfg Config, steps []seqExecStep, expectedTotal time.Duration, cleanup func(), copyText ...string) *seqExecModel {
@@ -126,12 +123,6 @@ func (m *seqExecModel) Init() tea.Cmd {
 			break
 		}
 	}
-	m.outExisted, m.outModified = false, time.Time{}
-	if m.outPath != "" {
-		if fi, err := os.Stat(m.outPath); err == nil {
-			m.outExisted, m.outModified = true, fi.ModTime()
-		}
-	}
 
 	if m.cfg.Runner == nil {
 		m.finishRun(execDoneMsg{err: errors.New("no runner configured")})
@@ -148,33 +139,35 @@ func (m *seqExecModel) runSequence() {
 	for i, s := range m.steps {
 		planSteps[i] = jobs.PlanStep{Title: s.title, Cmd: s.cmd}
 	}
-	res := jobs.RunSteps(m.ctx, m.cfg.Runner, planSteps, jobs.StepsRunOptions{
-		UseTempOutput: false,
-		FinalOutput:   m.outPath,
-		OnStepStart: func(i int, step jobs.PlanStep) {
-			m.stepCh <- seqStepStartMsg{index: i, title: step.Title, cmd: step.Cmd}
-			if m.cfg.Logger != nil {
-				m.cfg.Logger.Printf("=== %s: %s", step.Title, step.Cmd.String())
-			}
-		},
-		OnProgress: func(line string) {
-			select {
-			case m.progCh <- line:
-			default:
-			}
-		},
-		OnStderr: func(line string) {
-			if line != "" {
-				m.tailBuf = appendBoundedLine(m.tailBuf, line, execTailLines)
-			}
-			select {
-			case m.lineCh <- line:
-			default:
-			}
-			if m.cfg.Logger != nil {
-				m.cfg.Logger.Printf("%s", line)
-			}
-		},
+	res := runForeground(m.cfg, m.outPath, func() jobs.StepsResult {
+		return jobs.RunSteps(m.ctx, m.cfg.Runner, planSteps, jobs.StepsRunOptions{
+			UseTempOutput: false,
+			FinalOutput:   m.outPath,
+			OnStepStart: func(i int, step jobs.PlanStep) {
+				m.stepCh <- seqStepStartMsg{index: i, title: step.Title, cmd: step.Cmd}
+				if m.cfg.Logger != nil {
+					m.cfg.Logger.Printf("=== %s: %s", step.Title, step.Cmd.String())
+				}
+			},
+			OnProgress: func(line string) {
+				select {
+				case m.progCh <- line:
+				default:
+				}
+			},
+			OnStderr: func(line string) {
+				if line != "" {
+					m.tailBuf = appendBoundedLine(m.tailBuf, line, execTailLines)
+				}
+				select {
+				case m.lineCh <- line:
+				default:
+				}
+				if m.cfg.Logger != nil {
+					m.cfg.Logger.Printf("%s", line)
+				}
+			},
+		})
 	})
 	m.finishRun(execDoneMsg{exitCode: res.ExitCode, err: res.Err})
 }
@@ -183,28 +176,11 @@ func (m *seqExecModel) finishRun(res execDoneMsg) {
 	if res.tail == nil && len(m.tailBuf) > 0 {
 		res.tail = append([]string(nil), m.tailBuf...)
 	}
-	if res.err != nil && res.exitCode != 0 {
-		m.removePartialOutput()
-	}
 	if m.cleanup != nil {
 		m.cleanup()
 	}
 	m.doneCh <- res
 	m.exitOnce.Do(func() { close(m.exitCh) })
-}
-
-func (m *seqExecModel) removePartialOutput() {
-	if m.outPath == "" {
-		return
-	}
-	fi, err := os.Stat(m.outPath)
-	if err != nil {
-		return
-	}
-	if m.outExisted && fi.ModTime().Equal(m.outModified) {
-		return
-	}
-	_ = os.Remove(m.outPath)
 }
 
 func (m *seqExecModel) drainChannels() {

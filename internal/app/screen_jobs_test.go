@@ -6,12 +6,14 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/fsx8/ffwiz/internal/execx"
 	ffx "github.com/fsx8/ffwiz/internal/ffmpeg"
 	"github.com/fsx8/ffwiz/internal/jobs"
 )
@@ -216,5 +218,42 @@ func TestJobsScreenKeepsTheSelectedJob(t *testing.T) {
 	m.Update(jobsTickMsg{})
 	if j, ok := m.selectedJob(); !ok || j.Plan.ID != "1" {
 		t.Fatalf("a job from another terminal moved the selection to #%s", j.Plan.ID)
+	}
+}
+
+// The checks in the wizards come before slow probes, so the run itself checks too.
+func TestForegroundRunRefusesAnOutputInUse(t *testing.T) {
+	store, err := jobs.OpenAt(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	out := filepath.Join(dir, "out.mp4")
+	release, err := store.ReserveForeground(jobs.Plan{Kind: jobs.KindSingle, OutputPath: out}) // another window
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	var runs atomic.Int32
+	cfg := Config{Store: store, Runner: countingRunner{runs: &runs}}
+	cmd := execx.Cmd{Name: "ffmpeg", Args: []string{"-i", "in.mp4", "-y", out}}
+
+	single := newExecScreen(cfg, "T", cmd, noProgressTotal)
+	single.Init()
+	<-single.exitCh
+	seq := newSeqExecScreen(cfg, []seqExecStep{{title: "T", cmd: cmd}}, noProgressTotal, nil)
+	seq.Init()
+	<-seq.exitCh
+	for _, res := range []execDoneMsg{<-single.doneCh, <-seq.doneCh} {
+		if res.err == nil || !strings.Contains(res.err.Error(), "another ffwiz window") {
+			t.Fatalf("err = %v", res.err)
+		}
+	}
+	batch := newBatchRun(cfg, dir, "mp4", ffx.QualityMedium)
+	if msg := batch.runBatchCmd()().(batchStatusMsg); msg.err == nil {
+		t.Fatal("Batch ignored the reservation")
+	}
+	if runs.Load() != 0 {
+		t.Fatal("ffmpeg was started")
 	}
 }

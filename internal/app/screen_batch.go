@@ -800,6 +800,11 @@ func (m *batchRunModel) runBatchCmd() tea.Cmd {
 	return func() tea.Msg {
 		defer m.cfg.teardownDone()
 		defer close(m.exitCh) // quitters wait on this before the process exits
+		release, err := reserveOutput(cfg, jobs.Plan{Kind: jobs.KindBatch, Batch: &plan})
+		if err != nil {
+			return batchStatusMsg{err: err}
+		}
+		defer release()
 		res := jobs.RunBatch(m.ctx, cfg.Runner, cfg.Prober, plan, jobs.BatchRunOptions{
 			UseTempOutput: false,
 			ProbeTimeout:  probeT,

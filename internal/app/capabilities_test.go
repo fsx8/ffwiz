@@ -283,6 +283,11 @@ func (r countingRunner) Run(ctx context.Context, cmd execx.Cmd) (string, string,
 	return r.hwProbeRunner.Run(ctx, cmd)
 }
 
+func (r countingRunner) RunStreaming(context.Context, execx.Cmd, func(string), func(string)) (int, error) {
+	r.runs.Add(1)
+	return 0, nil
+}
+
 // The app's runner must be one the detection can be cached for.
 func TestEncoderDetectionIsCachedForTheTrackedRunner(t *testing.T) {
 	var runs atomic.Int32
