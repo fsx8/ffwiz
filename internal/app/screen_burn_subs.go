@@ -37,9 +37,15 @@ type burnSubProbeMsg struct {
 	layout      ffx.StreamLayout
 	props       ffx.ColorProps
 	hdrNote     string
+	noFilter    bool // ffmpeg was built without the subtitles filter
 	err         error
 	owner       *burnSubsWizard
 }
+
+const noSubtitlesFilterMsg = "This FFmpeg cannot burn in subtitles: it was built without libass.\n\n" +
+	"Homebrew's ffmpeg is one such build. Install ffmpeg-full and start ffwiz with it:\n\n" +
+	"  brew install ffmpeg-full\n" +
+	"  PATH=\"$(brew --prefix ffmpeg-full)/bin:$PATH\" ffwiz"
 
 var burnSubExtensions = map[string]bool{
 	".srt": true, ".ass": true, ".ssa": true, ".vtt": true,
@@ -50,6 +56,7 @@ func isBurnSubFile(name string) bool {
 }
 
 type burnSubsWizard struct {
+	enc      encodeRows
 	cfg      Config
 	filePath string
 
@@ -57,13 +64,14 @@ type burnSubsWizard struct {
 	spin        spinner.Model
 	probeCancel context.CancelFunc
 	hasVideo    bool
+	noFilter    bool
 	dur         float64
 	bitmapCount int
 	layout      ffx.StreamLayout
 	props       ffx.ColorProps
 	hdrNote     string
 
-	step       string // "source" | "browse" | "output"
+	step       string // "source" | "browse" | "output" | "encoder"
 	sourceList list.Model
 	browseDir  string
 	browseList list.Model
@@ -92,6 +100,7 @@ func newBurnSubsWizard(cfg Config, filePath string) *burnSubsWizard {
 	sp.Spinner = spinner.Dot
 
 	return &burnSubsWizard{
+		enc:        newEncodeRows(cfg),
 		cfg:        cfg,
 		filePath:   filePath,
 		loading:    true,
@@ -104,11 +113,16 @@ func newBurnSubsWizard(cfg Config, filePath string) *burnSubsWizard {
 	}
 }
 
+func (m *burnSubsWizard) close() { m.enc.cancelDetect() }
+
 func (m *burnSubsWizard) Init() tea.Cmd {
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	m.probeCancel = cancel
-	return tea.Batch(m.spin.Tick, func() tea.Msg {
+	return tea.Batch(m.spin.Tick, m.enc.detect(m), func() tea.Msg {
 		defer cancel()
+		if !hasFilter(ctx, m.cfg.Runner, "subtitles") {
+			return burnSubProbeMsg{noFilter: true, owner: m}
+		}
 		if m.cfg.Prober == nil {
 			return burnSubProbeMsg{err: errors.New("ffprobe unavailable"), owner: m}
 		}
@@ -201,6 +215,9 @@ func (m *burnSubsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.spin, cmd = m.spin.Update(msg)
 			return m, cmd
 		}
+	case capsMsg:
+		m.enc.gotCaps(msg, m)
+		return m, nil
 	case burnSubProbeMsg:
 		if msg.owner != nil && msg.owner != m {
 			return m, nil
@@ -208,6 +225,11 @@ func (m *burnSubsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.loading = false
 		if msg.err != nil {
 			m.err = msg.err.Error()
+			return m, nil
+		}
+		if msg.noFilter {
+			m.noFilter = true
+			m.err = noSubtitlesFilterMsg
 			return m, nil
 		}
 		m.hasVideo = msg.hasVideo
@@ -230,20 +252,34 @@ func (m *burnSubsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.KeyMsg:
-		typing := m.step == "output" && textInputFocused(m.out)
+		typing := (m.step == "output" && textInputFocused(m.out)) || m.enc.typing()
 		switch msg.String() {
 		case "q":
 			if typing || (m.step == "browse" && filterActive(m.browseList)) {
 				break
 			}
 			m.cancelProbe()
+			m.enc.cancelDetect()
 			return m, tea.Quit
 		case "ctrl+c":
 			m.cancelProbe()
+			m.enc.cancelDetect()
 			return m, tea.Quit
+		}
+		if m.step == "encoder" {
+			_, cmd := m.enc.panelInput(msg, &m.step, &m.out, &m.guard)
+			return m, cmd
+		}
+		if m.step == "output" {
+			if handled, cmd := m.enc.outputKey(msg, &m.step, &m.out, m.outputPath()); handled {
+				return m, cmd
+			}
+		}
+		switch msg.String() {
 		case "esc":
 			switch m.step {
 			case "output":
+				m.enc.focus = 0
 				m.out.Blur()
 				m.guard.armedFor = ""
 				m.err = ""
@@ -316,7 +352,9 @@ func (m *burnSubsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	switch m.step {
 	case "output":
-		m.out, cmd = m.out.Update(msg)
+		if m.enc.focus == 0 {
+			m.out, cmd = m.out.Update(msg)
+		}
 	case "browse":
 		m.browseList, cmd = m.browseList.Update(msg)
 	default:
@@ -325,7 +363,13 @@ func (m *burnSubsWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+// outputPath is where the output step would write right now.
+func (m *burnSubsWizard) outputPath() string {
+	return resolveOutputPath(filepath.Dir(m.filePath), strings.TrimSpace(m.out.Value()))
+}
+
 func (m *burnSubsWizard) beginOutput() (tea.Model, tea.Cmd) {
+	m.enc.reset(reencodeSpec(ffx.LevelMedium, m.props, m.hdrNote))
 	m.out.SetValue(ffx.BurnSubtitlesOutputName(m.filePath))
 	m.err = ""
 	m.step = "output"
@@ -340,6 +384,10 @@ func (m *burnSubsWizard) run() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.err = ""
+	if !m.enc.capsReady {
+		m.err = capsPendingMsg
+		return m, nil
+	}
 	outPath := resolveOutputPath(filepath.Dir(m.filePath), outName)
 	if m.guard.shouldWarn(outPath) {
 		return m, nil
@@ -355,7 +403,7 @@ func (m *burnSubsWizard) run() (tea.Model, tea.Cmd) {
 			inPath = abs
 		}
 	}
-	cmd := ffx.BuildBurnSubtitlesCmd(inPath, subPath, m.subIdx, outPath, m.layout, m.props)
+	cmd := ffx.BuildBurnSubtitlesCmd(inPath, subPath, m.subIdx, outPath, m.layout, m.enc.option(outPath))
 	if m.dur > 0 {
 		return m, push(newExecScreen(m.cfg, "Burning in subtitles…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(m.dur*float64(time.Second))))
 	}
@@ -367,7 +415,7 @@ func (m *burnSubsWizard) View() string {
 	if m.loading {
 		return m.style.Render(m.spin.View() + " Analyzing subtitles…\n\nEsc to go back • q to quit")
 	}
-	if !m.hasVideo {
+	if !m.hasVideo || m.noFilter {
 		return m.style.Render(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(sanitizeMultiline(m.err)) + "\n\nEsc to go back • q to quit")
 	}
 
@@ -376,17 +424,15 @@ func (m *burnSubsWizard) View() string {
 	case "browse":
 		info := muted.Render("Directory: " + sanitizeDisplay(m.browseDir) + "\n/ to filter • Enter selects subtitle file • Esc back • q to quit")
 		return m.style.Render(m.browseList.View() + "\n" + info + errLine)
+	case "encoder":
+		return m.style.Render(m.enc.panel.view())
 	case "output":
-		warnLine := renderWarnLine(m.guard)
 		srcInfo := fmt.Sprintf("Subtitle: embedded stream si=%d", m.subIdx)
 		if m.subFile != "" {
 			srcInfo = "Subtitle: " + sanitizeDisplay(filepath.Base(m.subFile))
 		}
-		noteLine := "\n" + muted.Render(srcInfo+" • Video will be re-encoded; other subtitle tracks dropped.")
-		if m.hdrNote != "" {
-			noteLine += "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(m.hdrNote)
-		}
-		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + noteLine + "\n\nEnter to run • Esc to go back • q to quit")
+		extra := "\n" + muted.Render(srcInfo+" • Video will be re-encoded; other subtitle tracks dropped.")
+		return m.style.Render(m.enc.outputStep(m.out, m.outputPath(), errLine, renderWarnLine(m.guard), extra))
 	default:
 		extra := ""
 		if m.bitmapCount > 0 {

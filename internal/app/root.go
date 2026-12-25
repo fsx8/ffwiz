@@ -66,7 +66,23 @@ func (m *rootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.stack = append(m.stack, msg.m)
 		return m, msg.m.Init()
+	case capsMsg:
+		// Detection can finish while another screen covers the wizard that
+		// asked for it. A wizard that is gone no longer needs the answer.
+		if msg.owner != nil {
+			for i, screen := range m.stack {
+				if any(screen) == msg.owner {
+					updated, cmd := screen.Update(msg)
+					m.stack[i] = updated
+					return m, cmd
+				}
+			}
+			return m, nil
+		}
 	case popMsg:
+		if s, ok := m.stack[len(m.stack)-1].(screenCloser); ok {
+			s.close() // no ffmpeg outlives the screen that started it
+		}
 		if len(m.stack) > 1 {
 			m.stack = m.stack[:len(m.stack)-1]
 			// The revealed screen kept whatever size it had when it was

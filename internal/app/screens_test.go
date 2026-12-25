@@ -1277,6 +1277,11 @@ func TestBatchRun_PreFlightGatesTheRun(t *testing.T) {
 	}
 
 	m.Update(keyMsg("enter"))
+	if m.started {
+		t.Fatal("a re-encode must not start before the encoders are known")
+	}
+	m.Update(capsMsg{caps: softwareCaps(), owner: m})
+	m.Update(keyMsg("enter"))
 	if !m.started || !m.running {
 		t.Fatal("enter must start the run")
 	}

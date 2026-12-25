@@ -37,6 +37,8 @@ type Track struct {
 	// "stereo", …; "" = unknown). Only interpreted for audio tracks
 	// converting to libopus, which rejects 5.1(side).
 	ChannelLayout string
+	// Channels is the probed channel count of an audio track (0 = unknown).
+	Channels int
 	// Language, Title, and Default emit stream-level metadata and default
 	// disposition in BuildInteractiveConvertCmd when set (primarily for
 	// imported external tracks; empty/false emit nothing).
@@ -58,5 +60,8 @@ const (
 
 type TrackActionInfo struct {
 	Action TrackAction
-	Codec  string // for convert
+	Codec  string // for convert: the encoder name or a CodecOptions label
+	// Video and Audio tune a conversion; nil means the codec's defaults.
+	Video *VideoSettings
+	Audio *AudioSettings
 }

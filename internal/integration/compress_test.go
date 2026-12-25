@@ -207,22 +207,35 @@ func TestCompressTargetSizeAudioOnly(t *testing.T) {
 	assertDuration(t, outRes, dur, 0.5)
 }
 
-func TestCompressHWEncoderDetectionAndEncode(t *testing.T) {
+// Every encoder detection reports as working must really encode a file with
+// the settings the UI builds. Without a GPU this covers the software ones.
+func TestCompressEveryDetectedEncoder(t *testing.T) {
 	requireTools(t)
-	runner := execx.New()
-	hw, note := app.DetectHWEncoder(context.Background(), runner, false)
-	if hw == ffx.HWEncoderNone && note == "" {
-		t.Fatal("expected an explanatory fallback note when no hardware encoder is usable")
-	}
 	in := fx(t, "noaudio.mp4")
-	inRes := probeFile(t, in)
-	out := filepath.Join(t.TempDir(), "hw_or_fallback.mp4")
-	cmd := ffx.BuildCompressCmdWithEncoder(in, 28, "ultrafast", out, streamLayoutFromProbe(inRes), hw)
-	runFFmpeg(t, 2*time.Minute, cmd.Args)
-
-	outRes := probeFile(t, out)
-	if v := firstStream(t, outRes, "video"); v.CodecName != "h264" {
-		t.Fatalf("video codec = %s, want h264", v.CodecName)
+	layout := streamLayoutFromProbe(probeFile(t, in))
+	encoders := app.WorkingVideoSettings(context.Background(), execx.New())
+	if len(encoders) == 0 {
+		t.Fatal("detection found no encoder at all")
 	}
-	assertDuration(t, outRes, 6, 1)
+	for _, working := range encoders {
+		t.Run(working.Encoder, func(t *testing.T) {
+			v := working
+			info := v.Info()
+			if len(info.Speeds) > 0 {
+				v.Speed = info.Speeds[0] // fastest
+			}
+			ext := ".mp4"
+			if info.Codec == ffx.CodecVP8 || info.Codec == ffx.CodecVP9 {
+				ext = ".webm"
+			}
+			out := filepath.Join(t.TempDir(), "out"+ext)
+			runFFmpeg(t, 5*time.Minute, ffx.BuildEncodeCmd(in, out, v, nil, layout).Args)
+
+			res := probeFile(t, out)
+			if got := firstStream(t, res, "video").CodecName; got != string(info.Codec) {
+				t.Fatalf("video codec = %s, want %s", got, info.Codec)
+			}
+			assertDuration(t, res, 6, 1)
+		})
+	}
 }

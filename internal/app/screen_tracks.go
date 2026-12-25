@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -72,7 +74,17 @@ type tracksWizard struct {
 	actions map[int]ffx.TrackActionInfo
 	cursor  int
 
-	step string // "tracks" | "add" | "codec" | "output" | "confirm"
+	step string // "tracks" | "add" | "codec" | "encoder" | "output" | "confirm"
+
+	// Encoder detection runs beside the probe; video codecs cannot be
+	// chosen until it has landed.
+	caps       encoderCaps
+	capsReady  bool
+	capsCancel context.CancelFunc
+	panel      encoderPanel
+	// lastCodec is the codec last highlighted in the chooser; the
+	// "Encoder settings…" entry opens with it.
+	lastCodec string
 
 	codecList     list.Model
 	codecBulk     bool          // codec choice applies to every track of codecBulkType
@@ -116,7 +128,7 @@ func newTracksWizard(cfg Config, filePath string) *tracksWizard {
 
 	out := newPathInput()
 
-	return &tracksWizard{
+	m := &tracksWizard{
 		cfg:        cfg,
 		filePath:   filePath,
 		loading:    true,
@@ -130,6 +142,10 @@ func newTracksWizard(cfg Config, filePath string) *tracksWizard {
 		addCharenc: newShortInput("e.g. CP1252 (blank = auto)"),
 		style:      lipgloss.NewStyle().Padding(1, 2),
 	}
+	if cfg.Runner == nil {
+		m.caps, m.capsReady = softwareCaps(), true
+	}
+	return m
 }
 
 // newAddList builds an initialized, empty add-browser list. bubbles'
@@ -146,7 +162,13 @@ func newAddList() list.Model {
 func (m *tracksWizard) Init() tea.Cmd {
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	m.probeCancel = cancel
-	return tea.Batch(m.spin.Tick, func() tea.Msg {
+	capsCtx, capsCancel := context.WithCancel(context.Background())
+	m.capsCancel = capsCancel
+	var detect tea.Cmd
+	if !m.capsReady {
+		detect = detectCapsCmd(capsCtx, m.cfg.Runner, m)
+	}
+	return tea.Batch(detect, m.spin.Tick, func() tea.Msg {
 		defer cancel()
 		if m.cfg.Prober == nil {
 			return tracksDoneMsg{err: errors.New("ffprobe unavailable"), owner: m}
@@ -181,7 +203,7 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
-		if m.step == "codec" {
+		if m.step == "codec" || m.step == "encoder" {
 			m.codecList.SetSize(dim(msg.Width, 4), dim(msg.Height, 6))
 		}
 		m.addListW, m.addListH = dim(msg.Width, 4), dim(msg.Height, 6)
@@ -189,6 +211,7 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.resizeViewport()
 	case tea.KeyMsg:
 		typing := (m.step == "output" && textInputFocused(m.out)) ||
+			(m.step == "encoder" && m.panel.typing()) ||
 			(m.step == "add_meta" && (textInputFocused(m.addLang) || textInputFocused(m.addTitle) || textInputFocused(m.addCharenc)))
 		switch msg.String() {
 		case "q":
@@ -200,17 +223,21 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.cancelAddProbe()
 			m.cancelInitProbe()
+			m.cancelDetect()
 			return m, tea.Quit
 		case "ctrl+c":
 			// Root quits either way; the screen's job is to not leave an
 			// ffprobe orphaned behind it.
 			m.cancelAddProbe()
 			m.cancelInitProbe()
+			m.cancelDetect()
 			return m, tea.Quit
 		case "esc":
 			// Esc walks exactly one step back along the flow
 			// (tracks -> output -> confirm; codec/add -> add_meta branch off tracks).
 			switch m.step {
+			case "encoder":
+				break // the panel reports its own cancel
 			case "confirm":
 				m.guard.armedFor = ""
 				m.copyStatus = ""
@@ -261,6 +288,18 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	switch msg := msg.(type) {
+	case capsMsg:
+		if msg.owner != nil && msg.owner != any(m) {
+			return m, nil
+		}
+		m.caps, m.capsReady = msg.caps, true
+		if m.step == "codec" && m.codecBulkType != ffx.TrackSubtitle {
+			m.refreshCodecChooser()
+		}
+		if m.step == "encoder" && !m.panel.isVid {
+			m.panel.limitAudio(m.caps)
+		}
+		return m, nil
 	case spinner.TickMsg:
 		if m.loading || m.probing {
 			var cmd tea.Cmd
@@ -323,30 +362,9 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case "add_meta":
 		return m.updateAddMetaStep(msg)
 	case "codec":
-		var cmd tea.Cmd
-		m.codecList, cmd = m.codecList.Update(msg)
-		if km, ok := msg.(tea.KeyMsg); ok && km.String() == "enter" {
-			if ch, ok := m.codecList.SelectedItem().(simpleItem); ok {
-				if m.codecBulk {
-					for i, tv := range m.tracks {
-						// Shift+C converts every track of the type that
-						// is not explicitly removed; a track the user
-						// marked removed stays removed even of the same
-						// type.
-						if tv.Track.Type != m.codecBulkType || m.actions[i].Action == ffx.ActionRemove {
-							continue
-						}
-						m.actions[i] = ffx.TrackActionInfo{Action: ffx.ActionConvert, Codec: ch.value}
-					}
-				} else {
-					m.actions[m.cursor] = ffx.TrackActionInfo{Action: ffx.ActionConvert, Codec: ch.value}
-				}
-				m.codecBulk = false
-				m.step = "tracks"
-				return m, nil
-			}
-		}
-		return m, cmd
+		return m.updateCodecStep(msg)
+	case "encoder":
+		return m.updateEncoderStep(msg)
 	case "output":
 		if km, ok := msg.(tea.KeyMsg); ok && km.String() == "enter" {
 			outName := strings.TrimSpace(m.out.Value())
@@ -374,7 +392,7 @@ func (m *tracksWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				for _, tv := range m.tracks {
 					tracks = append(tracks, tv.Track)
 				}
-				cmd := ffx.BuildInteractiveConvertCmd(m.filePath, outPath, tracks, m.actions)
+				cmd := ffx.BuildInteractiveConvertCmd(m.filePath, outPath, tracks, m.builtActions())
 				if cmd == nil {
 					m.err = "all tracks are removed; nothing to output"
 					m.step = "tracks"
@@ -471,11 +489,9 @@ func (m *tracksWizard) updateTracksStep(msg tea.Msg) (tea.Model, tea.Cmd) {
 // applied to every track of the given type; the type is captured here so a
 // later cursor move cannot skew the bulk apply.
 func (m *tracksWizard) openCodecChooser(tt ffx.TrackType, bulk bool) {
-	opts := ffx.CodecOptions(tt)
-	items := make([]list.Item, 0, len(opts))
-	for _, o := range opts {
-		items = append(items, simpleItem{value: o})
-	}
+	m.codecBulk = bulk
+	m.codecBulkType = tt
+	items, selected := m.codecItems(tt)
 	l := list.New(items, list.NewDefaultDelegate(), 0, 0)
 	if bulk {
 		l.Title = "Select codec for all " + string(tt) + " tracks"
@@ -487,10 +503,206 @@ func (m *tracksWizard) openCodecChooser(tt ffx.TrackType, bulk bool) {
 	if m.w > 0 && m.h > 0 {
 		l.SetSize(dim(m.w, 4), dim(m.h, 6))
 	}
+	l.Select(selected)
 	m.codecList = l
-	m.codecBulk = bulk
-	m.codecBulkType = tt
+	m.lastCodec = ""
+	if it, ok := l.SelectedItem().(codecItem); ok {
+		m.lastCodec = it.value
+	}
 	m.step = "codec"
+}
+
+// refreshCodecChooser rebuilds the open chooser with what detection found,
+// keeping the highlighted entry.
+func (m *tracksWizard) refreshCodecChooser() {
+	prev, ok := m.codecList.SelectedItem().(codecItem)
+	last := m.lastCodec
+	m.openCodecChooser(m.codecBulkType, m.codecBulk)
+	if !ok || m.codecBulkType != ffx.TrackAudio {
+		return
+	}
+	for i, item := range m.codecList.Items() {
+		if it, ok := item.(codecItem); ok && it.value == prev.value && it.settings == prev.settings {
+			m.codecList.Select(i)
+			if m.caps.offersAudio(last) {
+				m.lastCodec = last
+			}
+		}
+	}
+}
+
+// codecItem is one entry of the codec chooser: a codec with the settings
+// Enter would apply, or the entry opening the settings panel.
+type codecItem struct {
+	value    string // video: ffx.VideoCodec; audio: encoder name; subtitle: label
+	title    string
+	detail   string
+	settings bool
+}
+
+func (i codecItem) Title() string       { return i.title }
+func (i codecItem) Description() string { return i.detail }
+func (i codecItem) FilterValue() string { return i.title }
+
+// current returns the settings already chosen for the cursor track.
+func (m *tracksWizard) current() ffx.TrackActionInfo {
+	info := m.actions[m.cursor]
+	if info.Action != ffx.ActionConvert || m.cursor >= len(m.tracks) || m.tracks[m.cursor].Track.Type != m.codecBulkType {
+		return ffx.TrackActionInfo{}
+	}
+	return info
+}
+
+// videoChoice is what picking a codec applies: the settings already on the
+// track when they are for that codec, else the best encoder's defaults.
+func (m *tracksWizard) videoChoice(codec ffx.VideoCodec) ffx.VideoSettings {
+	if cur := m.current(); cur.Video != nil && cur.Video.Info().Codec == codec {
+		return *cur.Video
+	}
+	hdr := m.tracks[m.cursor].Track.Color.HDR()
+	return ffx.DefaultVideoSettings(m.caps.bestEncoder(codec, runtime.GOOS, hdr))
+}
+
+func (m *tracksWizard) audioChoice(codec string) ffx.AudioSettings {
+	if cur := m.current(); cur.Audio != nil && cur.Audio.Codec == codec {
+		return *cur.Audio
+	}
+	return ffx.AudioSettings{Codec: codec}
+}
+
+func (m *tracksWizard) codecItems(tt ffx.TrackType) (items []list.Item, selected int) {
+	cur := m.current()
+	switch tt {
+	case ffx.TrackVideo:
+		if !m.capsReady {
+			return []list.Item{codecItem{title: "Checking hardware encoders…", detail: "one moment"}}, 0
+		}
+		for _, c := range availableCodecs(m.caps, runtime.GOOS) {
+			s := m.videoChoice(c)
+			if cur.Video != nil && cur.Video.Info().Codec == c {
+				selected = len(items)
+			}
+			_, detail, _ := strings.Cut(videoSummary(s), " · ")
+			items = append(items, codecItem{value: string(c), title: c.Label(), detail: detail})
+		}
+	case ffx.TrackAudio:
+		for _, c := range audioCodecChoices {
+			if !m.caps.offersAudio(c) {
+				continue
+			}
+			if cur.Audio != nil && cur.Audio.Codec == c {
+				selected = len(items)
+			}
+			s := m.audioChoice(c)
+			_, detail, found := strings.Cut(audioSummary(s, m.tracks[m.cursor].Track.Channels), " · ")
+			if !found {
+				detail = "lossless"
+			}
+			items = append(items, codecItem{value: c, title: audioCodecLabel(c), detail: detail})
+		}
+	default:
+		for _, o := range ffx.CodecOptions(tt) {
+			items = append(items, simpleItem{value: o})
+		}
+		return items, 0
+	}
+	items = append(items, codecItem{
+		title:    "Encoder settings…",
+		detail:   "change the defaults (or press s on a codec)",
+		settings: true,
+	})
+	return items, selected
+}
+
+func (m *tracksWizard) updateCodecStep(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
+	m.codecList, cmd = m.codecList.Update(msg)
+	if it, ok := m.codecList.SelectedItem().(codecItem); ok && !it.settings && it.value != "" {
+		m.lastCodec = it.value
+	}
+	km, ok := msg.(tea.KeyMsg)
+	if !ok || (km.String() != "enter" && km.String() != "s") {
+		return m, cmd
+	}
+	switch it := m.codecList.SelectedItem().(type) {
+	case simpleItem:
+		if km.String() == "enter" {
+			m.applyConversion(ffx.TrackActionInfo{Action: ffx.ActionConvert, Codec: it.value})
+		}
+	case codecItem:
+		if m.lastCodec == "" {
+			return m, cmd // still detecting encoders
+		}
+		if it.settings || km.String() == "s" {
+			m.openEncoderPanel(m.lastCodec)
+			return m, nil
+		}
+		info := ffx.TrackActionInfo{Action: ffx.ActionConvert}
+		if m.codecBulkType == ffx.TrackVideo {
+			s := m.videoChoice(ffx.VideoCodec(it.value))
+			info.Codec, info.Video = s.Encoder, &s
+		} else {
+			info.Codec = it.value
+			if cur := m.current(); cur.Audio != nil && cur.Audio.Codec == it.value {
+				info.Audio = cur.Audio
+			}
+		}
+		m.applyConversion(info)
+	}
+	return m, cmd
+}
+
+// applyConversion stores a codec choice and returns to the track list.
+func (m *tracksWizard) applyConversion(info ffx.TrackActionInfo) {
+	if m.codecBulk {
+		for i, tv := range m.tracks {
+			// Shift+C converts every track of the type that is not
+			// explicitly removed; a track the user marked removed stays
+			// removed even of the same type.
+			if tv.Track.Type != m.codecBulkType || m.actions[i].Action == ffx.ActionRemove {
+				continue
+			}
+			m.actions[i] = info
+		}
+	} else {
+		m.actions[m.cursor] = info
+	}
+	m.codecBulk = false
+	m.step = "tracks"
+}
+
+func (m *tracksWizard) openEncoderPanel(codec string) {
+	tv := m.tracks[m.cursor]
+	title := "track " + strconv.Itoa(m.cursor+1)
+	if m.codecBulk {
+		title = "all " + string(m.codecBulkType) + " tracks"
+	}
+	if m.codecBulkType == ffx.TrackVideo {
+		m.panel = newVideoPanel("Video encoder · "+title, m.caps, tv.Track.Color, m.videoChoice(ffx.VideoCodec(codec)))
+	} else {
+		m.panel = newAudioPanel("Audio encoder · "+title, m.audioChoice(codec), tv.Track.Channels, false)
+		m.panel.limitAudio(m.caps)
+	}
+	m.step = "encoder"
+}
+
+func (m *tracksWizard) updateEncoderStep(msg tea.Msg) (tea.Model, tea.Cmd) {
+	result, cmd := m.panel.update(msg)
+	switch result {
+	case panelCancelled:
+		m.step = "codec"
+	case panelApplied:
+		info := ffx.TrackActionInfo{Action: ffx.ActionConvert}
+		if m.panel.isVid {
+			v := m.panel.video
+			info.Codec, info.Video = v.Encoder, &v
+		} else {
+			a := m.panel.audio
+			info.Codec, info.Audio = a.Codec, &a
+		}
+		m.applyConversion(info)
+	}
+	return m, cmd
 }
 
 // addTrackExtensions lists the file types offered as import sources in the
@@ -636,6 +848,20 @@ func (m *tracksWizard) cancelInitProbe() {
 	}
 }
 
+func (m *tracksWizard) close() {
+	m.cancelInitProbe()
+	m.cancelAddProbe()
+	m.cancelDetect()
+}
+
+// cancelDetect aborts encoder detection, if still in flight.
+func (m *tracksWizard) cancelDetect() {
+	if m.capsCancel != nil {
+		m.capsCancel()
+		m.capsCancel = nil
+	}
+}
+
 // cancelAddProbe aborts an in-flight add probe, if any.
 func (m *tracksWizard) cancelAddProbe() {
 	if m.addCancel != nil {
@@ -667,6 +893,7 @@ func addedTracksFromProbe(res *ffprobe.ProbeResult, path string) []trackView {
 				SourceFile:    path,
 				SourceIndex:   s.Index,
 				ChannelLayout: s.ChannelLayout,
+				Channels:      s.Channels,
 				Language:      s.Tags["language"],
 				Title:         s.Tags["title"],
 			},
@@ -941,6 +1168,8 @@ func (m *tracksWizard) View() string {
 		return m.style.Render(m.addList.View() + "\n" + info + errLine)
 	case "add_meta":
 		return m.style.Render(m.addMetaView())
+	case "encoder":
+		return m.style.Render(m.panel.view())
 	case "output":
 		errLine := renderErrLine(m.err)
 		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + "\n\nEnter to continue • Esc to go back • q to quit")
@@ -973,7 +1202,22 @@ func (m *tracksWizard) tracksView() string {
 		action := m.actions[i].Action
 		actionStr := strings.ToUpper(string(action))
 		if action == ffx.ActionConvert {
-			actionStr += ":" + ffx.CleanCodecChoice(m.actions[i].Codec)
+			info := m.actions[i]
+			actionStr += ":" + ffx.CleanCodecChoice(info.Codec)
+			switch tv.Track.Type {
+			case ffx.TrackVideo:
+				if v := info.Video; v != nil {
+					actionStr += " " + v.Info().QualityName + " " + strconv.Itoa(v.QualityValue())
+				}
+			case ffx.TrackAudio:
+				a := ffx.AudioSettings{Codec: ffx.CleanCodecChoice(info.Codec)}
+				if info.Audio != nil {
+					a = *info.Audio
+				}
+				if br := a.EffectiveBitrateKbps(tv.Track.Channels); br > 0 {
+					actionStr += " " + strconv.Itoa(br) + "k"
+				}
+			}
 		} else if action == ffx.ActionKeep && tv.Track.SourceFile != "" {
 			// Keeping an imported track means adding it to the output;
 			// label it NEW so the merge intent stays visible.
@@ -993,11 +1237,26 @@ func (m *tracksWizard) tracksView() string {
 	return title + m.vp.View() + "\n" + help + warnLine + errLine
 }
 
+// builtActions is the track choices as the command gets them: video settings
+// narrowed to what this machine's encoders can do. The stored choices stay as
+// the user made them.
+func (m *tracksWizard) builtActions() map[int]ffx.TrackActionInfo {
+	out := maps.Clone(m.actions)
+	for i, a := range out {
+		if a.Video != nil {
+			v := m.caps.adapt(*a.Video)
+			a.Video = &v
+			out[i] = a
+		}
+	}
+	return out
+}
+
 // hdrConvertLine renders the note for an armed video conversion: crushing
 // codecs warn about the washed-out 8-bit output, libx265 gets the
 // 10-bit-preserving note; "" when no conversion applies to an HDR source.
 func (m *tracksWizard) hdrConvertLine() string {
-	note := hdrConvertNote(m.tracks, m.actions)
+	note := hdrConvertNote(m.tracks, m.builtActions())
 	if note == "" {
 		return ""
 	}
@@ -1010,25 +1269,22 @@ func (m *tracksWizard) hdrConvertLine() string {
 func hdrConvertNote(tracks []trackView, actions map[int]ffx.TrackActionInfo) string {
 	info := ""
 	for i, tv := range tracks {
-		if tv.Track.Type != ffx.TrackVideo {
-			continue
-		}
-		if !tv.Track.Color.HDR() {
+		if tv.Track.Type != ffx.TrackVideo || !tv.Track.Color.HDR() {
 			continue
 		}
 		ai, ok := actions[i]
 		if !ok || ai.Action != ffx.ActionConvert {
 			continue
 		}
-		switch ffx.CleanCodecChoice(ai.Codec) {
-		case "libx265":
-			if info == "" {
-				info = preserveNoteFor(tv.Track.Color.Transfer, tv.Track.Color.PixFmt)
-			}
-		default:
-			// Every other video codec choice (x264/VP9/VP8/AV1) encodes
-			// 8-bit without tone mapping.
+		v := ffx.DefaultVideoSettings(ffx.CleanCodecChoice(ai.Codec))
+		if ai.Video != nil {
+			v = *ai.Video
+		}
+		if !v.TenBit(tv.Track.Color) {
 			return crushNoteFor(tv.Track.Color.Transfer, tv.Track.Color.PixFmt)
+		}
+		if info == "" {
+			info = preserveNoteWithCodec(preserveNoteFor(tv.Track.Color.Transfer, tv.Track.Color.PixFmt), v)
 		}
 	}
 	return info
@@ -1057,6 +1313,7 @@ func tracksFromProbe(res *ffprobe.ProbeResult) []trackView {
 				Codec:         s.CodecName,
 				Color:         colorProps(s),
 				ChannelLayout: s.ChannelLayout,
+				Channels:      s.Channels,
 			},
 			Width:      s.Width,
 			Height:     s.Height,
@@ -1160,7 +1417,7 @@ func (m *tracksWizard) previewCommand() string {
 	for _, tv := range m.tracks {
 		tracks = append(tracks, tv.Track)
 	}
-	cmd := ffx.BuildInteractiveConvertCmd(m.filePath, m.outputPath(), tracks, m.actions)
+	cmd := ffx.BuildInteractiveConvertCmd(m.filePath, m.outputPath(), tracks, m.builtActions())
 	if cmd == nil {
 		return "ffmpeg (no output; all tracks removed)"
 	}

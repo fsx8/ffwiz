@@ -60,6 +60,9 @@ func TestBatchRun_HDRSourceWarnsOnReencode(t *testing.T) {
 	}
 
 	m := newBatchRun(cfg, dir, "mp4", ffx.QualityMedium)
+	// H.264 cannot keep 10-bit, unlike the HEVC default.
+	h264 := ffx.DefaultVideoSettings("libx264")
+	m.enc.video = &h264
 	st, ok := m.runBatchCmd()().(batchStatusMsg)
 	if !ok {
 		t.Fatal("unexpected msg")
@@ -84,6 +87,28 @@ func TestBatchRun_HDRSourceWarnsOnReencode(t *testing.T) {
 	m.Update(st)
 	if !strings.Contains(m.View(), "HDR/10-bit file(s) were re-encoded to 8-bit SDR") {
 		t.Fatalf("the finished-run view must surface the HDR note, got:\n%s", m.View())
+	}
+}
+
+func TestBatchRun_DefaultEncoderKeepsHDR(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "hdr.mkv")
+	runner := &recordingRunner{}
+	cfg := Config{Prober: &fakeProber{results: map[string]*ffprobe.ProbeResult{
+		filepath.Join(dir, "hdr.mkv"): hdrVideoResult(),
+	}}, Runner: runner}
+
+	m := newBatchRun(cfg, dir, "mp4", ffx.QualityMedium)
+	m.enc.gotCaps(capsMsg{caps: softwareCaps(), owner: m}, m)
+	st, ok := m.runBatchCmd()().(batchStatusMsg)
+	if !ok || st.ok != 1 || st.warned != 0 {
+		t.Fatalf("status = %+v; HEVC keeps HDR, so nothing to warn about", st)
+	}
+	args := strings.Join(runner.args, " ")
+	for _, want := range []string{"-c:v libx265", "format=yuv420p10le", "color_trc=smpte2084", "-tag:v hvc1"} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("command lacks %q: %s", want, args)
+		}
 	}
 }
 
@@ -235,4 +260,15 @@ func TestBatchRun_QuitWaitsForRunGoroutine(t *testing.T) {
 	default:
 		t.Fatal("the quit command resolved before the run goroutine finished")
 	}
+}
+
+// recordingRunner keeps the arguments of the last streamed command.
+type recordingRunner struct {
+	fakeRunner
+	args []string
+}
+
+func (r *recordingRunner) RunStreaming(ctx context.Context, cmd execx.Cmd, onOut, onErr func(string)) (int, error) {
+	r.args = cmd.Args
+	return r.fakeRunner.RunStreaming(ctx, cmd, onOut, onErr)
 }

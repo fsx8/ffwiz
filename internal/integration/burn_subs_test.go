@@ -13,6 +13,7 @@ import (
 
 func TestBurnSubtitlesExternalWithApostropheAndSpecialChars(t *testing.T) {
 	requireTools(t)
+	requireSubtitlesFilter(t)
 	tmp := t.TempDir()
 
 	// Mandatory apostrophe + space + colon + brackets + comma in subtitle filename.
@@ -47,6 +48,7 @@ func TestBurnSubtitlesExternalWithApostropheAndSpecialChars(t *testing.T) {
 
 func TestBurnSubtitlesEmbeddedWithApostropheAndHDR(t *testing.T) {
 	requireTools(t)
+	requireSubtitlesFilter(t)
 	tmp := t.TempDir()
 
 	// Embedded subtitle from a video file whose own path contains an apostrophe.

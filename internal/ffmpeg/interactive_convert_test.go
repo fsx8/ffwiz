@@ -1,6 +1,8 @@
 package ffmpeg
 
 import (
+	"slices"
+	"strconv"
 	"testing"
 )
 
@@ -394,8 +396,8 @@ func TestInteractiveConvert_ConvertVideoSetsExpectedArgs(t *testing.T) {
 	if got := flagValue(cmd.Args, "-c:v:0"); got != "libx265" {
 		t.Fatalf("expected libx265, got %q", got)
 	}
-	if got := flagValue(cmd.Args, "-crf:v:0"); got != "28" {
-		t.Fatalf("expected crf 28, got %q", got)
+	if got := flagValue(cmd.Args, "-crf:v:0"); got != strconv.Itoa(DefaultVideoSettings("libx265").QualityValue()) {
+		t.Fatalf("expected the Medium crf, got %q", got)
 	}
 	if got := flagValue(cmd.Args, "-preset:v:0"); got != "medium" {
 		t.Fatalf("expected preset medium, got %q", got)
@@ -584,8 +586,8 @@ func TestInteractiveConvert_X265OnHDRGetsTenBitBranch(t *testing.T) {
 	if got, want := flagValue(cmd.Args, "-x265-params:v:0"), testHDRParams; got != want {
 		t.Fatalf("-x265-params:v:0 = %q, want %q", got, want)
 	}
-	if got := flagValue(cmd.Args, "-crf:v:0"); got != "28" {
-		t.Fatalf("-crf:v:0 = %q, want 28 (unchanged quality choice)", got)
+	if got := flagValue(cmd.Args, "-crf:v:0"); got != strconv.Itoa(DefaultVideoSettings("libx265").QualityValue()) {
+		t.Fatalf("-crf:v:0 = %q, want the Medium default", got)
 	}
 	if got := flagValue(cmd.Args, "-pix_fmt:v:0"); got != "" {
 		t.Fatalf("the HDR branch must not force -pix_fmt, got %q", got)
@@ -859,5 +861,92 @@ func TestInteractiveConvert_ImportedMetadataAndDispositionOutputOrder(t *testing
 	}
 	if !equalStrings(cmd.Args, want) {
 		t.Fatalf("args mismatch\ngot:  %#v\nwant: %#v", cmd.Args, want)
+	}
+}
+
+// A codec the container replaces keeps what the user chose for any codec.
+func TestInteractiveConvert_ContainerSwapKeepsCommonSettings(t *testing.T) {
+	tracks := []Track{{Index: 0, Type: TrackVideo, Codec: "h264"}, {Index: 1, Type: TrackAudio, Codec: "ac3", Channels: 6}}
+	video := VideoSettings{Encoder: "libx264", Level: LevelHigh, BitDepth: 8}
+	audio := AudioSettings{Codec: "aac", BitrateKbps: 96, Channels: 2}
+	cmd := BuildInteractiveConvertCmd("in.mkv", "out.webm", tracks, map[int]TrackActionInfo{
+		0: {Action: ActionConvert, Codec: video.Encoder, Video: &video},
+		1: {Action: ActionConvert, Codec: audio.Codec, Audio: &audio},
+	})
+	vp9 := DefaultVideoSettings("libvpx-vp9")
+	vp9.Level = LevelHigh
+	for _, want := range [][]string{
+		{"-crf:v:0", strconv.Itoa(vp9.QualityValue())},
+		{"-c:a:0", "libopus"}, {"-b:a:0", "96k"}, {"-ac:a:0", "2"},
+	} {
+		i := slices.Index(cmd.Args, want[0])
+		if i < 0 || cmd.Args[i+1] != want[1] {
+			t.Fatalf("missing %v in %v", want, cmd.Args)
+		}
+	}
+}
+
+func TestPCMHasNoChannelCap(t *testing.T) {
+	if got := (AudioSettings{Codec: "pcm_s24le"}).OutputChannels(16); got != 16 {
+		t.Fatalf("channels = %d, want 16", got)
+	}
+}
+
+// An audio-only output takes its own codec, as the wizard's audio row shows.
+func TestPreservedAudioFollowsAudioOnlyContainer(t *testing.T) {
+	layout := StreamLayout{VideoIndex: -1, AudioCodecs: []string{"flac"}, AudioChannels: []int{2}}
+	args := appendStreams(nil, "out.flac", layout, &AudioSettings{Codec: "aac"})
+	if i := slices.Index(args, "-c:a:0"); i < 0 || args[i+1] != "flac" {
+		t.Fatalf("args = %v", args)
+	}
+}
+
+// A bitrate carried over from another codec is held to what Opus accepts.
+func TestInteractiveConvert_SwappedCodecCapsBitrate(t *testing.T) {
+	tracks := []Track{{Index: 0, Type: TrackAudio, Codec: "ac3", Channels: 6}}
+	audio := AudioSettings{Codec: "eac3", BitrateKbps: 640, Channels: 1}
+	cmd := BuildInteractiveConvertCmd("in.mkv", "out.webm", tracks, map[int]TrackActionInfo{
+		0: {Action: ActionConvert, Codec: audio.Codec, Audio: &audio},
+	})
+	if i := slices.Index(cmd.Args, "-b:a:0"); i < 0 || cmd.Args[i+1] != "256k" {
+		t.Fatalf("args = %v", cmd.Args)
+	}
+}
+
+func TestResolveAudioCodecKeepsWhatTheContainerHolds(t *testing.T) {
+	for _, c := range []struct{ codec, out, want string }{
+		{"libopus", "a.ogg", "libopus"},
+		{"flac", "a.ogg", "flac"},
+		{"aac", "a.ogg", "libvorbis"},
+		{"ac3", "a.mpg", "ac3"},
+		{"eac3", "a.mpg", "mp2"},
+		{"flac", "a.opus", "libopus"},
+	} {
+		if got := ResolveAudioCodec(c.codec, c.out); got != c.want {
+			t.Errorf("%s into %s = %s, want %s", c.codec, c.out, got, c.want)
+		}
+	}
+}
+
+func TestChosenBitrateIsOnlyCappedForKnownChannels(t *testing.T) {
+	s := AudioSettings{Codec: "libopus", BitrateKbps: 320}
+	for channels, want := range map[int]int{0: 320, 1: 256, 2: 320} {
+		if got := s.EffectiveBitrateKbps(channels); got != want {
+			t.Errorf("%d channels: %dk, want %dk", channels, got, want)
+		}
+	}
+}
+
+// A failed probe leaves the channel count unknown; the command must still be
+// one a mono source accepts.
+func TestUnprobedCommandStaysWithinTheMonoLimit(t *testing.T) {
+	s := AudioSettings{Codec: "libopus", BitrateKbps: 320}
+	for name, args := range map[string][]string{
+		"blanket": blanketAudioArgs(s, "out.mkv", 0),
+		"track":   audioArgs(s, s.Codec, 0, 0, ""),
+	} {
+		if !slices.Contains(args, "256k") {
+			t.Errorf("%s: args = %v", name, args)
+		}
 	}
 }

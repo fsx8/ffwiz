@@ -1,0 +1,24 @@
+# ffwiz container image for NVIDIA GPUs (`--gpus all`, NVIDIA Container
+# Toolkit) — used by goreleaser dockers_v2. The toolkit mounts the host
+# driver's glibc libraries into the container, so this image is Debian, not
+# Alpine. Debian's ffmpeg is built against NVENC API 12.1, which needs driver
+# 530.41.03 or newer.
+FROM debian:trixie-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg ca-certificates tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system ffwiz \
+    && useradd --system --gid ffwiz --home-dir /media ffwiz \
+    && mkdir -p /media
+
+# "video" is what mounts libnvidia-encode; the toolkit's default leaves it out.
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
+
+ARG TARGETPLATFORM
+COPY $TARGETPLATFORM/ffwiz /usr/local/bin/ffwiz
+RUN chmod +x /usr/local/bin/ffwiz
+
+WORKDIR /media
+USER ffwiz
+ENTRYPOINT ["ffwiz"]

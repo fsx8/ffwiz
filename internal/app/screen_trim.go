@@ -45,11 +45,13 @@ type trimWizard struct {
 	out      textinput.Model
 	accurate bool // false = lossless (-c copy), true = frame-accurate (re-encode)
 
-	focus int // 0=start, 1=end, 2=out, 3=mode toggle
+	focus int // 0=start, 1=end, 2=out, 3=mode toggle, 4=video (accurate mode)
 	err   string
 	guard overwriteGuard
 
-	step        string // "form" | "snapping"
+	step        string // "form" | "snapping" | "encoder"
+	enc         encodeRows
+	hdr         hdrWarner // source color, shown with the video row
 	spin        spinner.Model
 	pending     trimPending
 	probeCancel context.CancelFunc // cancels the in-flight keyframe probe on Esc
@@ -66,7 +68,7 @@ func newTrimWizard(cfg Config, filePath string) *trimWizard {
 	out := newPathInput()
 	out.SetValue(ffx.TrimOutputName(filePath))
 	start.Focus()
-	return &trimWizard{
+	m := &trimWizard{
 		cfg:      cfg,
 		filePath: filePath,
 		start:    start,
@@ -74,15 +76,47 @@ func newTrimWizard(cfg Config, filePath string) *trimWizard {
 		out:      out,
 		focus:    0,
 		step:     "form",
+		enc:      newEncodeRows(cfg),
 		spin:     sp,
 		style:    lipgloss.NewStyle().Padding(1, 2),
 	}
+	m.enc.reset(reencodeSpec(ffx.LevelHigh, ffx.ColorProps{}, ""))
+	return m
 }
 
-func (m *trimWizard) Init() tea.Cmd { return textinput.Blink }
+func (m *trimWizard) Init() tea.Cmd {
+	return tea.Batch(textinput.Blink, m.enc.detect(m),
+		m.hdr.begin(m.cfg.Prober, m.filePath, hdrPreserveNoteFor))
+}
+
+// quit aborts whatever still runs for this wizard.
+func (m *trimWizard) quit() {
+	if m.probeCancel != nil {
+		m.probeCancel()
+		m.probeCancel = nil
+	}
+	m.hdr.cancelProbe()
+	m.enc.cancelDetect()
+}
+
+func (m *trimWizard) close() { m.quit() }
+
+// outputPath is where the trim would write right now.
+func (m *trimWizard) outputPath() string {
+	return resolveOutputPath(filepath.Dir(m.filePath), strings.TrimSpace(m.out.Value()))
+}
 
 func (m *trimWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case capsMsg:
+		m.enc.gotCaps(msg, m)
+		return m, nil
+	case hdrProbeMsg:
+		if m.hdr.accept(msg) {
+			m.hdr.apply(msg)
+			m.enc.spec.color, m.enc.spec.hdrNote = msg.props, msg.note
+		}
+		return m, nil
 	case trimKeyframesMsg:
 		// The probe kept running while the user backed out; its result is
 		// stale and must not launch a cancelled trim (or attach to pending
@@ -98,6 +132,20 @@ func (m *trimWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m.startTrim(msg)
 	case tea.KeyMsg:
+		if m.step == "encoder" {
+			if msg.String() == "ctrl+c" {
+				m.quit()
+				return m, tea.Quit
+			}
+			result, cmd := m.enc.update(msg)
+			if result != panelOpen {
+				m.step = "form"
+				if result == panelApplied {
+					m.guard.armedFor = ""
+				}
+			}
+			return m, cmd
+		}
 		switch msg.String() {
 		case "esc":
 			if m.step == "snapping" {
@@ -112,10 +160,7 @@ func (m *trimWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.err = ""
 			return m, pop()
 		case "ctrl+c":
-			if m.probeCancel != nil {
-				m.probeCancel()
-				m.probeCancel = nil
-			}
+			m.quit()
 			return m, tea.Quit
 		}
 		if m.step != "form" {
@@ -123,15 +168,20 @@ func (m *trimWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch msg.String() {
 		case "tab", "down":
-			m.focus = focusStep(m.focus, 4, 1)
+			m.focus = focusStep(m.focus, m.fieldCount(), 1)
 			m.updateFocus()
 			return m, textinput.Blink
 		case "shift+tab", "up":
-			m.focus = focusStep(m.focus, 4, -1)
+			m.focus = focusStep(m.focus, m.fieldCount(), -1)
 			m.updateFocus()
 			return m, textinput.Blink
 		case "ctrl+t":
 			m.toggleMode()
+			return m, nil
+		case "ctrl+e":
+			if m.accurate && m.enc.capsReady {
+				return m.openVideoPanel()
+			}
 			return m, nil
 		case " ", "left", "right":
 			if m.focus == 3 {
@@ -139,6 +189,16 @@ func (m *trimWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		case "enter":
+			if m.focus == 4 {
+				if m.enc.capsReady {
+					return m.openVideoPanel()
+				}
+				return m, nil
+			}
+			if m.accurate && !m.enc.capsReady {
+				m.err = capsPendingMsg
+				return m, nil
+			}
 			start := strings.TrimSpace(m.start.Value())
 			end := strings.TrimSpace(m.end.Value())
 			outName := strings.TrimSpace(m.out.Value())
@@ -292,7 +352,8 @@ func (m *trimWizard) startTrim(msg trimKeyframesMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		title = "Trimming video (frame-accurate)…"
-		cmd = ffx.BuildAccurateTrimCmd(m.filePath, ffx.FormatTimeSpec(p.startSec), ffx.FormatTimeSpec(p.endSec), p.outPath, msg.layout, msg.props)
+		m.enc.spec.color = msg.props
+		cmd = ffx.BuildAccurateTrimCmd(m.filePath, ffx.FormatTimeSpec(p.startSec), ffx.FormatTimeSpec(p.endSec), p.outPath, msg.layout, m.enc.option(p.outPath))
 		expected = time.Duration((p.endSec - p.startSec) * float64(time.Second))
 	} else {
 		snapped := ffx.SnapToKeyframe(p.startSec, msg.keyframes)
@@ -340,6 +401,23 @@ func (m *trimWizard) startTrim(msg trimKeyframesMsg) (tea.Model, tea.Cmd) {
 	return m, push(newExecScreen(m.cfg, title, execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, expected))
 }
 
+// fieldCount is the number of focusable form rows; the video choice only
+// exists while the trim re-encodes.
+func (m *trimWizard) fieldCount() int {
+	if m.accurate {
+		return 5
+	}
+	return 4
+}
+
+func (m *trimWizard) openVideoPanel() (tea.Model, tea.Cmd) {
+	m.focus = 4
+	m.updateFocus()
+	m.enc.open(videoRow, m.outputPath())
+	m.step = "encoder"
+	return m, nil
+}
+
 func (m *trimWizard) toggleMode() {
 	m.accurate = !m.accurate
 	// Keep default output extension safe when switching modes on .ogv/.gif.
@@ -349,10 +427,16 @@ func (m *trimWizard) toggleMode() {
 	} else if !m.accurate && cur == ffx.AccurateTrimOutputName(m.filePath) {
 		m.out.SetValue(ffx.TrimOutputName(m.filePath))
 	}
+	// The video row only exists in accurate mode.
+	m.focus = min(m.focus, m.fieldCount()-1)
+	m.updateFocus()
 }
 
 func (m *trimWizard) View() string {
 	muted := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	if m.step == "encoder" {
+		return m.style.Render(m.enc.panel.view())
+	}
 	if m.step == "snapping" {
 		if m.pending.accurate {
 			return m.style.Render("Trim Video (frame-accurate)\n\n" +
@@ -369,7 +453,7 @@ func (m *trimWizard) View() string {
 	tradeoff := "Lossless (-c copy): instant & zero quality loss; start snaps to previous keyframe."
 	if m.accurate {
 		modeLabel = "Frame-accurate (re-encode)"
-		tradeoff = "Frame-accurate (re-encode, CRF 18): exact cut, slower; HDR preserved in 10-bit HEVC."
+		tradeoff = "Frame-accurate (re-encode): exact cut, slower; HDR stays 10-bit where the codec allows."
 	}
 	modeLine := "  Mode: [ " + modeLabel + " ]"
 	if m.focus == 3 {
@@ -381,9 +465,23 @@ func (m *trimWizard) View() string {
 		"Output file:\n" + m.out.View() + "\n\n" +
 		modeLine + "\n" +
 		muted.Render("  "+tradeoff) + "\n" +
+		m.videoLines() +
 		errLine + warnLine + "\n\n" +
 		muted.Render("Tab to switch fields • Space/Ctrl+T toggles mode • Enter to run • Esc to go back • Ctrl+C to quit")
 	return m.style.Render(s)
+}
+
+// videoLines is the video choice of the frame-accurate mode.
+func (m *trimWizard) videoLines() string {
+	if !m.accurate {
+		return ""
+	}
+	outPath := m.outputPath()
+	notes := m.enc.notes(outPath)
+	if notes != "" {
+		notes = strings.TrimPrefix(notes, "\n") + "\n"
+	}
+	return m.enc.view(outPath) + notes
 }
 
 func (m *trimWizard) updateFocus() {
@@ -397,5 +495,9 @@ func (m *trimWizard) updateFocus() {
 		m.end.Focus()
 	case 2:
 		m.out.Focus()
+	}
+	m.enc.focus = 0
+	if m.focus == 4 {
+		m.enc.focus = videoRow
 	}
 }

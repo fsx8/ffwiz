@@ -21,6 +21,10 @@ type JoinTargets struct {
 	// yields a clean CFR output on newer versions too. Empty (unknown
 	// average rate) keeps the historical per-segment frame rates.
 	FPS string
+	// Video and Audio are the chosen encoders; nil keeps the historical
+	// x264 / AAC tail. A lossless join ignores both.
+	Video *VideoSettings
+	Audio *AudioSettings
 }
 
 // JoinInput describes one file selected for a join. HasAudio and
@@ -185,6 +189,22 @@ func BuildJoinCmd(inputs []JoinInput, outputPath string, target JoinTargets) Cmd
 	}
 
 	args := []string{}
+	// The chosen encoder only ever receives the concat filter's frames from
+	// system memory, so VAAPI needs a device but no GPU decoding.
+	var chosen *VideoSettings
+	var videoLabel, encodeFilter string
+	if target.Video != nil {
+		v := ResolveVideoForContainer(*target.Video, outputPath)
+		chosen = &v
+		if v.Info().Engine == EngineVAAPI {
+			args = append(args, "-vaapi_device", VAAPIDevice)
+		}
+		encodeFilter = videoFilter(v, ColorProps{}, false)
+	}
+	videoLabel = "[v]"
+	if encodeFilter != "" {
+		videoLabel = "[vc]"
+	}
 	for _, in := range inputs {
 		args = append(args, "-i", in.Path)
 	}
@@ -247,27 +267,41 @@ func BuildJoinCmd(inputs []JoinInput, outputPath string, target JoinTargets) Cmd
 			"-row-mt", "1", "-cpu-used", "2", "-pix_fmt", "yuv420p",
 		}
 	}
+	if chosen != nil {
+		videoTail = videoCodecArgs(*chosen, ColorProps{}, -1, isMP4Output(outputPath), false)
+	}
 
 	if audioSegments {
 		for i := range inputs {
 			concatInputs.WriteString(fmt.Sprintf("[v%d][a%d]", i, i))
 		}
-		filters = append(filters, fmt.Sprintf("%sconcat=n=%d:v=1:a=1[v][a]", concatInputs.String(), len(inputs)))
+		filters = append(filters, fmt.Sprintf("%sconcat=n=%d:v=1:a=1%s[a]", concatInputs.String(), len(inputs), videoLabel))
+		if encodeFilter != "" {
+			filters = append(filters, "[vc]"+encodeFilter+"[v]")
+		}
 		args = append(args,
 			"-filter_complex", strings.Join(filters, ";"),
 			"-map", "[v]",
 			"-map", "[a]",
 		)
 		args = append(args, videoTail...)
-		args = append(args,
-			"-c:a", reencodeAudioCodecFor(outputPath, "aac"),
-			"-b:a", "192k",
-		)
+		if target.Audio != nil {
+			// The segments above are normalized to stereo.
+			args = append(args, blanketAudioArgs(*target.Audio, outputPath, 2)...)
+		} else {
+			args = append(args,
+				"-c:a", reencodeAudioCodecFor(outputPath, "aac"),
+				"-b:a", "192k",
+			)
+		}
 	} else {
 		for i := range inputs {
 			concatInputs.WriteString(fmt.Sprintf("[v%d]", i))
 		}
-		filters = append(filters, fmt.Sprintf("%sconcat=n=%d:v=1:a=0[v]", concatInputs.String(), len(inputs)))
+		filters = append(filters, fmt.Sprintf("%sconcat=n=%d:v=1:a=0%s", concatInputs.String(), len(inputs), videoLabel))
+		if encodeFilter != "" {
+			filters = append(filters, "[vc]"+encodeFilter+"[v]")
+		}
 		args = append(args,
 			"-filter_complex", strings.Join(filters, ";"),
 			"-map", "[v]",
@@ -275,6 +309,9 @@ func BuildJoinCmd(inputs []JoinInput, outputPath string, target JoinTargets) Cmd
 		args = append(args, videoTail...)
 	}
 
+	if chosen != nil {
+		args = append(args, chosen.ExtraArgs...)
+	}
 	args = append(args, "-y", outputPath)
 	return Cmd{Args: args}
 }

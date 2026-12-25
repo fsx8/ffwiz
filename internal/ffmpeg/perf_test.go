@@ -144,27 +144,3 @@ func TestCanLosslessJoinAndBuildLosslessJoinCmd(t *testing.T) {
 		t.Fatalf("lossless join without audio must explicitly map 0:v:0 and -an, got %#v", cmdNoAudio.Args)
 	}
 }
-
-func TestHWEncoderExtensions(t *testing.T) {
-	l := StreamLayout{VideoIndex: 0, AudioCodecs: []string{"aac"}, Known: true}
-
-	resizeCmd := BuildResizeCmdWithEncoder("in.mp4", -2, 720, "out.mp4", l, HWEncoderNVENC)
-	if flagValue(resizeCmd.Args, "-c:v") != "h264_nvenc" {
-		t.Fatalf("resize nvenc -c:v = %q, want h264_nvenc", flagValue(resizeCmd.Args, "-c:v"))
-	}
-
-	rotCmd := BuildRotateCmdWithEncoder("in.mp4", 90, "out.mp4", l, HWEncoderVideoToolbox)
-	if flagValue(rotCmd.Args, "-c:v") != "h264_videotoolbox" {
-		t.Fatalf("rotate videotoolbox -c:v = %q, want h264_videotoolbox", flagValue(rotCmd.Args, "-c:v"))
-	}
-
-	trimCmd := BuildAccurateTrimCmdWithEncoder("in.mp4", "00:00:01", "00:00:05", "out.mp4", l, HWEncoderVAAPI)
-	if flagValue(trimCmd.Args, "-c:v") != "h264_vaapi" || flagValue(trimCmd.Args, "-vaapi_device") != "/dev/dri/renderD128" {
-		t.Fatalf("accurate trim vaapi args = %#v", trimCmd.Args)
-	}
-
-	subCmd := BuildBurnSubtitlesCmdWithEncoder("in.mp4", "subs.srt", 0, "out.mp4", l, HWEncoderQSV)
-	if flagValue(subCmd.Args, "-c:v") != "h264_qsv" {
-		t.Fatalf("burn-subs qsv -c:v = %q, want h264_qsv", flagValue(subCmd.Args, "-c:v"))
-	}
-}

@@ -28,7 +28,8 @@ type resizeWizard struct {
 
 	focus int // focused field on the custom step: 0 = width, 1 = height
 
-	step       string // "preset" | "custom" | "probing" | "output"
+	step       string // "preset" | "custom" | "probing" | "output" | "encoder"
+	enc        encodeRows
 	outWidth   int
 	outHeight  int
 	label      string
@@ -75,17 +76,23 @@ func newResizeWizard(cfg Config, filePath string) *resizeWizard {
 		height:     height,
 		out:        out,
 		step:       "preset",
+		enc:        newEncodeRows(cfg),
 		spin:       sp,
 		style:      lipgloss.NewStyle().Padding(1, 2),
 	}
 }
 
-func (m *resizeWizard) Init() tea.Cmd { return nil }
+func (m *resizeWizard) close() { m.enc.cancelDetect() }
+
+func (m *resizeWizard) Init() tea.Cmd { return m.enc.detect(m) }
 
 func (m *resizeWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.presetList.SetSize(dim(msg.Width, 4), dim(msg.Height, 6))
+	case capsMsg:
+		m.enc.gotCaps(msg, m)
+		return m, nil
 	case spinner.TickMsg:
 		if m.step == "probing" {
 			var cmd tea.Cmd
@@ -99,7 +106,7 @@ func (m *resizeWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.beginOutput()
 		}
 	case tea.KeyMsg:
-		typing := (m.step == "output" && textInputFocused(m.out)) ||
+		typing := (m.step == "output" && textInputFocused(m.out)) || m.enc.typing() ||
 			(m.step == "custom" && textInputFocused(m.width, m.height))
 		switch msg.String() {
 		case "q":
@@ -107,13 +114,27 @@ func (m *resizeWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				break
 			}
 			m.hdr.cancelProbe()
+			m.enc.cancelDetect()
 			return m, tea.Quit
 		case "ctrl+c":
 			m.hdr.cancelProbe()
+			m.enc.cancelDetect()
 			return m, tea.Quit
+		}
+		if m.step == "encoder" {
+			_, cmd := m.enc.panelInput(msg, &m.step, &m.out, &m.guard)
+			return m, cmd
+		}
+		if m.step == "output" {
+			if handled, cmd := m.enc.outputKey(msg, &m.step, &m.out, m.outputPath()); handled {
+				return m, cmd
+			}
+		}
+		switch msg.String() {
 		case "esc":
 			switch m.step {
 			case "output":
+				m.enc.focus = 0
 				m.guard.armedFor = ""
 				m.err = ""
 				m.out.Blur()
@@ -182,7 +203,9 @@ func (m *resizeWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.height, cmd = m.height.Update(msg)
 		}
 	case "output":
-		m.out, cmd = m.out.Update(msg)
+		if m.enc.focus == 0 {
+			m.out, cmd = m.out.Update(msg)
+		}
 	default:
 		m.presetList, cmd = m.presetList.Update(msg)
 	}
@@ -274,6 +297,7 @@ func (m *resizeWizard) orientPreset(displayW, displayH int) {
 }
 
 func (m *resizeWizard) beginOutput() (tea.Model, tea.Cmd) {
+	m.enc.reset(reencodeSpec(ffx.LevelMedium, m.hdr.props, m.hdr.note))
 	m.out.SetValue(ffx.ResizeOutputName(m.filePath, m.label))
 	m.step = "output"
 	m.out.Focus()
@@ -287,15 +311,24 @@ func (m *resizeWizard) run() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.err = ""
+	if !m.enc.capsReady {
+		m.err = capsPendingMsg
+		return m, nil
+	}
 	outPath := resolveOutputPath(filepath.Dir(m.filePath), outName)
 	if m.guard.shouldWarn(outPath) {
 		return m, nil
 	}
-	cmd := ffx.BuildResizeCmd(m.filePath, m.outWidth, m.outHeight, outPath, m.hdr.layout, m.hdr.props)
+	cmd := ffx.BuildResizeCmd(m.filePath, m.outWidth, m.outHeight, outPath, m.hdr.layout, m.enc.option(outPath))
 	if m.hdr.dur > 0 {
 		return m, push(newExecScreen(m.cfg, "Resizing video…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}, time.Duration(m.hdr.dur*float64(time.Second))))
 	}
 	return m, push(newExecScreen(m.cfg, "Resizing video…", execx.Cmd{Name: "ffmpeg", Args: cmd.Args}))
+}
+
+// outputPath is where the output step would write right now.
+func (m *resizeWizard) outputPath() string {
+	return resolveOutputPath(filepath.Dir(m.filePath), strings.TrimSpace(m.out.Value()))
 }
 
 func (m *resizeWizard) refocusCustom() {
@@ -322,13 +355,10 @@ func (m *resizeWizard) View() string {
 	case "probing":
 		return m.style.Render(m.spin.View() + " Checking source color format…\n\n" +
 			lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("Esc to go back"))
+	case "encoder":
+		return m.style.Render(m.enc.panel.view())
 	case "output":
-		warnLine := renderWarnLine(m.guard)
-		noteLine := ""
-		if m.hdr.note != "" {
-			noteLine = "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(m.hdr.note)
-		}
-		return m.style.Render("Output file:\n\n" + m.out.View() + errLine + warnLine + noteLine + "\n\nEnter to run • Esc to go back • q to quit")
+		return m.style.Render(m.enc.outputStep(m.out, m.outputPath(), errLine, renderWarnLine(m.guard), ""))
 	default:
 		return m.style.Render(m.presetList.View() + "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(
 			"Enter to select • Esc to go back • q to quit"))

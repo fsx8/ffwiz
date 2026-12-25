@@ -21,6 +21,18 @@ var runner = execx.New()
 
 var prober = ffprobe.New(execx.New())
 
+// requireSubtitlesFilter skips burn-in tests on an ffmpeg without libass.
+func requireSubtitlesFilter(t *testing.T) {
+	t.Helper()
+	// -h exits 0 for a filter that does not exist, so read what it says.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stdout, stderr, err := runner.Run(ctx, execx.Cmd{Name: "ffmpeg", Args: []string{"-hide_banner", "-h", "filter=subtitles"}})
+	if err != nil || strings.Contains(stdout+stderr, "Unknown filter") {
+		t.Skip("this ffmpeg has no subtitles filter (built without libass)")
+	}
+}
+
 func requireTools(t *testing.T) {
 	t.Helper()
 	for _, name := range []string{"ffmpeg", "ffprobe"} {

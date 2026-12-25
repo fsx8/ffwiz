@@ -277,3 +277,64 @@ func BuildCompressCmd(inputPath string, crf int, preset string, outputPath strin
 		Args: append(args, "-y", outputPath),
 	}
 }
+
+// ResolveVideoForContainer swaps settings the output container cannot carry
+// for that container's default encoder at the same quality level.
+func ResolveVideoForContainer(v VideoSettings, outputPath string) VideoSettings {
+	codec := NormalizeCodecForContainer(TrackVideo, v.Info().Name, "", outputPath)
+	if codec == v.Info().Name {
+		return v
+	}
+	return VideoSettings{Encoder: codec, Level: v.Level, BitDepth: v.BitDepth, ExtraArgs: v.ExtraArgs}
+}
+
+// BuildEncodeCmd re-encodes the video with the chosen settings. audio nil
+// preserves the audio streams (copied where the container allows it),
+// otherwise every audio stream is converted with it. Stream mapping and
+// subtitle handling follow BuildCompressCmd.
+func BuildEncodeCmd(inputPath, outputPath string, video VideoSettings, audio *AudioSettings, layout StreamLayout, color ...ColorProps) Cmd {
+	c := hdrProps(color)
+	video = ResolveVideoForContainer(video, outputPath)
+	mapped := !layout.empty()
+
+	// A probed file without video gets no video options and no GPU setup.
+	noVideo := mapped && layout.VideoIndex < 0
+	var args []string
+	hwDecode := false
+	if !noVideo {
+		args, hwDecode = encodeInputArgs([]VideoSettings{video})
+	}
+	args = append(args, "-i", inputPath)
+	args = appendStreams(args, outputPath, layout, audio)
+	if !noVideo {
+		args = append(args, videoArgs(video, c, -1, isMP4VideoExt(strings.ToLower(filepath.Ext(outputPath))), hwDecode)...)
+	}
+	if !mapped {
+		if audio != nil {
+			a := *audio
+			a.ExtraArgs = nil // appended below, after the video's
+			args = append(args, blanketAudioArgs(a, outputPath, 0)...)
+		} else {
+			args = append(args, unmappedAudioArgs(outputPath)...)
+		}
+	}
+	if !noVideo {
+		args = append(args, video.ExtraArgs...)
+	}
+	if audio != nil {
+		args = append(args, audio.ExtraArgs...)
+	}
+	return Cmd{Args: append(args, "-y", outputPath)}
+}
+
+// EncodeOutputName derives the default output name for a re-encode with the
+// chosen settings: <base>_<codec>_<quality><ext>.
+func EncodeOutputName(inputPath string, v VideoSettings) string {
+	ext := filepath.Ext(inputPath)
+	base := strings.TrimSuffix(filepath.Base(inputPath), ext)
+	quality := strings.ToLower(v.Level.Label())
+	if v.Custom {
+		quality = v.Info().QualityName + strconv.Itoa(v.CustomValue)
+	}
+	return base + "_" + string(v.Info().Codec) + "_" + quality + reencodeExt(ext)
+}

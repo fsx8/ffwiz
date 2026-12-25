@@ -75,8 +75,7 @@ func TestCompressWizard_ProbedLayoutReachesCommand(t *testing.T) {
 	cfg := Config{Prober: &fakeProber{results: map[string]*ffprobe.ProbeResult{in: multiAudioFixture()}}}
 	m := newCompressWizard(cfg, in)
 
-	m.Update(keyMsg("enter"))           // High (CRF 18) -> speed
-	_, cmd := m.Update(keyMsg("enter")) // medium -> probing (spinner + probe)
+	_, cmd := m.Update(keyMsg("enter")) // High -> probing (spinner + probe)
 	for _, msg := range msgsOf(cmd) {
 		m.Update(msg)
 	}

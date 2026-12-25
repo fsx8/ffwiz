@@ -6,9 +6,13 @@ import (
 )
 
 var (
-	webmVideoCodecs = map[string]bool{"vp8": true, "vp9": true, "av1": true, "libvpx": true, "libvpx-vp9": true, "libaom-av1": true}
+	webmVideoCodecs = map[string]bool{"vp8": true, "vp9": true, "av1": true, "libvpx": true, "libvpx-vp9": true, "libaom-av1": true, "libsvtav1": true, "av1_nvenc": true}
 	webmAudioCodecs = map[string]bool{"vorbis": true, "libvorbis": true, "opus": true, "libopus": true}
-	mp4FamilyVideo  = map[string]bool{"copy": true, "libx264": true, "libx265": true, "libvpx-vp9": true, "libaom-av1": true}
+	mp4FamilyVideo  = map[string]bool{
+		"copy": true, "libx264": true, "libx265": true, "libvpx-vp9": true, "libaom-av1": true, "libsvtav1": true,
+		"h264_vaapi": true, "hevc_vaapi": true, "h264_qsv": true, "hevc_qsv": true,
+		"h264_nvenc": true, "hevc_nvenc": true, "av1_nvenc": true, "h264_videotoolbox": true, "hevc_videotoolbox": true,
+	}
 
 	// mp4AudioCopyCodecs is the ALLOWLIST of audio codecs the MP4-family
 	// muxers carry as a stream copy. Anything outside it — kept or

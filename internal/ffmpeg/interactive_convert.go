@@ -3,6 +3,7 @@ package ffmpeg
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -34,6 +35,8 @@ type outTrack struct {
 	track   Track
 	action  TrackAction
 	codec   string // raw (possibly label) codec choice; "" for keep
+	video   VideoSettings
+	audio   AudioSettings
 	dropped bool   // cannot be muxed into the target container
 	final   string // resolved codec after cleaning + container normalization
 	convert bool   // final != copy
@@ -55,6 +58,12 @@ func BuildInteractiveConvertCmd(inputPath, outputPath string, tracks []Track, ac
 		if info, ok := actions[i]; ok {
 			ot.action = info.Action
 			ot.codec = info.Codec
+			if info.Video != nil {
+				ot.video = *info.Video
+			}
+			if info.Audio != nil {
+				ot.audio = *info.Audio
+			}
 		}
 		if ot.action == ActionRemove {
 			continue
@@ -91,6 +100,18 @@ func BuildInteractiveConvertCmd(inputPath, outputPath string, tracks []Track, ac
 			kept[i].dropped = true
 		} else if kept[i].final != "copy" {
 			kept[i].convert = true
+			// The container may have replaced the chosen codec; what
+			// means the same for every codec carries over.
+			if v := kept[i].video; kept[i].track.Type == TrackVideo && v.Encoder != kept[i].final {
+				if v.Encoder == "" {
+					kept[i].video = DefaultVideoSettings(kept[i].final)
+				} else {
+					kept[i].video = VideoSettings{Encoder: kept[i].final, Level: v.Level, BitDepth: v.BitDepth, ExtraArgs: v.ExtraArgs}
+				}
+			}
+			if kept[i].track.Type == TrackAudio {
+				kept[i].audio.Codec = kept[i].final
+			}
 		}
 	}
 
@@ -136,7 +157,13 @@ func BuildInteractiveConvertCmd(inputPath, outputPath string, tracks []Track, ac
 		inputs = append(inputs, ot.track.SourceFile)
 	}
 
-	var args []string
+	var encodes []VideoSettings
+	for _, ot := range videos {
+		if ot.convert {
+			encodes = append(encodes, ot.video)
+		}
+	}
+	args, hwDecode := encodeInputArgs(encodes)
 	for idx, in := range inputs {
 		if idx > 0 {
 			if enc := inputCharenc[in]; enc != "" {
@@ -156,9 +183,14 @@ func BuildInteractiveConvertCmd(inputPath, outputPath string, tracks []Track, ac
 	mp4VideoExt := isMP4VideoExt(strings.ToLower(filepath.Ext(outputPath)))
 
 	for i, ot := range videos {
-		tagHVC1 := mp4VideoExt &&
-			(ot.final == "libx265" || (ot.final == "copy" && hevcNames[ot.track.Codec]))
-		args = appendVideoArgs(args, i, ot, tagHVC1)
+		if ot.convert {
+			args = append(args, videoArgs(ot.video, ot.track.Color, i, mp4VideoExt, hwDecode)...)
+			continue
+		}
+		args = append(args, fmt.Sprintf("-c:v:%d", i), "copy")
+		if mp4VideoExt && hevcNames[ot.track.Codec] {
+			args = append(args, fmt.Sprintf("-tag:v:%d", i), "hvc1")
+		}
 	}
 	// When any track of a type is explicitly marked default, clear inherited
 	// default dispositions on that type first so the new track becomes the
@@ -175,6 +207,26 @@ func BuildInteractiveConvertCmd(inputPath, outputPath string, tracks []Track, ac
 	}
 	for i, ot := range subs {
 		args = appendSubtitleArgs(args, i, ot)
+	}
+
+	// Extra arguments are output options, so tracks sharing a settings value
+	// (a bulk conversion) contribute theirs once.
+	var seen [][]string
+	for _, group := range [][]outTrack{videos, audios} {
+		for _, ot := range group {
+			if !ot.convert {
+				continue
+			}
+			extra := ot.audio.ExtraArgs
+			if ot.track.Type == TrackVideo {
+				extra = ot.video.ExtraArgs
+			}
+			if slices.ContainsFunc(seen, func(s []string) bool { return slices.Equal(s, extra) }) {
+				continue
+			}
+			seen = append(seen, extra)
+			args = append(args, extra...)
+		}
 	}
 
 	args = append(args, "-y", outputPath)
@@ -219,85 +271,11 @@ func (ot outTrack) mapRef(inputPath string, slots map[string]int) string {
 	return fmt.Sprintf("%d:%d", slots[ot.track.SourceFile], ot.track.SourceIndex)
 }
 
-func appendVideoArgs(args []string, outIndex int, ot outTrack, tagHVC1 bool) []string {
-	if !ot.convert {
-		args = append(args, fmt.Sprintf("-c:v:%d", outIndex), "copy")
-	} else {
-		args = append(args, fmt.Sprintf("-c:v:%d", outIndex), ot.final)
-		switch ot.final {
-		case "libx264":
-			args = append(args,
-				fmt.Sprintf("-crf:v:%d", outIndex), "23",
-				fmt.Sprintf("-preset:v:%d", outIndex), "medium",
-				fmt.Sprintf("-pix_fmt:v:%d", outIndex), "yuv420p",
-			)
-		case "libx265":
-			args = append(args,
-				fmt.Sprintf("-crf:v:%d", outIndex), "28",
-				fmt.Sprintf("-preset:v:%d", outIndex), "medium",
-			)
-			// An HDR/10-bit source keeps its signaling and bit depth:
-			// setparams lays the color metadata into the frames (the
-			// -color_* output flags no longer reach the muxer on ffmpeg
-			// 7.1+/8.x) and the format filter makes the output 10-bit.
-			// SDR sources convert exactly as before.
-			if c := ot.track.Color; c.HDR() {
-				args = append(args, fmt.Sprintf("-filter:v:%d", outIndex), c.FilterSuffix())
-				if p := c.X265Params(); p != "" {
-					args = append(args, fmt.Sprintf("-x265-params:v:%d", outIndex), p)
-				}
-			}
-		case "libvpx-vp9":
-			// -row-mt enables VP9's row-based multi-threading and -cpu-used 2
-			// avoids libvpx's very slow default (0/1) at equal quality.
-			args = append(args,
-				fmt.Sprintf("-crf:v:%d", outIndex), "31",
-				fmt.Sprintf("-b:v:%d", outIndex), "0",
-				fmt.Sprintf("-row-mt:v:%d", outIndex), "1",
-				fmt.Sprintf("-cpu-used:v:%d", outIndex), "2",
-			)
-		case "libvpx":
-			// VP8 has no constant-quality-only mode (unlike VP9/AV1): CRF
-			// acts as a quality floor in constrained-quality mode and needs
-			// a bitrate ceiling. Defaults would be a 200k CBR slug.
-			args = append(args,
-				fmt.Sprintf("-crf:v:%d", outIndex), "10",
-				fmt.Sprintf("-b:v:%d", outIndex), "2M",
-				fmt.Sprintf("-deadline:v:%d", outIndex), "good",
-				fmt.Sprintf("-cpu-used:v:%d", outIndex), "2",
-			)
-		case "libaom-av1":
-			// libaom's defaults are extremely slow and bitrate-driven; CRF
-			// plus row-mt keeps quality predictable and speeds it up.
-			args = append(args,
-				fmt.Sprintf("-crf:v:%d", outIndex), "30",
-				fmt.Sprintf("-b:v:%d", outIndex), "0",
-				fmt.Sprintf("-cpu-used:v:%d", outIndex), "4",
-				fmt.Sprintf("-row-mt:v:%d", outIndex), "1",
-			)
-		}
-	}
-	if tagHVC1 {
-		args = append(args, fmt.Sprintf("-tag:v:%d", outIndex), "hvc1")
-	}
-	return args
-}
-
 func appendAudioArgs(args []string, outIndex int, ot outTrack) []string {
 	if !ot.convert {
 		args = append(args, fmt.Sprintf("-c:a:%d", outIndex), "copy")
 	} else {
-		args = append(args, fmt.Sprintf("-c:a:%d", outIndex), ot.final)
-		switch ot.final {
-		case "aac", "libmp3lame", "libvorbis":
-			args = append(args, fmt.Sprintf("-b:a:%d", outIndex), "192k")
-		case "libopus":
-			args = append(args, fmt.Sprintf("-b:a:%d", outIndex), "160k")
-			// libopus rejects 5.1(side); relabel that stream to plain 5.1.
-			if ot.track.ChannelLayout == "5.1(side)" {
-				args = append(args, fmt.Sprintf("-filter:a:%d", outIndex), "aformat=channel_layouts=5.1")
-			}
-		}
+		args = append(args, audioArgs(ot.audio, ot.final, outIndex, ot.track.Channels, ot.track.ChannelLayout)...)
 	}
 	return appendStreamMetadataArgs(args, "a", outIndex, ot.track)
 }

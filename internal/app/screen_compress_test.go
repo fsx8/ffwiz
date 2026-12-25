@@ -11,84 +11,64 @@ import (
 	ffx "github.com/fsx8/ffwiz/internal/ffmpeg"
 )
 
-func TestCompressWizard_PresetFlowsToSpeedStep(t *testing.T) {
-	m := newCompressWizard(Config{}, "/tmp/clip.mp4")
-
-	m.Update(keyMsg("enter")) // High (CRF 18) -> speed
-
-	if m.step != "speed" {
-		t.Fatalf("expected the speed step, got %q", m.step)
-	}
-	if m.crfV != 18 {
-		t.Fatalf("preset High must set crf 18, got %d", m.crfV)
-	}
-	if cur := m.speedList.SelectedItem().(simpleItem).value; cur != "medium" {
-		t.Fatalf("speed cursor = %q, want medium preselected", cur)
-	}
-}
-
-func TestCompressWizard_SpeedFlowsToOutputStep(t *testing.T) {
-	in := "/tmp/clip.mp4"
-	m := newCompressWizard(Config{}, in)
-
-	m.Update(keyMsg("enter"))           // High (CRF 18) -> speed
-	_, cmd := m.Update(keyMsg("enter")) // preselected medium -> probing
-
-	if m.step != "probing" {
-		t.Fatalf("expected the probing step, got %q", m.step)
-	}
+// toOutput picks the highlighted quality and lands the source probe.
+func toOutput(t *testing.T, m *compressWizard) {
+	t.Helper()
+	m.Update(keyMsg("enter"))
 	m.Update(hdrProbeMsg{})
-
 	if m.step != "output" {
 		t.Fatalf("expected the output step, got %q", m.step)
 	}
-	if m.crfV != 18 || m.preset != "medium" {
-		t.Fatalf("crf=%d preset=%q, want 18/medium", m.crfV, m.preset)
+}
+
+// setExact types an exact quality value into the video panel.
+func setExact(t *testing.T, m *compressWizard, value string) {
+	t.Helper()
+	m.Update(keyMsg("ctrl+e"))
+	if m.step != "encoder" {
+		t.Fatalf("ctrl+e must open the settings panel, got %q", m.step)
 	}
-	if got, want := m.out.Value(), ffx.CompressOutputName(in, 18); got != want {
+	for m.enc.panel.current() != "advanced" {
+		m.Update(keyMsg("down"))
+	}
+	m.Update(keyMsg("enter")) // expand
+	m.Update(keyMsg("down"))
+	if m.enc.panel.current() != "value" {
+		t.Fatalf("expected the exact value field, got %q", m.enc.panel.current())
+	}
+	m.enc.panel.value.SetValue(value)
+	m.Update(keyMsg("enter"))
+}
+
+func TestCompressWizard_PresetProbesThenOffersSettings(t *testing.T) {
+	in := "/tmp/clip.mp4"
+	m := newCompressWizard(Config{}, in)
+
+	_, cmd := m.Update(keyMsg("enter")) // High -> probing
+	if m.step != "probing" || hasMsg[pushMsg](msgsOf(cmd)) {
+		t.Fatalf("picking a quality must probe, not run: step=%q", m.step)
+	}
+	m.Update(hdrProbeMsg{})
+
+	v := m.enc.chosenVideo(m.outputPath())
+	if v.Encoder != "libx265" || v.Level != ffx.LevelHigh {
+		t.Fatalf("video = %+v, want libx265 at High", v)
+	}
+	if got, want := m.out.Value(), ffx.EncodeOutputName(in, v); got != want {
 		t.Fatalf("output prefill = %q, want %q", got, want)
 	}
-	if hasMsg[pushMsg](msgsOf(cmd)) {
-		t.Fatal("selecting a speed must not run ffmpeg yet")
-	}
 }
 
-func TestCompressWizard_CustomCRFInvalidShowsError(t *testing.T) {
+func TestCompressWizard_ExactValueInvalidShowsError(t *testing.T) {
 	m := newCompressWizard(Config{}, "/tmp/clip.mp4")
-	m.step = "custom"
-	m.crf.Focus()
+	toOutput(t, m)
 
-	for _, bad := range []string{"", "abc", "60", "-1"} {
-		m.crf.SetValue(bad)
-		_, cmd := m.Update(keyMsg("enter"))
-		if m.err == "" {
-			t.Fatalf("expected a validation error for CRF %q", bad)
+	for _, bad := range []string{"abc", "60", "-1"} {
+		setExact(t, m, bad)
+		if m.step != "encoder" || m.enc.panel.err == "" {
+			t.Fatalf("value %q must be rejected, step=%q err=%q", bad, m.step, m.enc.panel.err)
 		}
-		if m.step != "custom" {
-			t.Fatalf("must stay on the custom step for CRF %q, got %q", bad, m.step)
-		}
-		if hasMsg[pushMsg](msgsOf(cmd)) {
-			t.Fatalf("must not proceed on invalid CRF %q", bad)
-		}
-	}
-}
-
-func TestCompressWizard_CustomCRF30FlowsToSpeed(t *testing.T) {
-	m := newCompressWizard(Config{}, "/tmp/clip.mp4")
-	m.step = "custom"
-	m.crf.Focus()
-	m.crf.SetValue("30")
-
-	m.Update(keyMsg("enter"))
-
-	if m.err != "" {
-		t.Fatalf("valid CRF 30 rejected: %s", m.err)
-	}
-	if m.step != "speed" {
-		t.Fatalf("expected the speed step, got %q", m.step)
-	}
-	if m.crfV != 30 {
-		t.Fatalf("custom crf = %d, want 30", m.crfV)
+		m.Update(keyMsg("esc"))
 	}
 }
 
@@ -96,37 +76,26 @@ func TestCompressWizard_HappyPathPushesExec(t *testing.T) {
 	dir := t.TempDir()
 	in := filepath.Join(dir, "clip.mp4")
 	m := newCompressWizard(Config{}, in)
+	toOutput(t, m)
+	setExact(t, m, "30")
 
-	for i := 0; i < 5; i++ {
-		m.Update(keyMsg("down"))
+	if got, want := m.out.Value(), "clip_hevc_crf30.mp4"; got != want {
+		t.Fatalf("auto output name must follow the settings: %q, want %q", got, want)
 	}
-	m.Update(keyMsg("enter")) // Custom CRF… -> custom
-	m.crf.SetValue("30")
-	m.Update(keyMsg("enter")) // -> speed
-	m.Update(keyMsg("enter")) // medium -> probing
-	m.Update(hdrProbeMsg{})
-	if got, want := m.out.Value(), ffx.CompressOutputName(in, 30); got != want {
-		t.Fatalf("output prefill = %q, want %q", got, want)
-	}
+	m.Update(keyMsg("tab")) // video row -> audio row
+	m.Update(keyMsg("tab")) // audio row -> output path
 	_, cmd := m.Update(keyMsg("enter"))
 
 	em := execOfPush(t, cmd)
-	if got := flagValue(em.cmd.Args, "-crf"); got != "30" {
-		t.Fatalf("-crf = %q, want 30", got)
-	}
-	if got := flagValue(em.cmd.Args, "-preset"); got != "medium" {
-		t.Fatalf("-preset = %q, want medium", got)
-	}
-	if got := flagValue(em.cmd.Args, "-c:v"); got != "libx264" {
-		t.Fatalf("-c:v = %q, want libx264", got)
-	}
-	if got := flagValue(em.cmd.Args, "-c:a"); got != "copy" {
-		t.Fatalf("-c:a = %q, want copy", got)
+	for flag, want := range map[string]string{"-crf": "30", "-preset": "medium", "-c:v": "libx265", "-c:a": "copy"} {
+		if got := flagValue(em.cmd.Args, flag); got != want {
+			t.Fatalf("%s = %q, want %q", flag, got, want)
+		}
 	}
 	if em.title != "Compressing video…" {
 		t.Fatalf("exec title = %q, want %q", em.title, "Compressing video…")
 	}
-	if got, want := em.cmd.Args[len(em.cmd.Args)-1], filepath.Join(dir, "clip_crf30.mp4"); got != want {
+	if got, want := em.cmd.Args[len(em.cmd.Args)-1], filepath.Join(dir, "clip_hevc_crf30.mp4"); got != want {
 		t.Fatalf("output path = %q, want %q", got, want)
 	}
 }
@@ -134,13 +103,11 @@ func TestCompressWizard_HappyPathPushesExec(t *testing.T) {
 func TestCompressWizard_OverwriteNeedsSecondEnter(t *testing.T) {
 	dir := t.TempDir()
 	in := filepath.Join(dir, "clip.mp4")
-	writeFile(t, dir, "clip_crf23.mp4")
+	writeFile(t, dir, "clip_hevc_medium.mp4")
 
 	m := newCompressWizard(Config{}, in)
-	m.Update(keyMsg("down")) // Medium (CRF 23)
-	m.Update(keyMsg("enter"))
-	m.Update(keyMsg("enter")) // medium -> probing
-	m.Update(hdrProbeMsg{})
+	m.Update(keyMsg("down")) // Medium
+	toOutput(t, m)
 
 	_, cmd := m.Update(keyMsg("enter"))
 	if hasMsg[pushMsg](msgsOf(cmd)) {
@@ -161,8 +128,7 @@ func TestCompressWizard_OverwriteNeedsSecondEnter(t *testing.T) {
 func TestCompressWizard_ArrowKeysIgnoredDuringProbing(t *testing.T) {
 	m := newCompressWizard(Config{}, "/tmp/clip.mp4")
 
-	m.Update(keyMsg("down"))  // Medium (CRF 23)
-	m.Update(keyMsg("enter")) // -> speed
+	m.Update(keyMsg("down"))  // Medium
 	m.Update(keyMsg("enter")) // -> probing
 	if m.step != "probing" {
 		t.Fatalf("expected the probing step, got %q", m.step)
@@ -182,8 +148,7 @@ func TestCompressWizard_CtrlCDuringProbingCancelsProbe(t *testing.T) {
 	p := &blockingProbeProber{started: make(chan struct{}), cancelled: make(chan struct{})}
 	m := newCompressWizard(Config{Prober: p}, "/tmp/clip.mp4")
 
-	m.Update(keyMsg("enter"))           // High (CRF 18) -> speed
-	_, cmd := m.Update(keyMsg("enter")) // medium -> probing
+	_, cmd := m.Update(keyMsg("enter")) // High -> probing
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -205,77 +170,20 @@ func TestCompressWizard_CtrlCDuringProbingCancelsProbe(t *testing.T) {
 
 func TestCompressWizard_EscStepsBackThroughSteps(t *testing.T) {
 	m := newCompressWizard(Config{}, "/tmp/clip.mp4")
+	toOutput(t, m)
 
-	m.Update(keyMsg("enter")) // High (CRF 18) -> speed
-	if m.step != "speed" {
-		t.Fatalf("expected the speed step, got %q", m.step)
+	m.Update(keyMsg("ctrl+e"))
+	m.Update(keyMsg("esc"))
+	if m.step != "output" {
+		t.Fatalf("esc from the panel must return to the output step, got %q", m.step)
 	}
-	m.Update(keyMsg("enter")) // medium -> probing
-	m.Update(hdrProbeMsg{})
 	_, cmd := m.Update(keyMsg("esc"))
-	if m.step != "speed" {
-		t.Fatalf("esc from output must return to the speed step, got %q", m.step)
+	if m.step != "quality" || hasMsg[popMsg](msgsOf(cmd)) {
+		t.Fatalf("esc from output must return to the quality step, got %q", m.step)
 	}
-	if hasMsg[popMsg](msgsOf(cmd)) {
-		t.Fatal("esc from the output step must not pop the wizard")
-	}
-	m.Update(keyMsg("esc"))
-	if m.step != "quality" {
-		t.Fatalf("esc from speed must return to the quality step, got %q", m.step)
-	}
-
-	for i := 0; i < 5; i++ {
-		m.Update(keyMsg("down"))
-	}
-	m.Update(keyMsg("enter")) // Custom CRF… -> custom
-	if m.step != "custom" {
-		t.Fatalf("expected the custom step, got %q", m.step)
-	}
-	m.Update(keyMsg("esc"))
-	if m.step != "quality" {
-		t.Fatalf("esc from custom must return to the quality step, got %q", m.step)
-	}
-
 	_, cmd = m.Update(keyMsg("esc"))
 	if !hasMsg[popMsg](msgsOf(cmd)) {
 		t.Fatal("esc on the first step should pop the wizard")
-	}
-}
-
-// Esc from the output step must restore the custom-CRF context the same
-// way resize/effects restore their custom fields.
-func TestCompressWizard_EscFromOutputRestoresCustomCRF(t *testing.T) {
-	m := newCompressWizard(Config{}, "/tmp/clip.mp4")
-
-	for i := 0; i < 5; i++ {
-		m.Update(keyMsg("down"))
-	}
-	m.Update(keyMsg("enter")) // Custom CRF… -> custom
-	m.crf.SetValue("30")
-	m.Update(keyMsg("enter")) // -> speed
-	m.Update(keyMsg("enter")) // -> probing
-	m.Update(hdrProbeMsg{})   // -> output
-	if m.step != "output" {
-		t.Fatalf("expected the output step, got %q", m.step)
-	}
-
-	m.Update(keyMsg("esc"))
-	if m.step != "custom" {
-		t.Fatalf("esc from output must restore the custom step, got %q", m.step)
-	}
-	if !m.crf.Focused() {
-		t.Fatal("the CRF field must be focused again after esc")
-	}
-
-	// A preset CRF loses its meaning on the custom field: esc from output
-	// returns to the speed step instead.
-	m2 := newCompressWizard(Config{}, "/tmp/clip.mp4")
-	m2.Update(keyMsg("enter")) // High (CRF 18) -> speed
-	m2.Update(keyMsg("enter")) // -> probing
-	m2.Update(hdrProbeMsg{})   // -> output
-	m2.Update(keyMsg("esc"))
-	if m2.step != "speed" || m2.fromCustom {
-		t.Fatalf("preset esc from output must return to speed, got step=%q fromCustom=%v", m2.step, m2.fromCustom)
 	}
 }
 
@@ -284,7 +192,7 @@ func TestCompressWizard_TargetSizeVideoPushesSeqExec(t *testing.T) {
 	in := filepath.Join(dir, "clip.mp4")
 	m := newCompressWizard(Config{}, in)
 
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 5; i++ {
 		m.Update(keyMsg("down"))
 	}
 	m.Update(keyMsg("enter")) // Target size (MB)… -> target
@@ -361,7 +269,7 @@ func TestCompressWizard_TargetSizeAudioOnlyPushesExec(t *testing.T) {
 	dir := t.TempDir()
 	in := filepath.Join(dir, "song.flac")
 	m := newCompressWizard(Config{}, in)
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 5; i++ {
 		m.Update(keyMsg("down"))
 	}
 	m.Update(keyMsg("enter")) // target
@@ -393,41 +301,43 @@ func TestCompressWizard_TargetSizeAudioOnlyPushesExec(t *testing.T) {
 	}
 }
 
-func TestCompressWizard_HardwareEncoderToggleAndFallback(t *testing.T) {
+func TestCompressWizard_DefaultsToHardwareAndCanSwitch(t *testing.T) {
+	linuxOnly(t)
 	dir := t.TempDir()
 	in := filepath.Join(dir, "clip.mp4")
 	m := newCompressWizard(Config{}, in)
+	m.enc.caps["h264_nvenc"] = encoderStatus{available: true}
+	m.enc.caps["hevc_nvenc"] = encoderStatus{available: true, tenBit: true}
+	toOutput(t, m)
 
-	m.Update(keyMsg("enter")) // High (CRF 18) -> speed
-	m.Update(keyMsg("enter")) // medium -> probing
-	m.Update(hdrProbeMsg{})   // -> output
-
-	// Toggle hardware via ctrl+e and deliver detected NVENC.
+	if got := m.enc.chosenVideo(m.outputPath()).Encoder; got != "hevc_nvenc" {
+		t.Fatalf("default encoder = %q, want the working hardware HEVC encoder", got)
+	}
+	// Switch the codec to H.264 in the panel; it stays on hardware.
 	m.Update(keyMsg("ctrl+e"))
-	if !m.useHW || !m.hwDetecting {
-		t.Fatalf("ctrl+e must start hardware detection, useHW=%v detecting=%v", m.useHW, m.hwDetecting)
+	for i := 0; i < len(ffx.VideoCodecs) && m.enc.panel.video.Info().Codec != ffx.CodecH264; i++ {
+		m.Update(keyMsg("right"))
 	}
-	m.Update(hwDetectMsg{hw: ffx.HWEncoderNVENC, seq: m.hwSeq, owner: m})
-	if m.hwDetecting || m.hwDetected != ffx.HWEncoderNVENC {
-		t.Fatalf("expected NVENC detected, detecting=%v hw=%q", m.hwDetecting, m.hwDetected)
-	}
-
+	m.Update(keyMsg("enter"))
+	m.Update(keyMsg("tab"))
+	m.Update(keyMsg("tab"))
 	_, cmd := m.Update(keyMsg("enter"))
-	em := execOfPush(t, cmd)
-	if got := flagValue(em.cmd.Args, "-c:v"); got != "h264_nvenc" {
-		t.Fatalf("expected h264_nvenc when hardware selected, got %q", got)
+	if got := flagValue(execOfPush(t, cmd).cmd.Args, "-c:v"); got != "h264_nvenc" {
+		t.Fatalf("-c:v = %q, want h264_nvenc", got)
 	}
+}
 
-	// Fallback case: when detection returns none, software libx264 is used and note is shown.
-	m2 := newCompressWizard(Config{}, in)
-	m2.Update(keyMsg("enter"))
-	m2.Update(keyMsg("enter"))
-	m2.Update(hdrProbeMsg{})
-	m2.Update(keyMsg("ctrl+e"))
-	m2.Update(hwDetectMsg{hw: ffx.HWEncoderNone, note: "No usable hardware encoder detected; falling back to software encoding.", seq: m2.hwSeq, owner: m2})
-	_, cmd2 := m2.Update(keyMsg("enter"))
-	em2 := execOfPush(t, cmd2)
-	if got := flagValue(em2.cmd.Args, "-c:v"); got != "libx264" {
-		t.Fatalf("expected software fallback libx264, got %q", got)
+// Picking a quality before detection has finished waits for it, so the
+// default encoder is never chosen blind.
+func TestCompressWizard_WaitsForEncoderDetection(t *testing.T) {
+	m := newCompressWizard(Config{Runner: hwProbeRunner{}}, "/tmp/clip.mp4")
+	m.Update(keyMsg("enter"))
+	m.Update(hdrProbeMsg{})
+	if m.step != "probing" {
+		t.Fatalf("must wait for detection, got step %q", m.step)
+	}
+	m.Update(capsMsg{caps: softwareCaps(), owner: m})
+	if m.step != "output" {
+		t.Fatalf("detection landed, want output, got %q", m.step)
 	}
 }
