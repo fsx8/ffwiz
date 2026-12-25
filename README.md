@@ -44,6 +44,7 @@ A powerful and user-friendly TUI (Bubble Tea) for converting, manipulating, and 
 - **Screenshots**: Grab a single frame as PNG or JPG at any timestamp.
 - **Metadata Editor**: Edit title/artist/comment tags or strip all metadata (including per-stream language/title tags) via lossless remux.
 - **Live Progress**: Every operation streams FFmpeg's machine-readable progress into a terminal progress bar with percentage, processed/total time, ETA and encode speed — plus streamed stderr for diagnosis.
+- **Background Runs**: Start any operation in the background (`b` or `Ctrl+B` on confirm screens) so long encodes survive closing ffwiz or disconnecting SSH; monitor with `ffwiz status [--watch] [--json]`, inspect logs with `ffwiz logs <id>`, cancel with `ffwiz cancel <id>`, or manage jobs and queue settings from the **Background Jobs** TUI menu.
 - **TUI Interface**: A modern, keyboard-friendly terminal UI built with Bubble Tea.
 
 ## 📦 Installation
@@ -190,7 +191,12 @@ Launch the wizard from your terminal:
 ffwiz                  # opens in the current directory
 ffwiz video.mp4        # jump straight to the action menu for one file
 ffwiz ~/Videos/        # open the join/batch wizards for a folder
+ffwiz status           # list background jobs (supports [id], --watch, --json)
+ffwiz cancel <id>      # cancel a running or queued background job
+ffwiz logs <id>        # print the ffmpeg log for a background job
 ```
+
+> **Note:** Subcommand names (`status`, `cancel`, `logs`) take precedence over same-named files in the current directory. To open a file literally named `status`, pass `./status` or `-path status`.
 
 A session walks through a handful of small screens:
 
@@ -237,6 +243,8 @@ video:245900KiB audio:15300KiB subtitle:0KiB other streams:0KiB...
 | Forms (Trim, Extract, outputs) | `Tab` `Shift+Tab` `↑` `↓` | Move between fields; `Enter` continues        |
 | Track editor                   | `k` `r` `c` / `Shift+K` `Shift+R` `Shift+C` | Keep / Remove / Convert selected track; Shift applies to all (`Shift+C` = all of that type) |
 | Execution view                 | `↑` `↓`                   | Scroll the log; `Enter` returns when finished |
+| Confirm / output screens       | `b` or `Ctrl+B`           | Start the job in the background (survives closing ffwiz / SSH) |
+| Background Jobs menu           | `Enter` `x` `s` `r` `-`/`+` `n` | Details / Cancel (confirmed) / Start queued now / Retry / Queue limit / Completion line toggle |
 
 ## ⚡ Encoders and hardware acceleration
 
